@@ -13,7 +13,7 @@
 - [服务端（Windows / Linux，无界面）](#服务端windows--linux无界面)
 - [Docker](#docker)
 - [验证与客户端接入](#验证与客户端接入)
-- [局域网访问](#局域网访问)
+- [网络访问](#网络访问)
 - [手机端](#手机端)
 
 ## 选哪种形态
@@ -48,7 +48,7 @@
 >
 > **Linux 桌面端**：托盘依赖 `libayatana-appindicator3`（多数桌面环境已自带）；若桌面环境下托盘图标不显示，装 `libayatana-appindicator3-1` 后重开即可。AppImage 首次运行前需要可执行位（`chmod +x`，程序在「打开安装包」时会自动补）。更新方式：deb 走系统安装器（装的时候会问一次密码），AppImage 是换文件即升级。
 >
-> **桌面端的差异**：AutoClaw 与智谱清言的「导入本机登录态」只在 Windows 可用（读的是 Windows 的 DPAPI 密文，macOS / Linux 上整段收起）；其余家（小浣熊 / CatPaw / Cline）读的是 `HOME` 下的明文文件，三个平台都可用。托盘、开机自启、局域网访问与网页面板托管在 macOS / Linux 上同样支持。
+> **桌面端的差异**：AutoClaw 与智谱清言的「导入本机登录态」只在 Windows 可用（读的是 Windows 的 DPAPI 密文，macOS / Linux 上整段收起）；其余家（小浣熊 / CatPaw / Cline）读的是 `HOME` 下的明文文件，三个平台都可用。托盘、开机自启、网络访问与网页面板托管在 macOS / Linux 上同样支持。
 
 ## 服务端（Windows / Linux，无界面）
 
@@ -106,15 +106,15 @@ cd agent2api-server-linux-amd64      # 或解包后的目录名
 sudo bash install.sh
 ```
 
-脚本会：建 `agent2api` 系统账号（不允许登录）、装程序到 `/opt/agent2api`、数据落
-`/var/lib/agent2api`、配置写到 `/etc/agent2api/agent2api.env`、装 systemd 单元并
-`enable + start`。
+脚本会：默认以**当前登录账号**运行（不新建无登录系统账号；通过 `sudo` 运行自动取当前登录用户，直接 `root` 登录则取 `root`；也可用 `sudo bash install.sh --user <用户名>` 指定其他已有登录账号），装程序到 `/opt/agent2api`、数据落 `/var/lib/agent2api`、配置写到 `/etc/agent2api/agent2api.env`、装 systemd 单元并 `enable + start`。
+
+服务仅放行数据目录与该用户主目录的读写权限（程序目录、系统目录与其他用户主目录仍保持只读保护），装完即支持**远程切换客户端账号、远程配置服务器客户端、安装 MCP/Skill 与服务器直连用量采集**。如需完全隔离部署，建议使用 Docker。
 
 ```bash
-# 升级（保留数据与配置，旧二进制备份为 .bak）
+# 升级（保留数据与配置，旧二进制备份为 .bak；旧版隔离模式安装会自动无损迁移至当前登录账号）
 sudo bash install.sh --upgrade
 
-# 卸载（保留数据）；加 --purge 连数据与配置一起删
+# 卸载（保留数据）；加 --purge 连数据与配置一起删（绝不删除个人登录账号）
 sudo bash install.sh --uninstall
 
 # 日常管理
@@ -127,11 +127,11 @@ journalctl -u agent2api -f
 再退出，SSE 长连接不会被打断）都已配好。配置改 `/etc/agent2api/agent2api.env`
 后 `systemctl restart agent2api` 生效。
 
-> **systemd 一键更新**：标准安装已包含受限升级程序，面板点击「一键更新」并确认后，会下载、独立核验官方校验值、备份替换、重启并确认新版服务。账号与配置保留，网关继续以普通账号运行，程序目录仍由 root 保护。
+> **systemd 一键更新**：标准安装均包含受限升级程序，面板点击「一键更新」并确认后，会下载、独立核验官方校验值、备份替换、重启并确认新版服务。服务运行账号、账号数据与配置均保持不变，程序目录始终由 root 保护。
 >
-> 旧安装先下载包含本功能的新版服务端包，在新包目录执行一次 `sudo bash install.sh --upgrade`，补装升级组件后即可使用。自定义服务账号或安装路径不会被脚本强行改写，继续使用原部署方式升级。`AGENT2API_SYSTEMD_UPDATE=0` 可关闭面板入口；停用 `agent2api-updater.socket` 可停用升级组件。`AGENT2API_SELF_UPDATE` 仍为 Docker 专用，不要在裸机开启。
+> 早期以隔离账号 `agent2api` 安装的机器，面板仍可正常一键更新；若需自动迁移到当前登录账号以解锁远程客户端功能，下载新版服务端包后在解压目录执行一次 `sudo bash install.sh --upgrade` 即可（保留全部账号与配置）。非官方受管的自定义服务账号或安装路径不会被脚本强行改写，继续使用原部署方式升级。`AGENT2API_SYSTEMD_UPDATE=0` 可关闭面板入口；停用 `agent2api-updater.socket` 可停用升级组件。`AGENT2API_SELF_UPDATE` 仍为 Docker 专用，不要在裸机开启。
 >
-> 更新组件通过本机 socket 工作，不开放网络端口。默认从官方索引核验发布仓库；需固定仓库或为独立校验配置代理时，管理员可在 `/etc/agent2api/updater.env` 设置 `AGENT2API_UPDATER_REPO=owner/repo` 或 `HTTPS_PROXY`。替换失败会还原；新版启动未确认成功时保留 `/opt/agent2api/.before-update-*` 恢复文件并报告失败，不自动回退数据库。
+> 更新组件通过本机 socket 工作，不开放网络端口。发布策略与校验信息只从官网取得；独立校验需要代理时，可在 `/etc/agent2api/updater.env` 设置 `HTTPS_PROXY`。替换失败会还原；新版启动未确认成功时保留 `/opt/agent2api/.before-update-*` 恢复文件并报告失败，不自动回退数据库。
 
 ### 装完之后
 
@@ -171,6 +171,8 @@ Linux 写在 `/etc/agent2api/agent2api.env`；Windows 改服务注册表的
 > 绕不过去。批量部署可以把已经配好的**数据目录整个拷过去**（SQLite 库 +
 > `account.key` 在同一个目录里），账号随之迁移。
 
+**Trae 回答完整性检查（桌面端 / 服务端 / Docker）**：默认开启。只有排查兼容性误判时，才给网关进程设置 `AGENT2API_TRAE_NO_REQUIRE_TERMINAL=1`（也接受 `true` / `yes` / `on`），再重启网关让插件继承新环境。关闭后可能重新把缺少上游结束信号的半截回答当成成功；移除该变量并重启可恢复检查。此开关需要包含该修复的「提供商增强」插件。
+
 ## Docker
 
 镜像标签：`latest` 跟随最新正式版，`beta` 跟随最新 beta 预发布版；也可用完整版本号（例如 `3.3.0-beta.3`）固定版本。要使用 beta，把下方命令或 Compose 配置中的 `aimodcc/agent2api:latest` 改为 `aimodcc/agent2api:beta`；更新时运行 `docker compose pull && docker compose up -d`。beta 发布不会改动 `latest`，手动开发构建只更新 `dev`。同一份镜像也同步发布在 GitHub 容器镜像库：把镜像名换成 `ghcr.io/aimod-cc/agent2api` 即可，标签规则完全相同。
@@ -209,7 +211,8 @@ services:
 | `AGENT2API_SELF_UPDATE` | 容器内的更新入口：默认 `1` 开启（面板可「下载并更新」）；置 `0` 关闭，只走手动升级 |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成图片的内存下载缓存上限（MiB，默认 `128`，范围 8~4096）。写坏 / 越界回落默认值 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 会话图片压缩结果的内存缓存上限（MiB，默认 `128`，范围 8~4096，口径同上） |
-| `WORKBUDDY_UPDATE_REPO` + `WORKBUDDY_UPDATE_API_BASE` | 进阶：把「检查更新 / 下载更新」换成自建源。前者换仓库（默认跟上游 `aimod-cc/Agent2API`，fork 后可改），后者换 API 根（默认 `https://api.github.com`，需返回与 GitHub 同形的 release JSON）。配了自建源后，下载白名单只额外放行**该源自己的域名**（按源的 scheme：配 `http://` 就允许明文下载，仅建议本地演练/内网镜像用）|
+
+软件与插件更新只通过 [Agent2API 官网](https://agent2api.dev/downloads) 检查版本和下载安装包，不再支持自定义更新源或 GitHub 加速源，也不需要 GitHub 令牌。连接官网的出网代理仍可在「更新设置」中选择。
 
 从源码构建：克隆本仓库后 `docker compose up -d --build`（镜像里只有网关与面板，不含 Rust 工具链）。
 
@@ -236,7 +239,7 @@ compose 用户在服务里加一行 `mem_limit: 1g`（`docker-compose.yml` 里�
 
 ### 容器内更新（可选）
 
-面板的「软件更新」页在容器里能直接「下载并更新」：下载官方 Release 里的 `agent2api-server-linux-<arch>.tar.gz`（校验 `.sha256`）→ 替换可执行文件与 `ui/` → 进程优雅退出、由 `restart` 策略拉起同一个容器。由 `AGENT2API_SELF_UPDATE` 控制（Dockerfile 默认 `1`），置 `0` 则只走手动升级。
+面板的「软件更新」页在容器里能直接「下载并更新」：从官网获取 `agent2api-server-linux-<arch>.tar.gz`，核对官网发布的 SHA-256 校验值后替换可执行文件与 `ui/`，再让进程优雅退出，由 `restart` 策略拉起同一个容器。由 `AGENT2API_SELF_UPDATE` 控制（Dockerfile 默认 `1`），置 `0` 则只走手动升级。
 
 同一个 `agent2api-server-linux-<arch>.tar.gz` 也是 [Linux 服务端](#linuxsystemd) 的安装包：包内的 `agent2api-server` 与 `ui/` 是这条更新链按名取的条目，另外还带着 `install.sh` / `agent2api.service` / `agent2api.env.example`。容器更新链只认前两个条目（其余读完即丢，见 `selfupdate::extract_bundle`），所以一份产物同时服务两种用途 —— 容器里解包替换，裸机上解包跑 `install.sh`。
 
@@ -270,11 +273,55 @@ print(resp.choices[0].message.content)
 
 **浏览器页面**（自建 Web UI 等）用 `fetch` 直连会被跨源预检拒绝——网关默认不应答 CORS，预检落到 API Key 校验上得 401。两种解法：① 设置页「安全 → 网关跨域访问」打开（来源 `*`；此时任何网页都能借本机网关打上游，建议同时配「网关 Key」）；② 页面与网关同源——本地静态服务托管页面并把 `/v1` 反代到 `127.0.0.1:3065`。
 
-## 局域网访问
+<a id="局域网访问"></a>
 
-默认只监听 `127.0.0.1`。开启「设置 → 通用 → 局域网访问」后改听所有网卡，局域网设备把 API 地址指向本机 IP 即可共用（界面会给出完整地址）。出于安全，开启前必须注册面板管理员：管理接口要求管理员会话或网关 Key，无可用 Key 时转发接口同样拒绝服务（开启流程会自动补一把「默认」Key）；也可选择同时开放网页面板（默认关闭）。改动重启生效。
+## 网络访问
 
-桌面端（Windows / macOS）装包里就带着网页面板那一份 `ui/`，打开「同时开放网页管理面板」后局域网设备用浏览器访问同一地址即是管理界面 —— 与 Docker 版是同一份界面；**桌面窗口自己不走网页登录**（没有登录页），它以本机第一把网关 Key 作为凭证，打开这个开关不需要你额外登录桌面端。网页登录页只在浏览器访问面板时出现。
+桌面端默认只监听 `127.0.0.1`。在「设置 → 网关 → 网络访问」开启「允许其他设备访问网关」后，改为监听所有 IPv4 网卡（`0.0.0.0`）。**这不是仅限局域网的限制，也不会自动开放到公网**；实际可访问范围取决于网络路由、端口映射与防火墙。界面分开显示本机 API 地址和网页管理地址，连接时使用目标设备可达的地址，显示本机地址不代表公网可达。开启前必须注册面板管理员：管理接口要求管理员会话或网关 Key，API 调用需要启用的网关 Key，没有时自动创建一把「默认」Key。「同时开放网页管理面板」默认关闭。修改任一开关都需要重启应用。
+
+桌面安装包带有网页面板资源 `ui/`。开启「同时开放网页管理面板」后，能连接到网关的设备可用浏览器登录管理，访问范围与网关相同；关闭此项只停止提供网页界面，不影响 API 转发与本机桌面管理。**桌面窗口使用独立的本机会话，不需要额外网页登录**；浏览器访问面板时需要管理员账号登录。
+
+### 反向代理（Nginx）
+
+若通过 Nginx 暴露面板或网关，除调大 `proxy_read_timeout` 外，还需注意：
+
+- **面板实时推送（`/api/panel/events`）必须关闭缓冲与 gzip 压缩**：服务端每 15 秒发送一次心跳并已下发 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-store, no-transform`，但若 Nginx 启用了 `gzip on`（或前置 CDN/反代启用了响应缓冲与压缩），小块事件流仍会被攒在缓冲区里，导致前端超时反复重连。
+- **保持 `/health` 原样转发**：面板会定期探测 `/health` 返回的 JSON 状态；若反代拦截、改写或未转发 `/health`，顶部会反复提示「未连接上服务器」。拆端口部署（设置 `AGENT2API_PANEL_PORT`）时，面板端口同样提供 `/health`（`3.6.3` 及更早版本未在面板端口挂载该路径，需在面板反代中将 `location = /health` 单独转发至网关端口）。
+
+参考配置：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+
+# 面板 SSE 实时推送：关闭缓冲与 gzip，避免心跳被攒住
+location = /api/panel/events {
+    proxy_pass http://127.0.0.1:3065;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+```
+
+> 若 Nginx 前面还有 CDN、WAF 或多层反代，同样需要为 `/api/panel/events`（以及 `/v1/` 流式接口）关闭缓冲和压缩。
 
 ## 手机端
 
@@ -283,17 +330,17 @@ print(resp.choices[0].message.content)
 | 形态 | 怎么装 | 适合 |
 | --- | --- | --- |
 | **浏览器 / PWA** | 手机浏览器打开 `/m`，可「添加到主屏幕」 | 临时看、不想装东西、iPhone 首选 |
-| **Android APK** | 装 `Agent2API-<版本>.apk` | 要图标、要全屏、要管多台服务器 |
-| **iOS IPA** | 装 `Agent2API-<版本>.ipa`（未签名，需自行重签） | 要图标、要全屏 |
+| **Android APK** | 从[官网下载页](https://agent2api.dev/downloads)或 Release 装 `Agent2API-<版本>.apk` | 要图标、要全屏、要管多台服务器 |
+| **iOS IPA** | 从[官网下载页](https://agent2api.dev/downloads)或 Release 装 `Agent2API-<版本>.ipa`（未签名，需自行重签） | 要图标、要全屏 |
 
 三者的界面是同一份代码，区别在「谁提供页面」：PWA 由网关出（所以必须开「同时开放网页管理面板」），APK / IPA 把界面打进包里（所以离线也能起界面，且不需要那个开关）。
 
 ### 前置条件（按形态）
 
-**桌面端（Windows / macOS / Linux）**：两个开关都要开，缺一不可。
+**桌面端（Windows / macOS / Linux）**：先开启网络访问；浏览器 / PWA 还需开启网页管理面板。
 
-1. 「设置 → 通用 → 局域网访问」—— 允许局域网设备访问网关。开启流程会要求先注册面板管理员，并自动补一把名为「默认」的 Key。
-2. 「设置 → 通用 → 局域网访问 → 同时开放网页管理面板」—— 托管 `ui/` 静态目录。**浏览器 / PWA 形态需要它**（`/m` 由网关出，开关关着时 404）；**APK / IPA 不需要**（界面在包里），但仍然要第 1 项，否则网关只监听 `127.0.0.1`，手机连不上。
+1. 「设置 → 网关 → 网络访问 → 允许其他设备访问网关」—— 允许其他设备连接网关，实际范围取决于网络与防火墙。开启前需注册面板管理员，没有启用的网关 Key 时自动创建一把「默认」Key。
+2. 「设置 → 网关 → 网络访问 → 同时开放网页管理面板」—— 托管 `ui/` 静态目录。**浏览器 / PWA 形态需要它**（`/m` 由网关出，开关关着时 404）；**APK / IPA 不需要**（界面在包里），但仍然要第 1 项，否则网关只监听 `127.0.0.1`，手机连不上。
 
 两项都要重启生效。
 
@@ -312,7 +359,7 @@ print(resp.choices[0].message.content)
 装包后首次打开是一个「服务器」页，流程只有三步：
 
 1. 点「添加」，填网关的 `IP 或域名:端口`（如 `192.168.1.23:3065`）。协议可写 `http://` 或 `https://`，不写默认 http；不写端口时 http 补 3065、https 走标准 443；
-2. 点「连接并保存」—— 会先探活，连不上会当场说清楚是地址错还是网关没开局域网；
+2. 点「连接并保存」—— 会先探活，连不上会当场说清楚是地址错还是网关没开网络访问；
 3. 弹出登录页，输入这台网关的管理员账号密码（没注册过管理员的会变成「创建管理员」）。
 
 **多台服务器**：再点一次「添加」即可。每台的登录状态各自独立保存 —— 切过去不用重新登录，切回来也一样。入口在「设置 → 服务器」，列表里点哪台就切到哪台；**登录页底部也有「换一台服务器」**，退出登录或被登出后不用先登进去再找入口。
@@ -338,7 +385,7 @@ Release 里的 `Agent2API-<版本>.ipa` **默认是未签名包** —— 苹果�
 
 **IPA 的已知限制**：
 
-- **应用内更新只能跳转**：iOS 不允许 App 自己下载并安装可执行代码，所以设置页的「软件更新」在 iOS 上给的是「去下载」按钮（打开 Release 页面），不会像 Android 那样直接下载安装。PWA 形态则走 Service Worker，刷新即可。
+- **应用内更新只能跳转下载**：iOS 不允许 App 自己下载并安装可执行代码，所以设置页「检查更新」在 iOS 上会提供「下载 IPA」（直连官方 CDN 下载 `.ipa` 包，再交给 AltStore / SideStore 或证书重签安装）和「官网下载页」入口，不会像 Android 那样自动静默覆盖安装。PWA 形态则走 Service Worker，刷新即可。
 - 局域网 `http://` 网关：`Info.plist` 已放开 ATS 明文限制并声明了本地网络用途；首次连接时系统会弹「允许访问本地网络」，必须点允许，否则所有请求都会失败且没有提示。
 - 其余与 APK 相同：界面随包版本走、协议默认 http。
 
@@ -366,7 +413,7 @@ Release 里的 `Agent2API-<版本>.ipa` **默认是未签名包** —— 苹果�
 | 一键签到、看签到记录 | 逐项领取新手福利与套餐 |
 | 启停模型、按提供商筛选 | 改模型映射、思考等级、能力位 |
 | 复制网关 Key、启停 Key | 新建 Key、设置可用范围白名单 |
-| 新增、编辑、删除手动 HTTP / SOCKS5 代理，同步 Clash Verge 端点，启停与测试连通性 | —（代理订阅与内置内核已下线） |
+| 新增、编辑、删除手动 HTTP / SOCKS5 代理，同步 EasyClash 端点，启停与测试连通性 | —（代理订阅与内置内核已下线） |
 | 启停定时任务、改间隔 | 改端口、路由、重试、超时、数据保留 |
 | 助手快捷查询（余额 / 重复模型 / 今日用量 / 限流账号） | 助手的自由对话与工具调用 |
 | 查看 Agent 接管状态、还原 | 改写客户端配置（手机读不到本机文件） |

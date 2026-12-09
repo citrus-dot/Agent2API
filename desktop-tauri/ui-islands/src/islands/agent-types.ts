@@ -7,6 +7,7 @@ export type AgentModel = {
   maxOutputTokens?: number | null
   supportsTools?: boolean | null
   supportsImages?: boolean | null
+  supportsVideo?: boolean | null
   supportsReasoning?: boolean | null
   reasoningLevels: string[]
   effort: string
@@ -38,6 +39,9 @@ export type AgentProfile = {
   editable?: boolean
   deletable?: boolean
   updatedAt?: number
+  liveId?: string | null
+  savedIds?: string[]
+  status?: 'active' | 'enabled' | 'disabled' | 'available' | 'inactive'
 }
 
 export type AgentClient = {
@@ -52,6 +56,8 @@ export type AgentClient = {
   configPath: string
   resolvedPath: string
   pathOverride: string
+  configTargets?: Array<{ path: string; label: string; profile: string; version: string; layout: 'legacy' | 'profile' }>
+  configLayout?: 'legacy' | 'profile' | ''
   format: string
   configMode: 'single' | 'providers' | 'models' | 'readonly'
   protocol: string
@@ -63,6 +69,7 @@ export type AgentClient = {
   version: string
   writable: boolean
   supportsModels: boolean
+  modelFields?: Array<keyof AgentModel>
   supportsEffort: boolean
   supportsDefault: boolean
   supportsToggle: boolean
@@ -71,6 +78,7 @@ export type AgentClient = {
   supportNote: string
   docsUrl: string
   needsRestart: boolean
+  configurations: AgentProfile[]
   profiles: AgentProfile[]
   live: AgentProfile[]
   readError: string | null
@@ -107,4 +115,5 @@ export type AgentPayload = {
   applied?: { changed?: boolean; verified?: boolean; needsRestart?: boolean }
   imported?: { count: number }
 }
-export type AgentOperation = 'apply' | 'default' | 'restore' | 'disconnect' | 'native-edit' | 'native-delete' | 'quick-connect'
+export type AgentOperation = 'apply' | 'default' | 'restore' | 'disconnect' | 'native-edit' | 'native-delete'
+  | 'config-use' | 'config-disable' | 'config-edit' | 'config-delete' | 'config-save-use'

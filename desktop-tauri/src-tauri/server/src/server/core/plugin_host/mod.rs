@@ -6,12 +6,9 @@
 //! [`crate::server::core::providers::adapter::ProviderAdapter`]；这个模块
 //! 提供 [`RpcAdapter`]（那个 trait 的远程实现）与 [`Host`]（进程生命周期）。
 //!
-//! ── 进程模型：每个插件包一个宿主 ──────────────────────────────
-//! 与 magpie 同款：一个包 = 一个进程 = 若干家 provider。理由：
-//!   - 21 份 tokio 运行时与连接池的代价在桌面端很明显（每份至少几 MB 常驻）；
-//!   - 跨 provider 的共享状态（HTTP 客户端、模型缓存）只存一份；
-//!   - 崩溃恢复的粒度足够 —— 一个 provider 的 panic 带走的是同包其它家，
-//!     但**不会**带走网关（那是插件架构的主要收益）。
+//! ── 进程模型 ──────────────────────────────────────────────
+//! 原生插件按包启动；Magpie / OpenCode 脚本插件共享按需下载的 Bun 宿主。
+//! 同宿主共享运行时和连接池，单个宿主退出不影响网关与其它宿主。
 //!
 //! ── 崩溃恢复 ────────────────────────────────────────────────
 //! 子进程死了 → 所有在途调用立刻失败（不是挂起）→ 网关按「上游不可用」
@@ -30,14 +27,18 @@
 //!   - 写端只串行化帧写入，不持进程生命周期锁等待 IO；
 //!   - 已开始的帧独立写完，避免调用方取消破坏共享管道的 JSON 边界。
 
+pub(crate) mod account_egress;
 mod activity;
 mod bootstrap;
 mod callbacks;
 pub mod catalog;
 mod compatibility;
+pub(crate) mod error_rules;
 mod errors;
 mod gemini_signatures;
+pub(crate) mod icon_store;
 mod install;
+pub(crate) use install::OFFICIAL_PUBKEYS;
 mod leased_stream;
 mod lifecycle;
 mod logs;
@@ -49,18 +50,38 @@ mod runtime;
 mod packages;
 mod pack_view;
 mod process;
+pub(crate) mod process_guard;
+pub(crate) mod provider_settings;
 mod registry;
 mod rpc;
 pub(crate) mod rpc_cache;
 pub mod schedules;
+pub mod script;
 pub mod settings;
 mod stream;
+mod stream_events;
+pub(crate) use stream_events::StreamEvents;
+pub mod startup;
+mod support;
 mod switching;
+pub mod third_party;
 pub mod update;
+pub(crate) mod usage_policy;
+pub(crate) mod wasm;
+pub use registry::dynamic_login;
+pub use wasm::owns as is_wasm_provider;
+pub use wasm::desktop_launch::local as desktop_launch_local;
+pub use wasm::antigravity_acp::{
+    run_mcp_stdio_bridge as run_antigravity_mcp_bridge,
+    run_tool_gate as run_antigravity_tool_gate,
+    INTERNAL_BRIDGE_ARG as ANTIGRAVITY_MCP_BRIDGE_ARG,
+    INTERNAL_TOOL_GATE_ARG as ANTIGRAVITY_TOOL_GATE_ARG,
+};
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use bootstrap::loopback_port as callback_port;
 pub use callbacks::GatewayCallbacks;
 pub use bootstrap::{
     reload as reload_host, set_loopback_port, spawn as spawn_bootstrap, start as bootstrap_host,
@@ -68,15 +89,21 @@ pub use bootstrap::{
 };
 pub use install::{
     install_zip, list_packs, resolve_ui_file, set_pack_enabled, set_provider_enabled, uninstall,
-    InstalledPack, PackProviderSummary, PackRegistry, PackSummary, PackUiSummary,
+    InstalledPack, PackInstallSource, PackProviderSummary, PackRegistry, PackSummary, PackUiSummary,
 };
+pub use pack_view::{provider_icons, provider_icons_with_rev};
 pub use registry::{install as install_provider, installed_ids, lookup, lookup_ready, remove, clear};
 pub use registry::{serves as serves_provider};
 pub use rpc::{HostOptions, RpcAdapter};
 pub(crate) use rpc_cache::meta as model_catalog_meta;
-pub use management::snapshot as management_snapshot;
+pub use management::{
+    provider_docs_snapshot,
+    snapshot as management_snapshot,
+    snapshot_with_packs as management_snapshot_with_packs,
+};
 pub(crate) use packages::prepare as prepare_pack;
 pub(crate) use compatibility::provider_error as provider_compatibility_error;
+pub(crate) use process::redact as redact_diagnostic;
 
 /// 当前平台的目标三元组（界面提示「下载哪个平台的包」用）。
 pub fn host_target() -> String {
@@ -94,15 +121,7 @@ pub fn host_target() -> String {
 /// provider 摘要（一次 `/api/session` 调一次、只对「有账号但没在跑」的家
 /// 问），量级可以忽略；真要优化再加缓存，别在这里提前做。
 pub fn provider_label(id: &str) -> Option<String> {
-    for pack in install::list_packs() {
-        if !pack.enabled {
-            continue;
-        }
-        if let Some(found) = pack.providers.iter().find(|item| item.id == id) {
-            return Some(found.label.clone());
-        }
-    }
-    None
+    pack_view::provider_label(id).or_else(|| script::registered_label(id))
 }
 
 /// 插件目录的展示路径（界面显示「装到哪儿了」用）。
@@ -134,7 +153,10 @@ use tokio::sync::{oneshot, Mutex};
 use crate::server::logging;
 
 pub use ownership::ProviderCategory;
+pub use support::PackSupportState;
+pub(crate) use support::installed_state as support_state;
 pub use runtime::{current, detach, host_for_pack, host_for_provider, install, provider_category, provider_pack, shutdown_all};
+pub use runtime::shutdown_all_until;
 use runtime::provider_info;
 
 /// 当前已加载的 provider 申报了哪些**管理面板**（去重）。
@@ -145,19 +167,22 @@ use runtime::provider_info;
 /// 一屏「读取失败」。改为按这里的申报渲染：没装插件 → 空表 → 不画面板。
 ///
 /// 宿主没起（没装包 / 崩溃中）时返回空表，与「一个面板都没有」同义。
-pub fn admin_panels() -> Vec<proto::AdminPanel> {
-    let providers = runtime::provider_infos();
+fn collect_admin_panels(providers: &[proto::ProviderInfo]) -> Vec<proto::AdminPanel> {
     let mut panels: Vec<proto::AdminPanel> = Vec::new();
     for info in providers {
-        for panel in info.admin_panels {
+        for panel in &info.admin_panels {
             // `Unknown` 是「新插件配旧网关」的降级位，界面不认识它，
             // 别让它出现在清单里
-            if panel != proto::AdminPanel::Unknown && !panels.contains(&panel) {
-                panels.push(panel);
+            if *panel != proto::AdminPanel::Unknown && !panels.contains(panel) {
+                panels.push(panel.clone());
             }
         }
     }
     panels
+}
+
+pub fn admin_panels() -> Vec<proto::AdminPanel> {
+    collect_admin_panels(&runtime::provider_infos())
 }
 
 /// 某一家是否申报了某个管理面板（面板要按 provider 定位时用）。
@@ -200,22 +225,89 @@ pub fn checkin_of(provider: &str) -> Option<proto::CheckinInfo> {
     provider_info(provider)?.checkin
 }
 
+/// 领取能力未归入新手福利或套餐时，作为独立的手动活动福利展示。
+///
+/// 排除仅支持分档日活保活（`keepalive`/`claim`/`full`，无普通签到）或仅支持按需领套餐
+/// （`daily: false` + `capabilities.checkin` + `CheckinMode::Checkin`）的提供商，
+/// 它们不返回 `{ campaigns: [...] }` 结构。
+fn is_campaign_provider(info: &proto::ProviderInfo) -> bool {
+    info.capabilities.claims
+        && info.checkin.as_ref().is_some_and(|checkin| {
+            if checkin.onboarding || checkin.plans || checkin.growth {
+                return false;
+            }
+            let daily_activity_only = checkin.daily
+                && !info.capabilities.checkin
+                && checkin.modes.iter().any(|mode| {
+                    matches!(
+                        mode,
+                        proto::CheckinMode::Keepalive
+                            | proto::CheckinMode::Claim
+                            | proto::CheckinMode::Full
+                    )
+                });
+            let on_demand_checkin_only = !checkin.daily
+                && info.capabilities.checkin
+                && checkin.modes.contains(&proto::CheckinMode::Checkin);
+            !daily_activity_only && !on_demand_checkin_only
+        })
+}
+
+pub fn has_campaign_rewards(provider: &str) -> bool {
+    provider_info(provider).is_some_and(|info| is_campaign_provider(&info))
+}
+
 /// 全部申报的签到能力（`provider id → 申报`）。
 ///
 /// 只收申报过的家 —— 旧插件不申报时不在表里，调用方走内置兜底
 /// （`Capabilities::checkin`），升级因此是渐进的。
-pub fn checkin_features() -> serde_json::Map<String, serde_json::Value> {
+fn collect_checkin_features(providers: &[proto::ProviderInfo]) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
-    let providers = runtime::provider_infos();
     for info in providers {
-        let Some(checkin) = info.checkin else {
+        let Some(checkin) = &info.checkin else {
             continue;
         };
-        if let Ok(value) = serde_json::to_value(&checkin) {
+        if let Ok(value) = serde_json::to_value(checkin) {
             map.insert(info.id.as_str().to_string(), value);
         }
     }
     map
+}
+
+pub fn checkin_features() -> serde_json::Map<String, serde_json::Value> {
+    collect_checkin_features(&runtime::provider_infos())
+}
+
+/// 签到中心单次构建所需的插件申报快照（只锁并读取一次已加载提供商信息）。
+pub struct CheckinProviderMetadata {
+    pub admin_panels: Vec<proto::AdminPanel>,
+    pub checkin_features: serde_json::Map<String, serde_json::Value>,
+    pub checkin_by_provider: HashMap<String, proto::CheckinInfo>,
+    pub campaign_providers: std::collections::HashSet<String>,
+}
+
+pub fn checkin_provider_metadata() -> CheckinProviderMetadata {
+    let providers = runtime::provider_infos();
+    let admin_panels = collect_admin_panels(&providers);
+    let checkin_features = collect_checkin_features(&providers);
+    let mut checkin_by_provider = HashMap::new();
+    let mut campaign_providers = std::collections::HashSet::new();
+    for info in providers {
+        let id = info.id.as_str().to_string();
+        let is_campaign = is_campaign_provider(&info);
+        if let Some(checkin) = info.checkin {
+            if is_campaign {
+                campaign_providers.insert(id.clone());
+            }
+            checkin_by_provider.insert(id, checkin);
+        }
+    }
+    CheckinProviderMetadata {
+        admin_panels,
+        checkin_features,
+        checkin_by_provider,
+        campaign_providers,
+    }
 }
 
 /// 这次写失败是不是「帧太大」（issue #379）。
@@ -236,6 +328,7 @@ fn is_frame_too_large(error: &std::io::Error) -> bool {
 pub struct HostStatus {
     /// 子进程是否在跑。
     pub running: bool,
+    pub ready: bool,
     /// 已加载的 provider id 列表。
     pub providers: Vec<String>,
     /// 连续崩溃次数（> 0 说明这个包不稳）。
@@ -250,6 +343,7 @@ pub struct HostStatus {
 pub struct Host {
     /// 启动参数。
     options: HostOptions,
+    embedded: wasm::Embedded,
     activity: Arc<activity::Activity>,
     /// 当前代进程的写端；退出状态由 ProcessRun 独立持有。
     inner: Mutex<Option<Inner>>,
@@ -289,6 +383,9 @@ pub struct Host {
     last_error: StdMutex<Option<String>>,
     /// 已加载的 provider（`init` 之后填）。
     providers: StdMutex<Vec<proto::ProviderInfo>>,
+    provider_settings: StdMutex<std::collections::BTreeMap<String, provider_settings::Schema>>,
+    error_rules: StdMutex<std::collections::BTreeMap<String, crate::server::config::error_policy::DeclaredErrorPolicy>>,
+    usage_policies: StdMutex<std::collections::BTreeMap<String, usage_policy::UsageQueryPolicy>>,
     /// 回调处理器（网关侧实现，见 [`GatewayCallbacks`]）。
     callbacks: Arc<dyn GatewayCallbacks>,
 }
@@ -345,7 +442,7 @@ pub(crate) struct StreamCall {
     /// 本次调用的 RPC id（归还额度、取消时点名用）。
     pub id: i64,
     /// head / chunk / 收尾事件（顺序即协议顺序）。
-    pub events: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
+    pub events: StreamEvents,
 }
 
 const CALLBACK_FORBIDDEN: &str = "forbidden";
@@ -355,6 +452,7 @@ impl Host {
     pub fn new(options: HostOptions, callbacks: Arc<dyn GatewayCallbacks>) -> Self {
         Self {
             options,
+            embedded: wasm::Embedded::default(),
             activity: Arc::new(activity::Activity::default()),
             inner: Mutex::new(None),
             lifecycle: StdMutex::new(()),
@@ -372,6 +470,9 @@ impl Host {
             running: AtomicBool::new(false),
             last_error: StdMutex::new(None),
             providers: StdMutex::new(Vec::new()),
+            provider_settings: StdMutex::new(std::collections::BTreeMap::new()),
+            error_rules: StdMutex::new(std::collections::BTreeMap::new()),
+            usage_policies: StdMutex::new(std::collections::BTreeMap::new()),
             callbacks,
         }
     }
@@ -393,10 +494,12 @@ impl Host {
             // 这里用 try_lock 之外的方式判断「在跑」：`inner` 是 tokio Mutex，
             // 同步上下文不能 await。改用一个原子标志 —— 见 `running` 字段。
             running: self.running.load(Ordering::Acquire),
+            ready: self.ready(),
             providers,
             crashes: self.crashes.lock().map(|c| *c).unwrap_or(0),
             disabled: self.disabled.load(Ordering::Acquire),
-            last_error: self.last_error.lock().ok().and_then(|e| e.clone()),
+            last_error: if self.options.startup.as_ref().is_some_and(startup::Attempt::pending) { None }
+                else { self.last_error.lock().ok().and_then(|e| e.clone()) },
         }
     }
 
@@ -443,6 +546,11 @@ impl Host {
                 self.callbacks.log_context(level, message, frame.params.unwrap_or(serde_json::Value::Null));
             }
             Some("head") => self.deliver_head(frame),
+            Some("startup") if self.options.script => {
+                if let (Some(attempt), Some(params)) = (&self.options.startup, &frame.params) {
+                    if !self.ready() { attempt.progress(params); }
+                }
+            }
             Some("chunk") => self.deliver_chunk(frame),
             // `end` 等未来事件：旧网关忽略，不报错（向前兼容）
             _ => {}
@@ -532,6 +640,19 @@ impl Host {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, proto::WireError> {
+        self.call_coded_with_cancel(method, params, timeout, None).await
+    }
+
+    pub async fn call_coded_with_cancel(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<serde_json::Value, proto::WireError> {
+        if self.options.wasm.is_some() {
+            return self.call_wasm_with_cancel(method, params, timeout, cancel).await;
+        }
         let lease = if matches!(method, proto::methods::gateway::INIT | proto::methods::gateway::SHUTDOWN | proto::methods::gateway::ABORT) {
             None
         } else {
@@ -577,7 +698,25 @@ impl Host {
                 code,
             ));
         }
-        match tokio::time::timeout(timeout, rx).await {
+        let wait_result = if let Some(token) = cancel {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    Box::pin(self.abort(id)).await;
+                    if let Ok(mut map) = self.pending.lock() {
+                        map.remove(&id);
+                    }
+                    return Err(proto::WireError::with_code(
+                        "登录已取消",
+                        proto::WireError::ABORTED,
+                    ));
+                }
+                res = tokio::time::timeout(timeout, rx) => res,
+            }
+        } else {
+            tokio::time::timeout(timeout, rx).await
+        };
+        match wait_result {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(proto::WireError::with_code(
@@ -591,7 +730,7 @@ impl Host {
                 }
                 Err(proto::WireError::with_code(
                     format!("插件调用超时（{method}）"),
-                    proto::WireError::INTERNAL,
+                    if method == proto::methods::gateway::INIT { "plugin_init_timeout" } else { proto::WireError::INTERNAL },
                 ))
             }
         }
@@ -627,6 +766,7 @@ impl Host {
         method: &str,
         params: serde_json::Value,
     ) -> Result<StreamCall, String> {
+        if self.options.wasm.is_some() { return self.open_wasm_stream(params).await; }
         let lease = self.activity.acquire().ok_or_else(|| "插件正在切换或已关闭".to_string())?;
         self.ensure().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -672,11 +812,12 @@ impl Host {
             return Err(format!("写插件失败: {e}"));
         }
         opening.id = None;
-        Ok(StreamCall { id, events: event_rx })
+        Ok(StreamCall { id, events: event_rx.into() })
     }
 
     /// 消费端结束不代表插件已完成；登记与租约由终态应答或进程退出释放。
     pub fn close_stream(&self, id: i64) -> bool {
+        if self.options.wasm.is_some() { return self.abort_wasm(id); }
         if let Ok(mut guard) = self.streams.lock() {
             if let Some(stream) = guard.get_mut(&id) {
                 stream.closed = true;
@@ -688,6 +829,7 @@ impl Host {
 
     /// 取消一条在途的流式调用。
     pub async fn abort(&self, id: i64) {
+        if self.options.wasm.is_some() { self.abort_wasm(id); return; }
         let _ = self.call_coded(
             proto::methods::gateway::ABORT,
             serde_json::json!({ "id": id }),
@@ -697,6 +839,7 @@ impl Host {
 
     /// 归还背压额度。
     pub async fn credit(&self, id: i64, n: usize) {
+        if self.options.wasm.is_some() { self.credit_wasm(id, n); return; }
         let frame = proto::Frame {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             method: Some(proto::methods::gateway::CREDIT.to_string()),
@@ -717,7 +860,10 @@ impl HostStatus {
                 self.last_error.as_deref().unwrap_or("原因未知")
             );
         }
-        if self.running {
+        if self.running && !self.ready {
+            return "插件正在初始化，尚未就绪".to_string();
+        }
+        if self.ready {
             return format!("插件运行中，已加载 {} 家提供商", self.providers.len());
         }
         match &self.last_error {

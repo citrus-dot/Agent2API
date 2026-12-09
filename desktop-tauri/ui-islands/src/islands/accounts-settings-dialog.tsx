@@ -9,7 +9,9 @@ import {
 import '../styles/accounts-settings-dialog.css'
 import { t } from '../i18n'
 import {
-  ACCOUNT_CONCURRENCY_MAX as CONC_MAX, errorMessage, esc, shared, toast,
+  ACCOUNT_CONCURRENCY_MAX as CONC_MAX, ACCOUNT_RPM_MAX as RPM_MAX,
+  ACCOUNT_RPM_WAIT_DEFAULT as RPM_WAIT_DEFAULT, ACCOUNT_RPM_WAIT_MAX as RPM_WAIT_MAX,
+  errorMessage, esc, shared, toast,
   type AccountRecord, type LimiterGroup,
 } from './accounts-shared'
 import {
@@ -28,10 +30,15 @@ import { limiterDraftOf, LimiterSection, readLimiterChanges } from './accounts-d
 import { allAccounts, findAccount, syncBalancesSnapshot } from './accounts-data'
 import { refreshSavedAccounts, updateAccountConfirmed } from './accounts-update'
 import { draftOfProxy, ProxyForm, readProxyDraft, type ProxyDraft, type ProxyPayload } from './accounts-proxy-form'
+import { UserAgentInput, useUserAgentPresets, userAgentEditable } from './add-account-user-agent'
 import {
   AccountSettingsIcon, BalanceTokenField, CustomCredentialFields, ProviderSection, SettingGroup,
   type ProviderSettings,
 } from './accounts-settings-fields'
+import {
+  extraBodyEqual, formatExtraBodyDraft, headersEqual, headersRecordToRows, normalizeExtraBodyMode,
+  parseExtraBodyDraft, parseHeaderRows, type CustomHeaderRow, type ExtraBodyMode,
+} from '../../../ui-shared/custom-provider-payload'
 
 type AccountLike = AccountRecord
 type PaneId = 'basic' | 'credential' | 'query' | 'limiter' | 'network' | 'provider'
@@ -45,16 +52,19 @@ function labelOf(account: AccountLike | null | undefined): string {
   return displayNameOf(account) || account?.id || ''
 }
 
-export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane = 'basic', routeContext }: {
+export function AccountSettingsDialog({ id, onClose, initialAccount, routeContext }: {
   id: string; onClose: () => void
   initialAccount?: AccountRecord
-  initialPane?: PaneId
   routeContext?: React.ReactNode
 }) {
   const [account, setAccount] = React.useState(() => initialAccount || findAccount(id))
   const [enabled, setEnabled] = React.useState(account?.enabled !== false)
   const [allowRouteSkip, setAllowRouteSkip] = React.useState(account?.allowRouteSkip !== false)
   const [name, setName] = React.useState(account?.name || '')
+  /** 账号级自定义 User-Agent 草稿（空串 = 用该家自己的默认值） */
+  const [userAgent, setUserAgent] = React.useState(account?.userAgent || '')
+  const uaPresets = useUserAgentPresets()
+  const uaEditable = account?.userAgentOverridable ?? userAgentEditable(providerOf(account || { id }))
   const [proxyDraft, setProxyDraft] = React.useState<ProxyDraft>(() => draftOfProxy(account?.proxy))
   const [balanceToken, setBalanceToken] = React.useState('')
   // ZCode 的「使用哪个套餐」草稿（非 ZCode 账号恒为空串，那一段也不渲染）
@@ -67,6 +77,9 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   const [providerBaseUrl, setProviderBaseUrl] = React.useState('')
   /** 客户端形态伪装草稿（'' = 不伪装；'opencode' = 按官方 CLI 形状补齐请求） */
   const [providerEmulation, setProviderEmulation] = React.useState('')
+  const [providerHeaders, setProviderHeaders] = React.useState<CustomHeaderRow[]>([])
+  const [providerExtraBodyText, setProviderExtraBodyText] = React.useState('')
+  const [providerExtraBodyMode, setProviderExtraBodyMode] = React.useState<ExtraBodyMode>('default')
   /** 自定义账号的凭证草稿：新 Key（留空 = 不改，走「清除」按钮）与「无需鉴权」勾选 */
   const [apiKeyDraft, setApiKeyDraft] = React.useState('')
   const [noAuthDraft, setNoAuthDraft] = React.useState(account?.noAuth === true)
@@ -81,22 +94,27 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   // 「限制器」段的草稿（余额 / Token 规则列表）：与查询设置同一 gating
   const [limiterDraft, setLimiterDraft] = React.useState<LimiterGroup[]>(() => limiterDraftOf(account))
   // 分组导航的当前页（弹窗按账号 id 挂载，切账号自然回到「基本」）
-  const [pane, setPane] = React.useState<PaneId>(initialPane)
+  const [pane, setPane] = React.useState<PaneId>('basic')
   // 并发上限草稿（原列表 ⋯ 菜单的 conc-dialog 迁入「基本」分组）：0~999，0 = 不限
   const [concDraft, setConcDraft] = React.useState(() => String(Number(account?.maxConcurrent) || 0))
+  // 请求速率上限（RPM，0 = 不限）与超速最长等待时间（秒，默认 60，0 = 不等待）
+  const [rpmDraft, setRpmDraft] = React.useState(() => String(Number(account?.maxRpm) || 0))
+  const [rpmWaitDraft, setRpmWaitDraft] = React.useState(() =>
+    String(typeof account?.rpmWaitSeconds === 'number' ? account.rpmWaitSeconds : RPM_WAIT_DEFAULT),
+  )
   const [confirming, setConfirming] = React.useState(false)
   const actionLock = React.useRef(false)
   const paneScroll = React.useRef<HTMLDivElement | null>(null)
   const panePositions = React.useRef<Partial<Record<PaneId, number>>>({})
   const initial = React.useRef({
-    enabled, allowRouteSkip, name, proxyDraft, planChannel, usageDraft,
-    balanceQueryDraft, limiterDraft, concDraft, noAuthDraft,
+    enabled, allowRouteSkip, name, userAgent, proxyDraft, planChannel, usageDraft,
+    balanceQueryDraft, limiterDraft, concDraft, rpmDraft, rpmWaitDraft, noAuthDraft,
   })
   const credentialLabel = providerOf(account).startsWith('custom-') ? t('凭证设置') : t('凭证与套餐')
   const paneInfo: Record<PaneId, { title: string; description: string; icon: string }> = {
     basic: { title: t('基本信息'), description: t('设置账号名称、启用状态与转发行为。'), icon: 'sliders' },
     credential: { title: credentialLabel, description: t('管理当前账号的凭证与可用套餐。'), icon: 'key' },
-    query: { title: t('查询设置'), description: t('配置余额查询凭证与自动刷新间隔。'), icon: 'refresh' },
+    query: { title: t('查询设置'), description: t('配置余额查询凭证、自动刷新间隔与失败重试。'), icon: 'refresh' },
     limiter: { title: t('限制器'), description: t('用明确的规则保护当前账号的额度。'), icon: 'shield' },
     network: { title: t('网络'), description: t('设置当前账号访问上游的出网方式。'), icon: 'proxies' },
     provider: { title: t('连接设置'), description: t('统一管理提供商的协议、地址与兼容选项。'), icon: 'agent' },
@@ -126,6 +144,9 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
       setProviderProtocol(found.protocol || 'chat_completions')
       setProviderBaseUrl(found.baseUrl || '')
       setProviderEmulation(typeof found.clientEmulation === 'string' ? found.clientEmulation : '')
+      setProviderHeaders(headersRecordToRows(found.headers))
+      setProviderExtraBodyText(formatExtraBodyDraft(found.extraBody))
+      setProviderExtraBodyMode(normalizeExtraBodyMode(found.extraBodyMode))
     }).catch(() => { /* 目录不可用：退化成「不是自定义家」，不注入那一段 */ })
     return () => { alive = false }
   }, [id])
@@ -173,9 +194,21 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   const providerCount = peers.length + 1
   const before = initial.current
   const same = (left: unknown, right: unknown): boolean => JSON.stringify(left) === JSON.stringify(right)
+  const parsedHeaders = React.useMemo(() => parseHeaderRows(providerHeaders, t), [providerHeaders])
+  const parsedExtraBody = React.useMemo(() => parseExtraBodyDraft(providerExtraBodyText, t), [providerExtraBodyText])
+  const providerHeadersDirty = Boolean(provider && (
+    'error' in parsedHeaders || !headersEqual(provider.headers, parsedHeaders.headers)
+  ))
+  const providerExtraBodyDirty = Boolean(provider && (
+    'error' in parsedExtraBody || !extraBodyEqual(provider.extraBody, parsedExtraBody.extraBody)
+  ))
+  const providerExtraBodyModeDirty = Boolean(
+    provider && providerExtraBodyMode !== normalizeExtraBodyMode(provider.extraBodyMode),
+  )
   const dirtyPanes: Record<PaneId, boolean> = {
     basic: enabled !== before.enabled || allowRouteSkip !== before.allowRouteSkip
-      || (name.trim() || before.name) !== before.name || concDraft !== before.concDraft,
+      || (name.trim() || before.name) !== before.name || userAgent.trim() !== before.userAgent
+      || concDraft !== before.concDraft || rpmDraft !== before.rpmDraft || rpmWaitDraft !== before.rpmWaitDraft,
     credential: Boolean(balanceToken.trim() || apiKeyDraft.trim())
       || noAuthDraft !== before.noAuthDraft || planChannel !== before.planChannel,
     query: !same(usageDraft, before.usageDraft) || !same(balanceQueryDraft, before.balanceQueryDraft),
@@ -184,6 +217,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
     provider: Boolean(provider && (
       providerName.trim() !== (provider.name || '') || providerProtocol !== (provider.protocol || 'chat_completions')
       || providerBaseUrl.trim() !== (provider.baseUrl || '') || providerEmulation !== (provider.clientEmulation || '')
+      || providerHeadersDirty || providerExtraBodyDirty || providerExtraBodyModeDirty
     )),
   }
   const dirtyCount = Object.values(dirtyPanes).filter(Boolean).length
@@ -355,7 +389,10 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   }
 
   /** 读「提供商」那一段的改动：没这一段（内置家）或字段都没动 → null（不提交） */
-  function readProviderPatch(): { error: string } | { id: string; name: string; protocol: string; baseUrl: string; clientEmulation: string } | null {
+  function readProviderPatch(): { error: string } | {
+    id: string; name: string; protocol: string; baseUrl: string; clientEmulation: string
+    headers: Record<string, string>; extraBody: Record<string, unknown>; extraBodyMode: ExtraBodyMode
+  } | null {
     if (!provider) return null
     const nextName = providerName.trim()
     const nextBase = providerBaseUrl.trim()
@@ -368,14 +405,23 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
     } catch {
       return { error: t('请填写有效的 HTTP 或 HTTPS 地址') }
     }
+    if ('error' in parsedHeaders) return { error: parsedHeaders.error }
+    if ('error' in parsedExtraBody) return { error: parsedExtraBody.error }
     const beforeEmulation = typeof provider.clientEmulation === 'string' ? provider.clientEmulation : ''
+    const beforeMode = normalizeExtraBodyMode(provider.extraBodyMode)
     if (
       provider.name === nextName && provider.protocol === providerProtocol
       && provider.baseUrl === nextBase && beforeEmulation === providerEmulation
+      && headersEqual(provider.headers, parsedHeaders.headers)
+      && extraBodyEqual(provider.extraBody, parsedExtraBody.extraBody)
+      && beforeMode === providerExtraBodyMode
     ) return null
     return {
       id: provider.id, name: nextName, protocol: providerProtocol,
       baseUrl: nextBase, clientEmulation: providerEmulation,
+      headers: parsedHeaders.headers,
+      extraBody: parsedExtraBody.extraBody,
+      extraBodyMode: providerExtraBodyMode,
     }
   }
 
@@ -427,6 +473,26 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
     const concNext = Math.min(CONC_MAX, Math.round(concRaw))
     const concCurrent = Number(target.maxConcurrent) || 0
     const concPatch: Record<string, unknown> = concNext !== concCurrent ? { maxConcurrent: concNext } : {}
+    const rpmRaw = Number(rpmDraft.trim() || '0')
+    if (!Number.isFinite(rpmRaw) || !Number.isInteger(rpmRaw) || rpmRaw < 0 || rpmRaw > RPM_MAX) {
+      selectPane('basic')
+      setStatus(<span className='text-destructive'>{t('请求速率上限必须是 0~{max} 的整数', { max: RPM_MAX })}</span>)
+      toast(t('请求速率上限必须是 0~{max} 的整数', { max: RPM_MAX }), 'err')
+      return
+    }
+    const rpmWaitRaw = Number(rpmWaitDraft.trim() || '0')
+    if (!Number.isFinite(rpmWaitRaw) || !Number.isInteger(rpmWaitRaw) || rpmWaitRaw < 0 || rpmWaitRaw > RPM_WAIT_MAX) {
+      selectPane('basic')
+      setStatus(<span className='text-destructive'>{t('超速最长等待必须是 0~{max} 的整数秒', { max: RPM_WAIT_MAX })}</span>)
+      toast(t('超速最长等待必须是 0~{max} 的整数秒', { max: RPM_WAIT_MAX }), 'err')
+      return
+    }
+    const rpmCurrent = Number(target.maxRpm) || 0
+    const rpmWaitCurrent = typeof target.rpmWaitSeconds === 'number' ? target.rpmWaitSeconds : RPM_WAIT_DEFAULT
+    const rpmPatch: Record<string, unknown> = {
+      ...(rpmRaw !== rpmCurrent ? { maxRpm: rpmRaw } : {}),
+      ...(rpmWaitRaw !== rpmWaitCurrent ? { rpmWaitSeconds: rpmWaitRaw } : {}),
+    }
     if (providerPatch && !await askConfirmation(t('保存提供商共用配置？'),
       t('「{name}」名下 {count} 个账号共用这些连接设置。修改协议或 Base URL 可能中断正在进行的请求。',
         { name: provider?.name || provider?.id || '', count: providerCount }), t('确认保存'))) return
@@ -449,8 +515,12 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
       // accounts-data 的 reorderQueue）。设置弹窗只改「账号自身」的属性，
       // 一次「改备注名」不该顺手把顺序也提交一遍
       const nextName = name.trim() || target.name
+      // 空串 = 清除自定义 UA（后端 `apply_patch` 把空串解释成「回到该家默认」）。
+      // 只在真的改了时带上，避免每次保存都多一条「User-Agent → 默认」的变更日志。
+      const nextUserAgent = userAgent.trim()
       const saved = await updateAccountConfirmed(id, {
         ...(nextName !== target.name ? { name: nextName } : {}),
+        ...(uaEditable && nextUserAgent !== (target.userAgent || '').trim() ? { userAgent: nextUserAgent } : {}),
         enabled,
         allowRouteSkip,
         proxy,
@@ -458,6 +528,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
         ...planPatch,
         ...credentialPatch,
         ...concPatch,
+        ...rpmPatch,
         ...(balanceQueryPatch ? { balanceQuery: balanceQueryPatch } : {}),
         ...(usageChanges && 'patch' in usageChanges ? usageChanges.patch : {}),
         ...(limiterChanges && 'patch' in limiterChanges ? limiterChanges.patch : {}),
@@ -589,7 +660,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
                 </span>
               </div>
               <div ref={paneScroll} className='acct-dlg-scroll' aria-busy={busy}>
-                <div className='acct-dlg-pane' inert={interactionBusy ? true : undefined}>
+                <div className='acct-dlg-pane' inert={busy || confirming ? true : undefined}>
                   {pane === 'basic' ? (
                     <>
                       <SettingGroup title={t('账号信息')}>
@@ -620,9 +691,33 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
                           <Input id='account-conc-input' type='number' min={0} max={CONC_MAX} step={1}
                             value={concDraft} onChange={event => setConcDraft(event.currentTarget.value)} />
                         </Field>
+                        <Field className='acct-dlg-concurrency'>
+                          <div><FieldLabel htmlFor='account-rpm-input'>{t('请求速率上限（RPM）')}</FieldLabel>
+                            <FieldDescription>{t('每分钟最多发出的请求数（60 秒滑动窗口）；超速时优先切换其他账号，全满后排队等待。')}</FieldDescription>
+                          </div>
+                          <Input id='account-rpm-input' type='number' min={0} max={RPM_MAX} step={1}
+                            value={rpmDraft} onChange={event => setRpmDraft(event.currentTarget.value)} />
+                        </Field>
+                        {Number(rpmDraft) > 0 ? <Field className='acct-dlg-concurrency'>
+                          <div><FieldLabel htmlFor='account-rpm-wait-input'>{t('超速最长等待（秒）')}</FieldLabel>
+                            <FieldDescription>{t('可用账号均达速率上限时的最长排队时长；填 0 表示不等待，直接返回 429。')}</FieldDescription>
+                          </div>
+                          <Input id='account-rpm-wait-input' type='number' min={0} max={RPM_WAIT_MAX} step={1}
+                            value={rpmWaitDraft} onChange={event => setRpmWaitDraft(event.currentTarget.value)} />
+                        </Field> : null}
                       </SettingGroup>
                       <p className='detail acct-dlg-hint'>{concDefault > 0
-                        ? t('0 = 按本家默认 {default}', { default: concDefault }) : t('0 = 不限')}</p>
+                        ? t('并发 0 = 按本家默认 {default}；速率 0 = 不限', { default: concDefault }) : t('0 = 不限')}</p>
+                      {uaEditable ? <SettingGroup title={t('请求标识')}>
+                        <Field className='acct-dlg-field'>
+                          <FieldLabel htmlFor='account-user-agent'>User-Agent</FieldLabel>
+                          <UserAgentInput id='account-user-agent' value={userAgent}
+                            onChange={setUserAgent} presets={uaPresets} disabled={interactionBusy} />
+                          <FieldDescription>
+                            {t('用于当前账号的对话、余额查询、模型拉取、模型测试、签到及凭证刷新等上游请求。留空使用提供商默认值；可选预置或直接填写。')}
+                          </FieldDescription>
+                        </Field>
+                      </SettingGroup> : null}
                       {routeContext ? <div className='acct-dlg-route-context'>{routeContext}</div>
                         : <p className='detail acct-dlg-group-note'><AccountSettingsIcon name='route' size={14} />
                           {t('在账号列表中拖动分组或行首把手，调整转发顺序。')}</p>}
@@ -647,7 +742,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
                   </> : null}
 
                   {pane === 'query' && supportsUsage(target) ? <>
-                    <SettingGroup title={t('自动查询余额')}>
+                    <SettingGroup title={t('余额查询')}>
                       <UsageSettingsSection draft={usageDraft} onChange={setUsageDraft} />
                     </SettingGroup>
                     {balanceSpec ? <SettingGroup title={t('查询凭证')} action={<Badge variant='secondary' shape='tag'>{balanceSpec.label}</Badge>}>
@@ -669,7 +764,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
                     <SettingGroup title={t('出网方式')}>
                       <ProxyForm draft={proxyDraft} onChange={setProxyDraft} idPrefix='account-proxy' allowRotate={allowRotate} />
                       {account.proxy?.error ? <p className='detail text-destructive acct-dlg-block'>
-                        {t('当前代理不可用：{error}（转发时会回退直连）', { error: account.proxy.error })}
+                        {t('当前代理不可用：{error}（不会自动改为直连）', { error: account.proxy.error })}
                       </p> : null}
                     </SettingGroup>
                     <p className='detail acct-dlg-group-note'><AccountSettingsIcon name='shield' size={14} />{t('代理只作用于当前账号，不改变其他账号的出网方式。')}</p>
@@ -677,8 +772,11 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
                   {pane === 'provider' && provider ? <ProviderSection provider={provider} count={providerCount}
                     name={providerName} protocol={providerProtocol} baseUrl={providerBaseUrl}
                     accountBaseUrl={target.baseUrl || ''} emulation={providerEmulation}
+                    headers={providerHeaders} extraBodyText={providerExtraBodyText} extraBodyMode={providerExtraBodyMode}
                     onName={setProviderName} onProtocol={setProviderProtocol} onBaseUrl={setProviderBaseUrl}
-                    onEmulation={setProviderEmulation} onClearAccountBaseUrl={() => void clearAccountBaseUrl()}
+                    onEmulation={setProviderEmulation} onHeaders={setProviderHeaders}
+                    onExtraBodyText={setProviderExtraBodyText} onExtraBodyMode={setProviderExtraBodyMode}
+                    onClearAccountBaseUrl={() => void clearAccountBaseUrl()}
                     disabled={interactionBusy} onRemove={() => void removeProvider()} onModels={() => void openModels()} /> : null}
                 </div>
               </div>

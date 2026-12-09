@@ -110,16 +110,53 @@ fn log_query(params: &Params) -> Result<LogQuery, Response> {
     Ok(query)
 }
 
+fn fill_usage_context(store: &crate::server::core::account_store::AccountStore, entry: &mut logs_store::LogEntry) {
+    let Some(data) = entry.data.as_mut().and_then(Value::as_object_mut) else { return; };
+    if data.get("action").and_then(Value::as_str) != Some("usage.query") { return; }
+    let missing_provider = data.get("provider").and_then(Value::as_str).is_none_or(str::is_empty);
+    let missing_name = data.get("accountName").and_then(Value::as_str).is_none_or(str::is_empty);
+    if !missing_provider && !missing_name { return; }
+    let Some(id) = data.get("account").and_then(Value::as_str) else { return; };
+    let Some(account) = store.route_account(id) else { return; };
+    if missing_provider {
+        if let Some(provider) = account.get("provider").and_then(Value::as_str) {
+            data.insert("provider".to_string(), json!(provider));
+            if data.get("providerLabel").and_then(Value::as_str).is_none_or(str::is_empty) {
+                data.insert("providerLabel".to_string(), json!(crate::server::core::providers::label_of(provider)));
+            }
+        }
+    }
+    if missing_name {
+        if let Some(name) = account.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+            data.insert("accountName".to_string(), json!(name));
+        }
+    }
+}
+
 /// GET /api/logs
-pub async fn query_logs(State(_state): State<ServerState>, Query(params): Query<Params>) -> Response {
+pub async fn query_logs(State(state): State<ServerState>, Query(params): Query<Params>) -> Response {
     let store = match store_or_error() {
         Ok(store) => store,
         Err(response) => return response,
     };
 
     let query = match log_query(&params) { Ok(query) => query, Err(response) => return response };
-
-    let result = store.query(&query);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut result = store.query(&query);
+        for entry in &mut result.entries { fill_usage_context(state.store(), entry); }
+        for group in &mut result.groups {
+            fill_usage_context(state.store(), &mut group.entry);
+            for entry in &mut group.entries { fill_usage_context(state.store(), entry); }
+        }
+        result
+    }).await;
+    let result = match result {
+        Ok(value) => value,
+        Err(error) => {
+            logging::log("[Logs]", &format!("❌ 日志查询任务失败: {error}"));
+            return crate::server::errors::management_error(500, "日志查询失败");
+        }
+    };
     let mut data = match serde_json::to_value(&result) {
         Ok(value) => value,
         Err(error) => {
@@ -139,7 +176,14 @@ pub async fn stats_logs(State(_state): State<ServerState>) -> Response {
         Ok(store) => store,
         Err(response) => return response,
     };
-    let mut data = match serde_json::to_value(store.stats()) {
+    let stats = match tokio::task::spawn_blocking(move || store.stats()).await {
+        Ok(value) => value,
+        Err(error) => {
+            logging::log("[Logs]", &format!("❌ 日志统计任务失败: {error}"));
+            return crate::server::errors::management_error(500, "日志统计失败");
+        }
+    };
+    let mut data = match serde_json::to_value(stats) {
         Ok(value) => value,
         Err(error) => {
             logging::log("[Logs]", &format!("❌ 日志统计序列化失败: {error}"));
@@ -154,7 +198,7 @@ pub async fn stats_logs(State(_state): State<ServerState>) -> Response {
 
 /// DELETE /api/logs?level=&category=&keyword=&start=&end=&all=
 ///
-/// 带筛选参数时**只删命中的条目**（「清空筛选结果」—— 与 GET 同一份过滤链，
+/// 带生效的筛选参数时**只删命中的条目**（「清空筛选结果」—— 与 GET 同一份过滤链，
 /// 界面上筛出什么就删什么）；清空全部必须**显式**带 `all=1`
 /// （不带的空请求给 400）—— 护栏的理由见下面 `explicit_all` 的注释。
 /// 全清沿用 `clear()` 的原语义（id 重新从 1 数起，导航徽标的已读水位有对应处理）。
@@ -165,14 +209,7 @@ pub async fn clear_logs(State(_state): State<ServerState>, Query(params): Query<
         Err(response) => return response,
     };
     let query = match log_query(&params) { Ok(query) => query, Err(response) => return response };
-    let has_filters = query.level.as_deref().map_or(false, |level| logs_store::LEVELS.contains(&level.trim().to_lowercase().as_str()))
-        || query.category.as_deref().map_or(false, |category| logs_store::CATEGORIES.iter().any(|(key, _)| *key == category.trim().to_lowercase()))
-        || query.keyword.as_deref().map_or(false, |keyword| !keyword.trim().is_empty())
-        || query.start.is_some()
-        || query.end.is_some()
-        || query.until_id.is_some()
-        || query.since_id.is_some()
-        || query.view != LogView::All;
+    let has_filters = query.has_filters();
 
     if !has_filters {
         // ── 护栏：无筛选参数时必须显式声明 all=1 才全清 ──────────────
@@ -186,7 +223,13 @@ pub async fn clear_logs(State(_state): State<ServerState>, Query(params): Query<
                 "未指定筛选条件：要清空全部日志请显式带 all=1",
             );
         }
-        let stats = store.clear();
+        let stats = match tokio::task::spawn_blocking(move || store.clear()).await {
+            Ok(value) => value,
+            Err(error) => {
+                logging::log("[Logs]", &format!("❌ 日志清空任务失败: {error}"));
+                return crate::server::errors::management_error(500, "日志清空失败");
+            }
+        };
         logging::log("[Logs]", "运行日志已清空");
         return match serde_json::to_value(stats) {
             Ok(value) => ok_json(value),
@@ -197,7 +240,13 @@ pub async fn clear_logs(State(_state): State<ServerState>, Query(params): Query<
         };
     }
 
-    let (removed, stats) = store.clear_where(&query);
+    let (removed, stats) = match tokio::task::spawn_blocking(move || store.clear_where(&query)).await {
+        Ok(value) => value,
+        Err(error) => {
+            logging::log("[Logs]", &format!("❌ 按筛选清空日志任务失败: {error}"));
+            return crate::server::errors::management_error(500, "日志清空失败");
+        }
+    };
     logging::log(
         "[Logs]",
         &format!("已按筛选条件清空 {removed} 条日志"),
@@ -224,7 +273,16 @@ pub async fn download_logs(State(_state): State<ServerState>, Query(params): Que
         Err(response) => return response,
     };
     let query = match log_query(&params) { Ok(query) => query, Err(response) => return response };
-    let body = if params.is_empty() { store.to_jsonl() } else { store.to_jsonl_where(&query) };
+    let empty = params.is_empty();
+    let body = match tokio::task::spawn_blocking(move || {
+        if empty { store.to_jsonl() } else { store.to_jsonl_where(&query) }
+    }).await {
+        Ok(text) => text,
+        Err(error) => {
+            logging::log("[Logs]", &format!("❌ 日志导出任务失败: {error}"));
+            return crate::server::errors::management_error(500, "日志导出失败");
+        }
+    };
     let filename = format!("workbuddy-logs-{}.jsonl", file_stamp());
 
     let mut response = Response::builder()

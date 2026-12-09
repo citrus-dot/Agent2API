@@ -3,7 +3,15 @@ import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { AppFrame, Badge, BadgeDot, Button, Empty, NavList, NavItem, PageHeader, SegmentedControl, Sheet, SheetClose, SheetContent, Sidebar, SidebarContent, SidebarFooter, SidebarGroupLabel, SidebarHeader, Toaster, toastManager, useMediaQuery } from '@ui'
 import { t } from './i18n'
+import { useDesktopBranding } from './branding'
+import { BrandLogo } from '../../ui-shared/brand-logo'
 import { CheckinVerificationNotice } from './islands/checkin-verification-notice'
+import { ConnectionBanner } from './connection-banner'
+import { setConnectionRecoveredHandler } from './connection-status'
+import { RemoteCompatBanner, RemoteCompatBlockDialog } from './remote-compat-notice'
+import { OnboardingWizard } from './onboarding/onboarding-wizard'
+import { OnboardingTour } from './onboarding/onboarding-tour'
+import { useOnboarding } from './onboarding/onboarding-state'
 
 type Menu = { key: string; label: string; icon: string }
 type Group = { label: string; items: Menu[] }
@@ -44,7 +52,10 @@ function Navigation() {
     {groups.length ? groups.map((group, index) => <React.Fragment key={`${group.label}-${index}`}>
       <SidebarGroupLabel className='nav-group-label'>{host().wbSidebarLayout?.groupLabel(group.label) || group.label}</SidebarGroupLabel>
       {group.items.map(menu => {
-        const badgeId = menu.key === 'requests' ? 'nav-count-requests' : menu.key === 'logs' ? 'nav-count-logs' : menu.key === 'settings' ? 'nav-count-update' : ''
+        const badgeId = menu.key === 'requests' ? 'nav-count-requests'
+          : menu.key === 'logs' ? 'nav-count-logs'
+          : menu.key === 'plugins' ? 'nav-count-plugins'
+          : menu.key === 'settings' ? 'nav-count-update' : ''
         return <NavItem key={menu.key} className={`nav-item ${page === menu.key ? 'active' : ''}`} active={page === menu.key}
           data-page={menu.key} data-icon={menu.icon} icon={<Icon name={menu.icon} />}
           trailing={badgeId ? <Badge id={badgeId} variant='destructive' shape='tag' className='count min-w-5 px-1.5 py-0 text-[10.5px]' style={{ display: 'none' }}>{menu.key === 'settings' ? t('新') : '0'}</Badge> : undefined}>
@@ -72,6 +83,9 @@ function TopbarStatus() {
 
 function Frame() {
   React.useSyncExternalStore(listener => { listeners.add(listener); return () => listeners.delete(listener) }, () => revision)
+  const branding = useDesktopBranding()
+  const onboarding = useOnboarding()
+  const wizardOpen = onboarding.stage === 'wizard'
   const [open, setOpen] = React.useState(false)
   const narrow = useMediaQuery('(max-width: 767px)')
   React.useEffect(() => {
@@ -86,8 +100,8 @@ function Frame() {
   }, [])
   const sidebar = <Sidebar className='sidebar'>
     <SidebarHeader className='brand'>
-      <div className='brand-logo'><Icon name='brand' size={32} /></div>
-      <div className='brand-text'><h1>Agent2API</h1></div>
+      <div className='brand-logo'><BrandLogo branding={branding} size={32} /></div>
+      <div className='brand-text min-w-0'><h1 className='truncate' title={branding.displayName}>{branding.displayName}</h1></div>
     </SidebarHeader>
     <NavList render={<SidebarContent />} className='nav' id='nav' aria-label={t('主导航')} onClick={event => {
       const item = (event.target as Element).closest<HTMLElement>('.nav-item[data-page]')
@@ -98,34 +112,45 @@ function Frame() {
       <div id='theme-switch'><ThemeControl /></div>
     </SidebarFooter>
   </Sidebar>
-  return <AppFrame className='shell' data-navigation-open={open ? 'true' : undefined}>
-    {narrow ? <Sheet open={open} onOpenChange={setOpen}>
-      <SheetContent side='left' keepMounted showHandle={false} showCloseButton={false}
-        aria-label={t('主导航')} className='w-[min(280px,86vw)] rounded-none border-0 p-0'>
-        <SheetClose render={<Button variant='ghost' size='icon' className='absolute right-2 top-2 z-10' />} aria-label={t('关闭菜单')}>✕</SheetClose>
-        {sidebar}
-      </SheetContent>
-    </Sheet> : sidebar}
-    <main className='main'>
-      <PageHeader className='topbar'>
-        <Button variant='ghost' size='icon' className='mobile-menu-btn' aria-label={t('切换菜单')} onClick={() => setOpen(!open)}>☰</Button>
-        <div className='crumb'><span>Agent2API</span><span className='sep'>/</span><span className='cur' id='crumb-page'>{label}</span></div>
-        <div className='spacer' />
-        <div className='topbar-actions' id='topbar-status' title={title}><TopbarStatus /></div>
-      </PageHeader>
-      <div className='content'><div className='content-inner'>
-        {['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'tasks', 'requests', 'plugins', 'settings'].map(key =>
-          <section key={key} className={`page${page === key ? ' active' : ''}`} data-page={key} />)}
-        <section className={`page${page.startsWith('plugin:') ? ' active' : ''}`} data-page='__plugin__' id='plugin-page-host' />
-      </div></div>
-    </main>
-    <CheckinVerificationNotice />
-  </AppFrame>
+  return <>
+    <AppFrame className='shell' data-navigation-open={open ? 'true' : undefined} aria-hidden={wizardOpen || undefined}>
+      {narrow ? <Sheet open={open} onOpenChange={setOpen}>
+        <SheetContent side='left' keepMounted showHandle={false} showCloseButton={false}
+          aria-label={t('主导航')} className='w-[min(280px,86vw)] rounded-none border-0 p-0'>
+          <SheetClose render={<Button variant='ghost' size='icon' className='absolute right-2 top-2 z-10' />} aria-label={t('关闭菜单')}>✕</SheetClose>
+          {sidebar}
+        </SheetContent>
+      </Sheet> : sidebar}
+      <main className='main'>
+        <PageHeader className='topbar'>
+          <Button variant='ghost' size='icon' className='mobile-menu-btn' aria-label={t('切换菜单')} onClick={() => setOpen(!open)}>☰</Button>
+          <div className='crumb min-w-0'><span className='max-w-[200px] truncate' title={branding.displayName}>{branding.displayName}</span><span className='sep'>/</span><span className='cur' id='crumb-page'>{label}</span></div>
+          <div className='spacer' />
+          <div className='topbar-actions' id='topbar-status' title={title}><TopbarStatus /></div>
+          <div id='page-refresh-actions' />
+        </PageHeader>
+        <RemoteCompatBanner />
+        <div className='content'><div className='content-inner'>
+          {['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'scheduled', 'tasks', 'requests', 'plugins', 'settings'].map(key =>
+            <section key={key} className={`page${page === key ? ' active' : ''}`} data-page={key} />)}
+          <section className={`page${page.startsWith('plugin:') ? ' active' : ''}`} data-page='__plugin__' id='plugin-page-host' />
+        </div></div>
+      </main>
+      <ConnectionBanner />
+      <RemoteCompatBlockDialog />
+      <CheckinVerificationNotice />
+    </AppFrame>
+    <OnboardingWizard />
+    <OnboardingTour />
+  </>
 }
 
 function install() {
   const container = document.getElementById('desktop-app')
   if (!container) return
+  setConnectionRecoveredHandler((message) => {
+    toastManager.add({ id: 'desktop-connection-recovered', title: message, type: 'success', timeout: 3000 })
+  })
   const layout = host().wbSidebarLayout
   if (layout) groups = layout.renderGroups(layout.readLayout())
   host().wbShell = {

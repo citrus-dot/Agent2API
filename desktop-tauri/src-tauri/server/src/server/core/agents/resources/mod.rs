@@ -1,5 +1,6 @@
 //! 客户端用户级提示词、Skill 与 MCP：路径在服务端确定，写入必须匹配读到的文件版本。
 
+mod dsh;
 mod mcp;
 mod paths;
 mod skills;
@@ -19,8 +20,14 @@ pub fn reject_links(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn capabilities(def: &ClientDef) -> Value {
     let paths = paths::for_client(def);
+    json!({ "prompt": paths.prompt.is_some(), "skills": !paths.skills.is_empty(), "mcp": paths.mcp.is_some(), "note": paths.note })
+}
+
+pub fn capabilities_for(def: &ClientDef, detection: &super::paths::Detection) -> Value {
+    let paths = paths::for_detection(def, detection);
     json!({ "prompt": paths.prompt.is_some(), "skills": !paths.skills.is_empty(), "mcp": paths.mcp.is_some(), "note": paths.note })
 }
 
@@ -46,6 +53,7 @@ pub fn snapshot(def: &ClientDef, kind: &str) -> Result<Value, String> {
             Ok(json!({ "path": path, "exists": bytes.is_some(), "content": files::text(bytes.as_deref())?, "revision": revision(bytes.as_deref()) }))
         }
         "skills" => skills::list(&paths),
+        "mcp" if def.id == "dsh" => dsh::read(&dsh::config_path(def)?),
         "mcp" => mcp::read(&paths),
         _ => Err("客户端资源类型无效".into()),
     }
@@ -58,7 +66,8 @@ pub fn skill(def: &ClientDef, id: &str) -> Result<Value, String> {
     Ok(json!({ "id": id, "path": path, "content": files::text(bytes.as_deref())?, "revision": revision(bytes.as_deref()) }))
 }
 
-fn plan(def: &ClientDef, payload: &Value) -> Result<Plan, String> {
+fn plan(def: &ClientDef, payload: &Value, client_local: bool) -> Result<Plan, String> {
+    if def.id == "dsh" && payload.get("kind").and_then(Value::as_str) == Some("mcp") { return dsh::plan(def, payload); }
     let paths = paths::for_client(def);
     let field = |key| payload.get(key).and_then(Value::as_str).unwrap_or("");
     let kind = field("kind");
@@ -78,17 +87,30 @@ fn plan(def: &ClientDef, payload: &Value) -> Result<Plan, String> {
         _ => return Err("客户端资源类型无效".into()),
     };
     if field("revision") != revision(change.before.as_deref()) { return Err("客户端资源已被其他程序修改，请重新读取后再编辑".into()); }
-    Ok(Plan { changes: vec![change], warnings: vec![paths.note.into(), "此操作作用在网关所在机器，不会执行 Skill 脚本或启动 MCP 服务。".into()],
+    let machine_warning = if client_local {
+        "此操作作用在当前电脑，不会执行 Skill 脚本或启动 MCP 服务。"
+    } else {
+        "此操作作用在网关所在机器，不会执行 Skill 脚本或启动 MCP 服务。"
+    };
+    Ok(Plan { changes: vec![change], warnings: vec![paths.note.into(), machine_warning.into()],
         profile: Profile { id: format!("{kind}:{}{}", field("id"), field("name")), kind: "resource".into(), ..Default::default() }, operation: "resource".into() })
 }
 
 pub fn create_preview(def: &ClientDef, payload: &Value) -> Result<Value, String> {
-    let plan = plan(def, payload)?;
+    create_preview_for(def, payload, false)
+}
+
+pub fn create_preview_for(def: &ClientDef, payload: &Value, client_local: bool) -> Result<Value, String> {
+    let plan = plan(def, payload, client_local)?;
     preview::create_restore(def.id, &plan)
 }
 
 pub fn apply(def: &ClientDef, payload: &Value) -> Result<Value, String> {
-    let plan = plan(def, payload)?;
+    apply_for(def, payload, false)
+}
+
+pub fn apply_for(def: &ClientDef, payload: &Value, client_local: bool) -> Result<Value, String> {
+    let plan = plan(def, payload, client_local)?;
     let token = payload.get("token").and_then(Value::as_str).unwrap_or("");
     preview::verify(&plan, def.id, token)?;
     let path = plan.changes[0].path.clone();

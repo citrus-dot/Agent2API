@@ -11,23 +11,91 @@
 //! 不额外引入托盘专用图片资源。
 
 use tauri::{
-    menu::{Menu, MenuItem},
+    AppHandle, Emitter, Manager,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
 };
 
+use crate::native_ui::{self, Locale, TextKey};
 use crate::state::AppState;
 
 pub const TRAY_ID: &str = "main-tray";
 const MENU_SHOW: &str = "tray-show";
+const MENU_RESET_UI: &str = "tray-reset-ui";
+const MENU_CHECK_UPDATE: &str = "tray-check-update";
 const MENU_QUIT: &str = "tray-quit";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const MENU_COMPATIBILITY: &str = "tray-compatibility";
+
+/// 同一份结构用于首次创建和语言切换；locale 快照保证一次重建内文案一致。
+fn build_menu(app: &AppHandle, locale: Locale) -> tauri::Result<Menu<tauri::Wry>> {
+    let show_item = MenuItem::with_id(
+        app,
+        MENU_SHOW,
+        native_ui::text_for(locale, TextKey::TrayShowMain),
+        true,
+        None::<&str>,
+    )?;
+    let reset_ui_item = MenuItem::with_id(
+        app,
+        MENU_RESET_UI,
+        native_ui::text_for(locale, TextKey::TrayResetUi),
+        true,
+        None::<&str>,
+    )?;
+    let check_update_item = MenuItem::with_id(
+        app,
+        MENU_CHECK_UPDATE,
+        native_ui::text_for(locale, TextKey::TrayCheckUpdate),
+        true,
+        None::<&str>,
+    )?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        MENU_QUIT,
+        native_ui::text_for(locale, TextKey::TrayQuit),
+        true,
+        None::<&str>,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let compatibility_item = MenuItem::with_id(
+        app,
+        MENU_COMPATIBILITY,
+        native_ui::text_for(locale, TextKey::CompatibilityRestart),
+        true,
+        None::<&str>,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    return Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &reset_ui_item,
+            &check_update_item,
+            &compatibility_item,
+            &separator,
+            &quit_item,
+        ],
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    Menu::with_items(
+        app,
+        &[&show_item, &reset_ui_item, &check_update_item, &separator, &quit_item],
+    )
+}
+
+/// 前端每次词典初始化和语言切换都会调用。托盘尚未创建时无副作用。
+pub(crate) fn refresh_menu(app: &AppHandle) -> tauri::Result<()> {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return Ok(());
+    };
+    tray.set_menu(Some(build_menu(app, native_ui::current())?))
+}
 
 /// 创建托盘图标。应用启动时调用一次即可。
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, MENU_SHOW, "显示主窗口", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, MENU_QUIT, "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
-
+    let menu = build_menu(app, native_ui::current())?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         // 提示文字与窗口标题同一份（开发版带 "Dev" 标记，见 lib.rs 的 app_title）：
         // 两个实例同时跑时，托盘图标是唯一能一眼分清谁是谁的地方
@@ -37,6 +105,10 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_SHOW => show_main_window(app),
+            MENU_RESET_UI => crate::reset_main_window(app),
+            MENU_CHECK_UPDATE => request_update_check(app),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            MENU_COMPATIBILITY => crate::graphics::confirm_compatibility_restart(app),
             MENU_QUIT => request_exit(app),
             _ => {}
         })
@@ -67,25 +139,33 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
 /// 前两种按 unminimize → show → set_focus 走一遍；
 /// 销毁的由 `ensure_main_window` 按建窗参数重建后再展示。
 pub fn show_main_window(app: &AppHandle) {
-    let Some(window) = crate::ensure_main_window(app) else {
+    let state = app.state::<AppState>();
+    if state.window.is_rebuilding() {
+        state.window.request_rebuild_show();
         return;
-    };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    }
+    if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) {
+        let _ = state.window.take_reveal_pending();
+        crate::show_and_focus_main_window(app, &window);
+        return;
+    }
+    // 轻量模式下重建窗口时走 `create_main_window(app, true)`，等首屏渲染就绪后再展示，避免闪白窗。
+    let _ = crate::ensure_main_window(app);
 }
 
-/// 真正退出应用。
-///
-/// 先置位「正在退出」标志再 `exit(0)`：开启关闭到托盘时，`exit(0)` 同样会走
-/// `RunEvent::ExitRequested`，没有这个标志就会被当成「用户关窗」再拦一次，
-/// 表现为「托盘点了退出但进程还在」。
-///
-/// 这里还要显式回收后端：`exit(0)` 这种程序化退出不保证触发 `RunEvent::Exit`
-/// （Tauri 已知行为），只靠 lib.rs 的兜底分支会漏掉，node 会带着 3065 端口
-/// 残留在后台。shutdown 是幂等的，多调一次无害。
+fn request_update_check(app: &AppHandle) {
+    app.state::<AppState>().window.request_update_check();
+    show_main_window(app);
+    let _ = app.emit_to(crate::MAIN_WINDOW_LABEL, "tray:check-update", ());
+}
+
+#[tauri::command]
+pub fn take_update_check_request(app: AppHandle, window: tauri::WebviewWindow) -> bool {
+    window.label() == crate::MAIN_WINDOW_LABEL
+        && app.state::<AppState>().window.take_update_check_request()
+}
+
+/// 托盘退出只提交意图；后台清理成功后才由统一协调器请求真正退出。
 pub fn request_exit(app: &AppHandle) {
-    app.state::<AppState>().begin_exit();
-    crate::backend::shutdown(&app.state::<AppState>());
-    app.exit(0);
+    let _ = crate::exit::request_quit(app, 0);
 }

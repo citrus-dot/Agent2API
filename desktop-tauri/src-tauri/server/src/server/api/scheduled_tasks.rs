@@ -96,6 +96,8 @@ fn configure(id: &str, body: &Bytes) -> Response {
         Err(error) => return bad_request(error.message),
     };
     let mut patch = IntervalTaskPatch::default();
+    let mut check_mode: Option<String> = None;
+    let mut auto_update: Option<bool> = None;
     if let Some(object) = payload.as_object() {
         if let Some(value) = object.get("enabled") {
             // 与 auto_checkin 的 configure 同一口径：`enabled !== undefined` 时
@@ -116,8 +118,17 @@ fn configure(id: &str, body: &Bytes) -> Response {
                 None => return bad_request(format!("「{id}」的间隔必须是整数")),
             }
         }
+        if let Some(value) = object.get("checkMode") {
+            match value.as_str() {
+                Some(mode) if matches!(mode, "follow" | "custom") => check_mode = Some(mode.to_string()),
+                _ => return bad_request("checkMode 必须是 follow 或 custom".to_string()),
+            }
+        }
+        if let Some(value) = object.get("autoUpdate") {
+            auto_update = Some(value == &Value::Bool(true));
+        }
     }
-    match scheduled_tasks::configure(id, patch) {
+    match scheduled_tasks::configure_extended(id, patch, check_mode.as_deref(), auto_update) {
         Ok(task) => ok_json(task),
         Err(message) => bad_request(message),
     }
@@ -132,6 +143,26 @@ fn configure(id: &str, body: &Bytes) -> Response {
 /// `nextRunAt`）：界面点完按钮就能就地重绘状态栏，不必再跑一趟 GET
 /// （与 `/api/models/refresh` 带着清单返回同一个理由）。
 async fn run_now(state: &ServerState, id: &str) -> Response {
+    if id == crate::server::core::account_warmup::TASK_ID {
+        return match crate::server::core::account_warmup::run_full_task(
+            state.store().clone(),
+            state.upstream().clone(),
+            true,
+        ) {
+            Ok(detail) => ok_json(json!({
+                "summary": {
+                    "runId": detail.run.id,
+                    "status": detail.run.status,
+                    "total": detail.run.total,
+                    "refreshed": detail.run.refreshed,
+                    "skipped": detail.run.skipped,
+                    "failed": detail.run.failed,
+                },
+                "task": scheduled_tasks::task_by_id(id),
+            })),
+            Err(message) => bad_request(message),
+        };
+    }
     let store = state.store().clone();
     match scheduled_tasks::run_now(&store, state.update(), id).await {
         Ok(summary) => ok_json(json!({

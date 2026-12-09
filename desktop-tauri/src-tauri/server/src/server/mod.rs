@@ -69,7 +69,7 @@
 //!     auth_http.rs 上游请求发送与解包（管理接口）+ 鉴权错误类型
 //!     login.rs     无头登录与登录任务表
 //!     proxies.rs   账号级出网代理解析（Clash 读取在 clash.rs）
-//!     clash.rs     Clash Verge 配置读取与快照缓存
+//!     clash.rs     EasyClash 配置读取与快照缓存
 //!     egress.rs    出网点（按出口缓存 reqwest Client）+ 出口连通性测试
 //!     billing/     积分 / 签到（checkin.rs） / 运营活动
 //!     models/      模型条目的出口形状（/v1/models 的条目与信封翻译，各家共用）
@@ -115,8 +115,8 @@
 //!   - 软件更新：`ServerState::update()`。
 //!   - 请求统计：写入侧是 `api::chat` 的记账点 → `RequestStats::record`；
 //!     读取侧是 `api::stats_api` 的三条路由（报表 / 明细查询 / 清空），
-//!     句柄取 `ServerState::request_stats()`；退出时在 `start()` 的 serve 任务
-//!     收尾处 `flush()`（把 WAL 并回主库，见那边的说明）。
+//!     句柄取 `ServerState::request_stats()`；退出时由服务器关闭协调器在两个
+//!     监听都确认退出后单次 `flush()`（把 WAL 并回主库，见那边的说明）。
 //!   - 数据保留期：`config::retention_settings()`（内存快照，热路径用）与
 //!     `config::set_retention()`（写盘）；三个消费点都走**回调动态取值**
 //!     （`RequestStats` / `LogStore` / `PUT /api/retention` 的立即清理），
@@ -147,8 +147,17 @@ pub mod errors;
 pub mod http;
 pub mod logging;
 pub mod logs_store;
+mod listener;
+mod shutdown;
+pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
+pub use shutdown::ServerHandle;
+mod panel_captcha;
 pub mod request_stats;
 mod static_files;
+pub use static_files::EmbeddedUiAssets;
+
+#[cfg(test)]
+mod native_gateway_tests;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -157,7 +166,7 @@ use std::sync::Arc;
 
 use tokio::sync::oneshot;
 
-use crate::port_conflict::{ConflictKind, PortConflict};
+use crate::port_conflict::PortConflict;
 use crate::server::core::account_store::AccountStore;
 use crate::server::core::auth::AuthService;
 use crate::server::core::auto_checkin::AutoCheckin;
@@ -198,9 +207,10 @@ pub struct ServerState {
     /// 配置目录（`~/.agent2api`），与壳侧 gateway::config_dir() 同源
     pub config_dir: PathBuf,
     /// headless 下托管管理界面（`ui/` 静态目录）的根；`None` = 不托管
-    /// （桌面形态由 Tauri 壳的 custom-protocol 出界面，网关只出 API）。
-    /// 桌面壳不设置它；headless 二进制经 [`ServerState::set_ui_dir`] 打开。
+    /// （桌面形态由 Tauri 壳内嵌资源或开发态目录出界面）。
     ui_dir: Option<PathBuf>,
+    /// 桌面形态开启局域网面板时直接从 Tauri 内嵌资源读取，避免安装目录重复打包一份 `ui/`。
+    ui_assets: Option<Arc<dyn EmbeddedUiAssets>>,
     /// 账号存储句柄（内部一把 Mutex，绝不在持锁时做网络请求）
     store: AccountStore,
     /// 鉴权服务句柄（会话读取 / token 刷新）
@@ -231,6 +241,12 @@ pub struct ServerState {
     /// 为什么允许为 None 而不是直接让启动失败：release 构建是 panic=abort，
     /// 数据库问题不该让整个应用闪退；网关降级启动至少能给出可读错误。
     db: Option<Db>,
+    pub(crate) panel_events_stop: tokio_util::sync::CancellationToken,
+    /// 桌面端停机第二阶段（主动收口）截断信号：仅在短优雅等待期过后触发，
+    /// 通知在途流式对话、WebSocket 回合与大文件下载主动收尾，避免拖死退出或更新。
+    pub(crate) drain_cutoff: tokio_util::sync::CancellationToken,
+    advertisements: core::advertisements::AdvertisementCache,
+    docs: core::docs::DocsCache,
     /// 启动时发现「还有旧 JSON/JSONL 文件没搬进库」。
     ///
     /// ── 为什么是 `Arc<AtomicBool>` 而不是裸 `bool` ──────────────
@@ -363,9 +379,15 @@ impl ServerState {
         // 下面日志裁剪天数与旧文件候选目录才不会用错值。
         let snapshot = config::init(db.clone());
         core::task_state::install(db.clone());
+        core::upstream_versions::install(db.clone());
+        core::maintenance::storage::install(db.clone());
         // 每账号的余额查询记录（余额不足跳过 / 自动禁用的底座）：装库句柄时
         // 顺带做旧 kv 快照的一次性迁移与内存事实表的装载（见 usage_records 模块头）。
         core::usage_records::install(db.clone());
+        // 积分余额的时间序列快照（本地定制，不走 schema 版本链，表自建）：写入点在
+        // `usage_records::write_result` 的成功分支，每次余额查询每个积分钱包一行。
+        core::credit_snapshots::install(db.clone());
+        core::daily_credit_burn::install(db.clone());
         // 签到记录的明细台账（签到中心「签到记录」页）：装句柄即可，记账点在
         // `core::billing::checkin::run_checkin`（唯一），台账全量保留 ——
         // 清历史走签到记录页自己的「清空 / 按筛选删除」（见 checkin_records 模块头）。
@@ -389,18 +411,15 @@ impl ServerState {
         // 聚合读同一个库（schema v9 的聚合索引），装句柄即可 —— 事实表的刷新
         // 由 usage_query 的心跳循环驱动（见 limiter 模块头）。
         core::limiter::install(db.clone());
+        core::key_usage::install(db.clone());
         // 出网代理池（「网络代理」页维护的命名代理；账号按 id 引用它们）：
         // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
         // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。
         core::proxy_pool::install(db.clone());
+        core::task_plugins::install(db.clone());
         core::proxy_settings::install(db.clone());
-        // 云同步（设置页「数据 → 云同步」）：设置与状态落在 kv 的保留键
-        // `cloudSync`，装库句柄即可。自动同步的工作线程在下面 spawn ——
-        // 必须先装句柄再起线程，否则第一轮读设置会拿到默认值。
+        // 先装云同步设置；自动同步须等账号迁移完成后启动，不能上传半份启动状态。
         core::cloud_sync::install(db.clone());
-        if let Some(db) = db.clone() {
-            core::cloud_sync::auto_sync::spawn_worker(db);
-        }
         // 模型清单的持久化缓存：把**同一个 `Db`** 传进去（与配置 / 日志库 /
         // 账号库同一形态）。各家的远程清单在进程重启后由它读回，不再回落到
         // 内置清单（见 `core::providers::catalog_cache` 的模块头）。
@@ -414,6 +433,7 @@ impl ServerState {
         // 时只读内嵌快照（功能仍在，只是拿不到上次的刷新结果），所以位置不敏感；
         // 放在这里是为了和另外两个 kv 使用者排在一起，便于核对「谁在用这个库」。
         core::model_meta::install(db.clone());
+        core::model_pricing::install(db.clone());
         // ── 旧文件一次性迁移：**本切片起不再自动跑** ────────────────
         // 它现在由用户在升级弹窗里点「升级」触发（`POST /api/upgrade/run`）。
         // 为什么改成手动：需求是「弹窗告诉用户换了 SQLite，点升级才开始导」——
@@ -531,11 +551,13 @@ impl ServerState {
                 request_days: settings.request_days,
                 request_count: settings.request_count,
                 daily_days: settings.daily_days,
+                request_log_enabled: settings.request_log_enabled,
             }
         }));
         // 启动即收尾上次运行遗留的进行中行（详情见方法注释）：不等到第一条
         // 请求进来才清理，界面打开时看到的就已经是「已中断」的终态
         core::billing::keepalive::install_stats(request_stats.clone());
+        core::plugin_host::script::install_stats(request_stats.clone());
         request_stats.sweep_stale_running();
         // ── 僵尸行的主动周期清扫（每 5 分钟一次）─────────────────────
         // 清扫的判定（1 小时阈值）此前只在「下一条请求进来」时顺带跑：
@@ -579,6 +601,7 @@ impl ServerState {
             local_panel: false,
             config_dir,
             ui_dir: None,
+            ui_assets: None,
             store,
             auth,
             login,
@@ -587,6 +610,10 @@ impl ServerState {
             auto_checkin,
             update,
             request_stats,
+            advertisements: core::advertisements::AdvertisementCache::new(db.clone()),
+            docs: core::docs::DocsCache::new(db.clone()),
+            panel_events_stop: tokio_util::sync::CancellationToken::new(),
+            drain_cutoff: tokio_util::sync::CancellationToken::new(),
             db,
             upgrade_pending: Arc::new(AtomicBool::new(upgrade_pending)),
             startup_maintenance: Arc::new(AtomicBool::new(false)),
@@ -760,6 +787,11 @@ impl ServerState {
         // 服务器停机时进程会结束，任务随之消失。用 crate::spawn_task
         // （与 auto_checkin 同一理由）保证从非 tokio 上下文调用也能进入全局运行时。
         core::scheduled_tasks::spawn(state.store.clone(), state.update.clone());
+        core::account_warmup::spawn(state.store.clone(), state.upstream.clone());
+        core::task_plugins::spawn_scheduler();
+        core::upstream_versions::spawn();
+        state.advertisements.warm_up();
+        state.docs.warm_up();
         // 配置更新和插件热加载会唤醒排程，关闭时保持等待而不是省掉调度循环。
         core::growth_scheduler::spawn(state.store.clone());
         // ZCode 活动套餐的「推理要不要验证码令牌」由上游配置说 —— 那份同步
@@ -770,6 +802,7 @@ impl ServerState {
         // 一个循环，到点判定全在「记录 + 配置」上），只是排期按账号各自算，
         // 不再是全局任务（见 `core::usage_query` 的模块头）。
         core::usage_query::spawn_sweeper(state.store.clone());
+
 
         core::plugin_host::set_loopback_port(port);
         core::plugin_host::spawn_bootstrap(state.store.clone());
@@ -835,6 +868,14 @@ impl ServerState {
         self.db.as_ref()
     }
 
+    pub fn advertisements(&self) -> &core::advertisements::AdvertisementCache {
+        &self.advertisements
+    }
+
+    pub fn docs(&self) -> &core::docs::DocsCache {
+        &self.docs
+    }
+
     /// 还有没有待迁移的旧文件（升级弹窗的判据；见字段说明）。
     pub fn upgrade_pending(&self) -> bool {
         self.upgrade_pending.load(Ordering::Relaxed)
@@ -852,6 +893,11 @@ impl ServerState {
     pub fn refresh_upgrade_pending(&self) -> bool {
         let pending = self.db.is_some() && db::migrate::has_pending(&self.config_dir);
         self.upgrade_pending.store(pending, Ordering::Relaxed);
+        if !pending {
+            if let Some(db) = self.db().cloned() {
+                core::cloud_sync::auto_sync::spawn_worker(db);
+            }
+        }
         pending
     }
 
@@ -893,6 +939,9 @@ impl ServerState {
             );
             return;
         }
+        if let Some(db) = self.db().cloned() {
+            core::cloud_sync::auto_sync::spawn_worker(db);
+        }
         // swap 保证重复调用（桌面壳重启后端时 start 可能被再次调用）只跑一轮。
         if self.startup_maintenance.swap(true, Ordering::SeqCst) {
             return;
@@ -906,6 +955,7 @@ impl ServerState {
             let outcome = tokio::task::spawn_blocking(move || {
                 stats.remap_model_dimension_once();
                 stats.backfill_source_dimensions();
+                stats.backfill_pricing_once();
                 stats.prune();
             })
             .await;
@@ -927,14 +977,29 @@ impl ServerState {
     }
 
     /// 打开 headless 形态的管理界面托管：`ui_dir` 指向 `ui/` 静态目录，
-    /// 网关随 API 一并出面板（桌面形态不调用 —— 界面由 Tauri 壳出）。
+    /// 网关随 API 一并出面板。
     pub fn set_ui_dir(&mut self, dir: PathBuf) {
         self.ui_dir = Some(dir);
     }
 
-    /// headless 是否托管管理界面（`http::router` 据此挂静态 fallback）。
+    /// 打开桌面形态的内置管理界面托管（直接读取随壳编译的嵌入资源，避免硬盘重复副本）。
+    pub fn set_ui_assets(&mut self, assets: Arc<dyn EmbeddedUiAssets>) {
+        self.ui_assets = Some(assets);
+    }
+
+    /// headless 是否托管管理界面磁盘目录。
     pub fn ui_dir(&self) -> Option<&PathBuf> {
         self.ui_dir.as_ref()
+    }
+
+    /// 桌面形态内嵌资源提供方。
+    pub fn ui_assets(&self) -> Option<&Arc<dyn EmbeddedUiAssets>> {
+        self.ui_assets.as_ref()
+    }
+
+    /// 是否已启用管理界面静态托管（磁盘目录或内嵌资源任一就绪）。
+    pub fn ui_hosted(&self) -> bool {
+        self.ui_dir.is_some() || self.ui_assets.is_some()
     }
 }
 
@@ -969,174 +1034,18 @@ fn available_account_count(state: &ServerState) -> usize {
         .count()
 }
 
-/// 启动进程内服务器：同步 bind（失败立刻返回可读错误）+ 异步 serve。
-///
-/// 返回停机信号发送端：调用方（state::BackendHandle）持有它，
-/// 退出时 `send(())` 触发 graceful shutdown。
-///
-/// ── 为什么 bind 用同步 std 监听、而 tokio 包装放到 spawn 里 ──
-/// `tokio::net::TcpListener::from_std` 会向 reactor 注册句柄，
-/// **必须在 Tokio 运行时上下文里调用**，否则直接 panic
-/// （本项目 release 是 panic=abort，那会带走整个桌面应用）。
-/// 而本函数可能从任意线程被调用（Tauri 的 setup 钩子在主线程、
-/// commands 在异步上下文），所以：
-///   1. 同步段只做 `std::net::TcpListener::bind` —— 这一步不需要运行时，
-///      且端口占用这个最常见的失败能立刻拿到 OS 错误码返回给调用方；
-///   2. 需要运行时的 from_std 与 serve 都放进 `crate::spawn_task`，
-///      任务体一定跑在运行时的工作线程上，reactor 必然可用。
-///
-/// ── 失败为什么返回 PortConflict 而不是裸字符串 ──
-/// bind 失败的原因决定了界面该给什么出路：被别的进程占用可以「结束进程」，
-/// 落在系统保留段里则只能「更换端口」。分类判据（`std::io::ErrorKind`）
-/// 只有在这里才拿得到，所以在这里分好类往上带，别让界面去猜错误文案。
-pub fn start(state: &ServerState) -> Result<oneshot::Sender<()>, PortConflict> {
-    // ── 路由按形态拆分 ─────────────────────────────────────────
-    // 默认（panel_port = None，桌面壳 / 未设 PANEL_PORT 的 headless）：单端口
-    // 挂完整路由（面板 + 网关合并），行为与拆分前逐字一致。分端口形态
-    // （headless 设 AGENT2API_PANEL_PORT）：主端口只挂网关（/v1/* + /health），
-    // 面板（静态界面 + /api/*）单独监听 panel_port —— 把面板端口留在内网，
-    // 公网只暴露网关端口。（panel_port == port 视为没配，兜底走合并。）
-    let panel_port = match state.panel_port {
-        Some(port) if port != state.port => Some(port),
-        _ => None,
-    };
-    let main_router = match panel_port {
-        Some(_) => http::gateway_router(state.clone()),
-        None => http::router(state.clone()),
-    };
-    let panel_router = panel_port.map(|_| http::panel_router(state.clone()));
-
-    let addr = SocketAddr::new(state.host, state.port);
-    let listener = std::net::TcpListener::bind(addr)
-        .map_err(|error| PortConflict::from_bind_error(state.port, &error, None))?;
-    // 立刻转成非阻塞：从这一刻起到 serve 接手之间，若有连接进来，
-    // 阻塞式 accept 会把工作线程卡住。转非阻塞放在同步段更安全。
-    listener.set_nonblocking(true).map_err(|error| {
-        PortConflict::new(
-            ConflictKind::Other,
-            state.port,
-            None,
-            &format!("设置监听为非阻塞失败: {error}"),
-        )
-    })?;
-    // 面板监听（分端口形态）：也在同步段 bind —— 两个端口都拿到手才起
-    // serve，任一失败直接返回冲突（已 bind 的主监听随 drop 自动释放，
-    // 不会留下半启动状态）。
-    let panel_listener = match panel_port {
-        Some(port) => {
-            let addr = SocketAddr::new(state.host, port);
-            let listener = std::net::TcpListener::bind(addr)
-                .map_err(|error| PortConflict::from_bind_error(port, &error, None))?;
-            listener.set_nonblocking(true).map_err(|error| {
-                PortConflict::new(
-                    ConflictKind::Other,
-                    port,
-                    None,
-                    &format!("设置监听为非阻塞失败: {error}"),
-                )
-            })?;
-            Some(listener)
-        }
-        None => None,
-    };
-
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    // 停机广播：oneshot 只有一个 receiver，而分端口形态有两个 serve 都要
-    // 收到停机信号。协调任务把 oneshot 信号（send 或发送端被 drop）转成
-    // watch 置位，两个 serve 各拿一份 receiver；watch 发送端 drop 也会让
-    // `wait_for` 返回，停机语义与单 oneshot 一致。
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let mut stop_requested = stop_rx.clone();
-    let stop_from_signal = stop_tx.clone();
-    crate::spawn_task(async move {
-        tokio::select! {
-            _ = shutdown_rx => {}
-            _ = stop_requested.wait_for(|stop| *stop) => {}
-        }
-        stop_from_signal.send_replace(true);
-    });
-
-    // 停机收尾要用的统计句柄：先克隆出来再移进任务（`state` 是借用，不能
-    // 随 async move 一起走）
-    let request_stats = state.request_stats();
-    let stop_main = stop_rx.clone();
-    let stop_from_main = stop_tx.clone();
-    crate::spawn_task(async move {
-        // 运行时上下文在这里必然成立，from_std 不会 panic
-        let listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => listener,
-            Err(error) => {
-                stop_from_main.send_replace(true);
-                logging::log("[Server]", &format!("❌ 创建异步监听失败: {error}"));
-                return;
-            }
-        };
-        // into_make_service_with_connect_info：把客户端地址带进 handler
-        // （面板登录的失败锁定按来源 IP 计；无 ConnectInfo 的提取会 panic，
-        //  所以 serve 的形态必须与之一致）
-        let mut stop = stop_main;
-        let server = axum::serve(
-            listener,
-            main_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            // 收到停机广播（或广播端被丢弃）即结束 accept 循环，
-            // 已在处理中的请求会跑完再退出
-            let _ = stop.wait_for(|stop| *stop).await;
-        });
-        let result = server.await;
-        // 正常/异常退出均通知同一轮面板停止 accept。
-        stop_from_main.send_replace(true);
-        match result {
-            Ok(()) => logging::log("[Server]", "服务已停止"),
-            Err(error) => logging::log("[Server]", &format!("❌ 服务异常退出: {error}")),
-        }
-        // 统计收尾：放在 serve 返回**之后**（graceful shutdown 已等在途请求
-        // 跑完），此时不会再有新的记账进来。
-        // 注意它**不再是**「补写未落盘的内容」—— 每次记账都立即提交事务，
-        // 没有延迟落盘的状态了（旧实现的一套延迟机制随 T4 消失）；
-        // 它现在的职责是把 WAL 并回主库、清掉 `-wal` / `-shm` 残留，
-        // 让用户备份时只面对一个文件（见 `RequestStats::flush` 的说明）。
-        request_stats.flush();
-    });
-
-    // 面板 serve（分端口形态才有）：独立监听、同一份停机广播。
-    // 统计收尾只归主 serve（上面那个任务），这里只管转发请求。
-    if let Some(listener) = panel_listener {
-        let router = panel_router.expect("panel_port 与 panel_router 必须成对");
-        let stop_from_panel = stop_tx;
-        crate::spawn_task(async move {
-            let listener = match tokio::net::TcpListener::from_std(listener) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    stop_from_panel.send_replace(true);
-                    logging::log("[Server]", &format!("❌ 面板监听创建失败: {error}"));
-                    return;
-                }
-            };
-            let server = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let mut stop = stop_rx;
-                let _ = stop.wait_for(|stop| *stop).await;
-            });
-            let result = server.await;
-            stop_from_panel.send_replace(true);
-            if let Err(error) = result {
-                logging::log("[Server]", &format!("❌ 面板服务异常退出: {error}"));
-            }
-        });
-    }
-
-    // 端口都已 bind、两个 serve 任务都已派出：此时面板已经可以打开，再开始
-    // 跑可能很慢的历史统计整理（整表扫描 / 保留期裁剪）。放在 serve 之前会让
-    // 大库升级后的第一次打开一直转圈（见 start_background_maintenance 的说明）。
-    state.start_background_maintenance();
-
-    Ok(shutdown_tx)
+/// 同步绑定所有端口后启动服务器，返回可复制的停止及完成等待句柄。
+/// 返回成功只确认端口绑定；异步监听装配失败由同一wait_shutdown结果明确报告。
+pub fn start_managed(state: &ServerState) -> Result<ServerHandle, PortConflict> {
+    shutdown::start(state)
 }
+
+/// 兼容旧调用方：发送或丢弃oneshot都转成同一服务器的停止请求。
+/// 该入口没有等待结果能力；进程退出方须后续迁移到start_managed并await真实关闭结果。
+pub fn start(state: &ServerState) -> Result<oneshot::Sender<()>, PortConflict> {
+    Ok(start_managed(state)?.compatibility())
+}
+
 
 /// 启动前的端口自检：能不能真的 bind 上这个端口。
 ///

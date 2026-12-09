@@ -1,12 +1,158 @@
 //! 已安装插件的界面摘要、图标与静态页面路径。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use agent2api_provider_protocol as proto;
 use base64::Engine;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
-use super::install::{plugins_dir, read_manifest, PackRegistry};
+use super::install::{plugins_dir, PackRegistry};
+
+const PACK_DISK_CACHE_CAP: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified_ns: Option<u128>,
+}
+
+struct CachedPackDisk {
+    pack_json_stamp: Option<FileStamp>,
+    wasm_json_stamp: Option<FileStamp>,
+    host_json_stamp: Option<FileStamp>,
+    icon_path: Option<PathBuf>,
+    icon_stamp: Option<FileStamp>,
+    manifest: Result<proto::PackManifest, String>,
+    description: Option<String>,
+    provider_category: super::ProviderCategory,
+    compatibility_error: Option<String>,
+    icon: Option<String>,
+    wasm_origins: Vec<String>,
+    wasm_requires: Vec<String>,
+}
+
+fn pack_disk_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CachedPackDisk>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CachedPackDisk>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    Some(FileStamp {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+pub(super) fn clear_cache() {
+    if let Ok(mut guard) = pack_disk_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn cached_pack_disk(dir: &Path) -> Arc<CachedPackDisk> {
+    let pack_json_path = dir.join("pack.json");
+    let pack_json_stamp = file_stamp(&pack_json_path);
+    let wasm_json_stamp = file_stamp(&dir.join("wasm.json"));
+    let host_json_stamp = file_stamp(&dir.join("host.json"));
+    let cached = pack_disk_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(dir)
+        .cloned();
+    if let Some(entry) = cached {
+        if entry.pack_json_stamp == pack_json_stamp
+            && entry.wasm_json_stamp == wasm_json_stamp
+            && entry.host_json_stamp == host_json_stamp
+            && entry.icon_path.as_deref().and_then(file_stamp) == entry.icon_stamp
+        {
+            return entry;
+        }
+    }
+
+    let text_result = std::fs::read_to_string(&pack_json_path)
+        .map_err(|e| format!("读不到 pack.json（{}）: {e}", pack_json_path.display()));
+    let (manifest, description, provider_category) = match text_result {
+        Ok(text) => {
+            let manifest = serde_json::from_str::<proto::PackManifest>(&text)
+                .map_err(|e| format!("pack.json 不是合法 JSON: {e}"));
+            let raw = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let description = raw
+                .as_ref()
+                .and_then(|value| value["description"].as_str())
+                .map(str::to_string);
+            let provider_category = raw
+                .as_ref()
+                .and_then(|value| value.get("provider_category").cloned())
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            (manifest, description, provider_category)
+        }
+        Err(error) => (Err(error), None, super::ProviderCategory::default()),
+    };
+    let compatibility_error = manifest
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|item| super::compatibility::validate(dir, item))
+        .err();
+    let (icon_path, icon_stamp, icon) = pack_icon_with_path(dir, manifest.as_ref().ok());
+    let (wasm_origins, wasm_requires) = manifest
+        .as_ref()
+        .ok()
+        .and_then(|item| super::wasm::manifest::read(dir, item).ok().flatten())
+        .map(|options| (options.manifest.origins, options.manifest.requires))
+        .unwrap_or_default();
+    let entry = Arc::new(CachedPackDisk {
+        pack_json_stamp,
+        wasm_json_stamp,
+        host_json_stamp,
+        icon_path,
+        icon_stamp,
+        manifest,
+        description,
+        provider_category,
+        compatibility_error,
+        icon,
+        wasm_origins,
+        wasm_requires,
+    });
+    let mut guard = pack_disk_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if guard.len() >= PACK_DISK_CACHE_CAP {
+        guard.clear();
+    }
+    guard.insert(dir.to_path_buf(), Arc::clone(&entry));
+    entry
+}
+
+fn is_wasm_from_disk(disk: &CachedPackDisk, entry: &str) -> bool {
+    disk.manifest
+        .as_ref()
+        .map(super::wasm::manifest::is_wasm)
+        .unwrap_or_else(|_| entry.ends_with(".wasm"))
+}
+
+pub(super) fn is_wasm_pack(dir: &Path, entry: &str) -> bool {
+    is_wasm_from_disk(&cached_pack_disk(dir), entry)
+}
+
+pub(super) fn display_name(name: &str) -> &str {
+    name.trim_end().rsplit_once('·')
+        .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("wasm"))
+        .map(|(label, _)| label.trim_end())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(name)
+}
 
 /// 已安装包的摘要（界面列表用）。
 ///
@@ -27,9 +173,11 @@ pub struct PackSummary {
     pub description: Option<String>,
     /// 版本。
     pub version: String,
+    pub support_state: super::PackSupportState,
     pub required_version: Option<String>,
     pub update_required: bool,
     pub compatibility_error: Option<String>,
+    pub unavailable_reason: Option<String>,
     /// 是否启用。
     pub enabled: bool,
     /// 是否已签名（安装时验签通过才为 true —— 界面据此显示「已签名 / 未签名」）。
@@ -39,6 +187,7 @@ pub struct PackSummary {
     /// 包声明的 provider（id / 展示名 / 是否启用）。
     pub providers: Vec<PackProviderSummary>,
     pub host: Option<serde_json::Value>,
+    pub startup: Option<super::startup::LoadStatus>,
     pub provider_category: super::ProviderCategory,
     /// 入口二进制是否存在于磁盘（false = 包被外部删了 / 移动了）。
     pub entry_present: bool,
@@ -57,6 +206,12 @@ pub struct PackSummary {
     /// 体积上限见 [`ICON_MAX_BYTES`]：列表每次操作后都要重取，几 MB 的图
     /// 会让面板变卡。
     pub icon: Option<String>,
+    /// 安装来源（official / community_wasm / custom_source / github_repo / local）。
+    pub source: super::install::PackInstallSource,
+    /// Wasm 沙箱声明的联网域名白名单。
+    pub wasm_origins: Vec<String>,
+    /// Wasm 沙箱声明的宿主能力列表。
+    pub wasm_requires: Vec<String>,
     /// 这个包贡献的界面页面（空 = 纯后端包）。
     ///
     /// ── 客户端怎么用 ────────────────────────────────────────────
@@ -94,6 +249,8 @@ pub struct PackProviderSummary {
     pub enabled: bool,
     /// 这一家此刻是否真的装进了运行时注册表（宿主在跑且握手成功）。
     pub loaded: bool,
+    /// 接管优先级来自安装记录，接管包停用或加载失败时仍保留。
+    pub overridden_by: Option<String>,
 }
 
 /// 图标文件体积上限（2MB）。
@@ -102,6 +259,10 @@ pub struct PackProviderSummary {
 /// 整张 4K 原图塞进了包 —— 内联进列表响应会让面板每次刷新都拖几百 KB
 /// 到几 MB，所以宁可不显示图标（回落字母），也不把列表拖慢。
 const ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn shrink_raster_icon(mime: &'static str, bytes: Vec<u8>) -> (&'static str, Vec<u8>) {
+    super::icon_store::shrink_raster_icon(mime, bytes)
+}
 
 /// 从版本目录里读出包图标，转成 data URI。
 ///
@@ -113,13 +274,18 @@ const ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
 ///
 /// 任何一步失败都返回 `None`（界面回落字母），不报错 —— 图标是装饰，
 /// 不该让「列表」这个核心功能跟着失败。
-fn pack_icon(dir: &Path, manifest: Option<&proto::PackManifest>) -> Option<String> {
-    let icons_dir = manifest?.icons.as_ref()?;
+fn pack_icon_with_path(
+    dir: &Path,
+    manifest: Option<&proto::PackManifest>,
+) -> (Option<PathBuf>, Option<FileStamp>, Option<String>) {
+    let Some(icons_dir) = manifest.and_then(|item| item.icons.as_ref()) else {
+        return (None, None, None);
+    };
     if icons_dir.starts_with(['/', '\\'])
         || icons_dir.contains(':')
         || icons_dir.split(['/', '\\']).any(|part| part == "..")
     {
-        return None;
+        return (None, None, None);
     }
     let icons_dir = dir.join(icons_dir);
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -138,18 +304,26 @@ fn pack_icon(dir: &Path, manifest: Option<&proto::PackManifest>) -> Option<Strin
         rest.sort();
         candidates.extend(rest);
     }
-    let path = candidates
+    let Some(path) = candidates
         .into_iter()
-        .find(|path| path.is_file())?
-        .canonicalize()
-        .ok()?;
-    if !path.starts_with(dir.canonicalize().ok()?) {
-        return None;
+        .find(|path| path.is_file())
+        .and_then(|path| path.canonicalize().ok())
+    else {
+        return (None, None, None);
+    };
+    let Some(dir_canonical) = dir.canonicalize().ok() else {
+        return (None, None, None);
+    };
+    if !path.starts_with(dir_canonical) {
+        return (None, None, None);
     }
-    if std::fs::metadata(&path).ok()?.len() > ICON_MAX_BYTES {
-        return None;
+    let stamp = file_stamp(&path);
+    if stamp.is_none_or(|meta| meta.len > ICON_MAX_BYTES) {
+        return (Some(path), stamp, None);
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (Some(path), stamp, None);
+    };
     let mime = match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -161,10 +335,11 @@ fn pack_icon(dir: &Path, manifest: Option<&proto::PackManifest>) -> Option<Strin
         "webp" => "image/webp",
         "jpg" | "jpeg" => "image/jpeg",
         "svg" => "image/svg+xml",
-        _ => return None,
+        _ => return (Some(path), stamp, None),
     };
+    let (mime, bytes) = shrink_raster_icon(mime, bytes);
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Some(format!("data:{mime};base64,{encoded}"))
+    (Some(path), stamp, Some(format!("data:{mime};base64,{encoded}")))
 }
 
 /// 扩展名是不是界面能显示的图片。
@@ -179,45 +354,37 @@ fn is_image_path(path: &Path) -> bool {
     )
 }
 
-/// 把包清单里的 UI 页面展开成客户端能直接用的形态（`url` 指向网关托管地址）。
-///
-/// ── 为什么要校验 `entry` ────────────────────────────────────
-/// `entry` 是包自己写的字符串。不校验的话，一个包可以写 `../../../../etc/passwd`
-/// 让托管端点去读包外的文件 —— 那是路径穿越。这里在**声明侧**就挡掉：必须是
-/// 相对路径、不含 `..`、以 `.html` 结尾。托管端点那边还会再挡一次（纵深防御）。
-fn pack_ui_pages(pack_id: &str, manifest: Option<&proto::PackManifest>) -> Vec<PackUiSummary> {
-    let Some(manifest) = manifest else {
-        return Vec::new();
-    };
-    manifest
-        .ui
-        .iter()
-        .filter(|page| ui_entry_ok(&page.entry))
-        .map(|page| PackUiSummary {
-            id: page.id.clone(),
-            title: page.title.clone(),
-            icon: page.icon.clone(),
-            // 包 id 与入口都进 URL，所以两边都要 URL-safe：包 id 由安装期校验
-            // （只允许 `[a-z0-9-]`），入口这里已挡掉 `..` 与绝对路径
-            url: format!("/plugins/{pack_id}/ui/{}", page.entry.replace('\\', "/")),
-            // 原样转出插件申报的默认分组，不做白名单校验（理由见
-            // `PackUiSummary::group` 的说明）
-            group: page.group.clone(),
-            order: page.order,
-        })
-        .collect()
-}
 
-/// UI 页面的入口路径是否合法（相对、不含 `..`、以 `.html` 结尾）。
-fn ui_entry_ok(entry: &str) -> bool {
-    let normalized = entry.replace('\\', "/");
-    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains(':') {
-        return false;
+/// 从已启用包的注册表缓存/清单查找提供商展示名，避免扫描图标与宿主状态。
+pub(super) fn provider_label(id: &str) -> Option<String> {
+    if crate::server::core::providers::availability::is_suspended(id) {
+        return None;
     }
-    if normalized.split('/').any(|segment| segment == "..") {
-        return false;
+    let registry = PackRegistry::load();
+    for pack in registry.packs {
+        if !pack.enabled {
+            continue;
+        }
+        let found = if !pack.manifest_providers.is_empty() {
+            pack.manifest_providers
+                .iter()
+                .find(|item| item.id.as_str() == id)
+                .map(|item| item.label.clone())
+        } else {
+            let dir = plugins_dir().join(&pack.id).join(&pack.version);
+            cached_pack_disk(&dir).manifest.as_ref().ok().and_then(|manifest| {
+                manifest
+                    .providers
+                    .iter()
+                    .find(|item| item.id.as_str() == id)
+                    .map(|item| item.label.clone())
+            })
+        };
+        if let Some(label) = found {
+            return Some(label);
+        }
     }
-    normalized.to_ascii_lowercase().ends_with(".html")
+    None
 }
 
 /// 列出全部已安装包（含未启用的）。
@@ -226,26 +393,30 @@ fn ui_entry_ok(entry: &str) -> bool {
 /// 显示一行「清单损坏，请重新安装」。整表读失败才返回空 —— 那是「没装过」。
 pub fn list_packs() -> Vec<PackSummary> {
     let registry = PackRegistry::load();
+    let scripts = super::script::runtime::display_owners();
+    let owners = super::ownership::display_owners(&registry, &scripts);
     registry
         .packs
         .iter()
         .map(|pack| {
             let dir = plugins_dir().join(&pack.id).join(&pack.version);
-            let compatibility_error = super::compatibility::version_error(&pack.id, &pack.version);
+            let disk = cached_pack_disk(&dir);
+            let support_state = if is_wasm_from_disk(&disk, &pack.entry) {
+                super::PackSupportState::Supported
+            } else {
+                super::PackSupportState::LegacyUnsupported
+            };
+            let supported = support_state == super::PackSupportState::Supported;
+            let compatibility_error = supported.then(|| disk.compatibility_error.clone()).flatten();
             let update_required = compatibility_error.is_some();
-            let manifest = read_manifest(&dir).ok();
+            let manifest = disk.manifest.as_ref().ok();
             let name = manifest
-                .as_ref()
-                .map(|item| item.name.clone())
+                .map(|item| display_name(&item.name).to_string())
                 .unwrap_or_else(|| pack.id.clone());
-            let description = std::fs::read_to_string(dir.join("pack.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .and_then(|value| value["description"].as_str().map(str::to_string));
-            let protocol = manifest.as_ref().map(|item| item.protocol).unwrap_or(0);
-            let homepage = manifest.as_ref().and_then(|item| item.homepage.clone());
+            let description = disk.description.clone();
+            let protocol = manifest.map(|item| item.protocol).unwrap_or(0);
+            let homepage = manifest.and_then(|item| item.homepage.clone());
             let declared = manifest
-                .as_ref()
                 .map(|item| item.providers.clone())
                 .unwrap_or_else(|| pack.manifest_providers.clone());
             let providers = declared
@@ -254,10 +425,13 @@ pub fn list_packs() -> Vec<PackSummary> {
                 .map(|item| {
                     let id = item.id.0.clone();
                     let enabled = pack.providers.get(&id).copied().unwrap_or(true);
+                    let overridden_by = scripts.get(&id).or_else(|| owners.get(&id))
+                        .filter(|owner| *owner != &pack.id).cloned();
                     PackProviderSummary {
-                        loaded: pack.enabled && enabled && super::serves_provider(&id)
-                            && super::provider_pack(&id).as_deref() == Some(pack.id.as_str()),
+                        loaded: supported && pack.enabled && enabled && overridden_by.is_none()
+                            && super::startup::provider(&id).is_some_and(|state| state.available && state.pack_id == pack.id),
                         enabled,
+                        overridden_by,
                         label: item.label,
                         id,
                     }
@@ -268,9 +442,11 @@ pub fn list_packs() -> Vec<PackSummary> {
                 name,
                 description,
                 version: pack.version.clone(),
-                required_version: super::compatibility::minimum_version(&pack.id).map(str::to_string),
+                support_state,
+                required_version: None,
                 update_required,
                 compatibility_error,
+                unavailable_reason: super::ownership::unavailable_reason(pack),
                 enabled: pack.enabled,
                 signed: pack.signed,
                 installed_at: pack.installed_at,
@@ -278,83 +454,83 @@ pub fn list_packs() -> Vec<PackSummary> {
                 host: super::host_for_pack(&pack.id).map(|host| {
                     let status = host.status();
                     serde_json::json!({
-                        "running": status.running, "providers": status.providers,
+                        "running": status.running, "ready": status.ready, "providers": status.providers,
                         "crashes": status.crashes, "disabled": status.disabled,
                         "lastError": status.last_error,
                     })
                 }),
-                provider_category: super::ownership::category(&dir),
+                startup: super::startup::status(&pack.id),
+                provider_category: disk.provider_category,
                 entry_present: dir.join(&pack.entry).exists(),
                 protocol,
                 homepage,
-                icon: pack_icon(&dir, manifest.as_ref()),
-                ui: if update_required { Vec::new() } else { pack_ui_pages(&pack.id, manifest.as_ref()) },
+                icon: disk.icon.clone(),
+                source: pack.effective_source(),
+                wasm_origins: disk.wasm_origins.clone(),
+                wasm_requires: disk.wasm_requires.clone(),
+                ui: Vec::new(),
             }
         })
         .collect()
 }
 
+/// 当前归属包的提供商图标；Wasm 单提供商包与插件卡片共用同一张图。
+pub fn provider_icons() -> serde_json::Value {
+    let registry = PackRegistry::load();
+    let scripts = super::script::runtime::display_owners();
+    let owners = super::ownership::display_owners(&registry, &scripts);
+    let mut icons = super::script::provider_icons().as_object().cloned().unwrap_or_default();
+    for pack in registry.packs.iter().filter(|pack| super::support::installed_state(pack) == super::PackSupportState::Supported) {
+        let [provider] = pack.manifest_providers.as_slice() else { continue };
+        let id = provider.id.as_str();
+        if scripts.contains_key(id) || owners.get(id).is_none_or(|owner| owner != &pack.id) {
+            continue;
+        }
+        // 已安装的 Wasm 包保留提供商归属，缺图不能借用被覆盖的脚本插件图标。
+        icons.remove(id);
+        let dir = plugins_dir().join(&pack.id).join(&pack.version);
+        let disk = cached_pack_disk(&dir);
+        let Ok(manifest) = disk.manifest.as_ref() else { continue };
+        if manifest.id != pack.id || !super::wasm::manifest::is_wasm(manifest)
+            || manifest.providers.len() != 1 || manifest.providers[0].id.as_str() != id {
+            continue;
+        }
+        if let Some(icon) = disk.icon.clone() {
+            icons.insert(id.to_string(), serde_json::Value::String(icon));
+        }
+    }
+    serde_json::Value::Object(icons)
+}
+
+/// 当前归属包的提供商图标及内容版本哈希；供 `/api/session` 与 `/api/accounts?view=index`
+/// 做条件跳过，避免客户端每次刷新都重下全部插件图标。
+pub fn provider_icons_with_rev() -> (serde_json::Value, String) {
+    let icons = provider_icons();
+    let mut hasher = Sha256::new();
+    if let Some(map) = icons.as_object() {
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for key in keys {
+            hasher.update(key.as_bytes());
+            hasher.update([0u8]);
+            if let Some(value) = map.get(key).and_then(serde_json::Value::as_str) {
+                hasher.update(value.as_bytes());
+            }
+            hasher.update([0xffu8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut rev = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut rev, "{byte:02x}");
+    }
+    (icons, rev)
+}
+
 // ─── UI 资源托管 ─────────────────────────────────────────────
 
-/// 把 `/plugins/{pack}/ui/{rest}` 解析成磁盘上的文件路径（`None` = 不存在 / 非法）。
-///
-/// ── 安全边界（三条，缺一条就是漏洞）──────────────────────────
-///   1. **只服务已启用包的版本目录**：包 id 必须在注册表里且 `enabled`，
-///      版本目录由注册表给（不是 URL 给的）—— 于是 URL 里的 `{pack}` 只是一个
-///      查表的键，不能指向任意目录；
-///   2. **路径逐段归一化**：`..` / 绝对路径 / 反斜杠一律拒绝，不允许逃出
-///      `ui/` 目录；
-///   3. **只出 `ui/` 前缀下的文件**：包里的 `bin/`、`pack.json` 不对外
-///      （那些是后端与元数据，前端没有理由读到）。
-///
-/// 与 `static_files::serve` 分开写而不是复用：那个的根是 `ui_dir`、还要注入
-/// web shim（面板桥接），语义完全不同。共用会逼着两边都长出一堆分支。
-pub fn resolve_ui_file(pack_id: &str, rest: &str) -> Option<PathBuf> {
-    if pack_id.is_empty() || rest.is_empty() {
-        return None;
-    }
-    // ① 包必须已安装且启用（停用 = 页面也不该能访问）
-    let registry = PackRegistry::load();
-    let pack = registry
-        .packs
-        .iter()
-        .find(|item| item.id == pack_id && item.enabled)?;
-    if super::compatibility::version_error(&pack.id, &pack.version).is_some() {
-        return None;
-    }
-    let root = plugins_dir().join(&pack.id).join(&pack.version).join("ui");
-    // ② 逐段归一化（与 `static_files::resolve_file` 同一套规则）
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in rest.split('/') {
-        if segment.contains(':') {
-            return None;
-        }
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop()?;
-            }
-            other => {
-                // 反斜杠：Windows 分隔符，归一化阶段就该拒绝（`..\..\x` 这类）
-                if other.contains('\\') {
-                    return None;
-                }
-                segments.push(other);
-            }
-        }
-    }
-    if segments.is_empty() {
-        return None;
-    }
-    let mut path = root.clone();
-    for segment in &segments {
-        path.push(segment);
-    }
-    // ③ 归一化后的路径必须仍在 `ui/` 下（双保险：`..` 已在上面消化）
-    let canonical_root = root.canonicalize().ok()?;
-    let canonical = path.canonicalize().ok()?;
-    if !canonical.starts_with(&canonical_root) {
-        return None;
-    }
-    canonical.is_file().then_some(canonical)
+/// 旧插件网页不再托管；WASM 只使用主程序的声明式界面。
+pub fn resolve_ui_file(_pack_id: &str, _rest: &str) -> Option<PathBuf> {
+    None
 }

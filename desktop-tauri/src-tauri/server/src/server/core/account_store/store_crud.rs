@@ -45,7 +45,7 @@ use crate::server::core::account_store::state::{mark_name_custom, StoredAccount}
 use crate::server::core::account_store::store_view::Visibility;
 use crate::server::core::account_store::store::{AccountStore, AccountStoreError};
 use crate::server::core::account_store::store_util::{
-    js_string, js_truthy, number_or, object_or_empty, optional_text, pick_token, token_tail_of,
+    js_string, number_or, object_or_empty, optional_text, pick_token, token_tail_of,
     truncate_chars, value_or, value_or_nullish,
 };
 use crate::server::core::account_store::MAX_TOKEN_LENGTH;
@@ -58,6 +58,15 @@ use crate::server::logging;
 /// 单账号并发上限的封顶值（0 = 不限）。界面输入框用的是同一个数
 /// （ui-islands 的 `CONC_MAX`）；两处要对得上，否则会「界面让填、接口回 400」。
 pub(crate) const MAX_CONCURRENT_LIMIT: u64 = 999;
+
+/// 单账号每分钟最大请求数（RPM）封顶值（0 = 不限）。
+pub(crate) const MAX_RPM_LIMIT: u64 = 100_000;
+
+/// 触发本地 RPM 限速后的默认最大排队等待秒数（0 = 不等待直接拒绝）。
+pub(crate) const DEFAULT_RPM_WAIT_SECONDS: u64 = 60;
+
+/// 触发本地 RPM 限速后的最大排队等待上限（秒）。
+pub(crate) const MAX_RPM_WAIT_SECONDS: u64 = 300;
 
 /// 归一 `maxConcurrent` 补丁值：必须是**非负整数**（`as_u64` 对浮点 / 负数 /
 /// 字符串一律返回 None）、封顶 [`MAX_CONCURRENT_LIMIT`]。
@@ -72,6 +81,28 @@ pub(crate) fn normalize_max_concurrent(value: &Value) -> Result<u64, AccountStor
             "并发上限必须是不大于 999 的非负整数",
         )),
         None => Err(AccountStoreError::bad_request("并发上限必须是非负整数")),
+    }
+}
+
+/// 归一 `maxRpm` 补丁值：0 = 不限，上限 [`MAX_RPM_LIMIT`]。
+pub(crate) fn normalize_max_rpm(value: &Value) -> Result<u64, AccountStoreError> {
+    match value.as_u64() {
+        Some(number) if number <= MAX_RPM_LIMIT => Ok(number),
+        Some(_) => Err(AccountStoreError::bad_request(
+            "请求速率上限必须是不大于 100000 的非负整数",
+        )),
+        None => Err(AccountStoreError::bad_request("请求速率上限必须是非负整数")),
+    }
+}
+
+/// 归一 `rpmWaitSeconds` 补丁值：0 = 不等待，上限 [`MAX_RPM_WAIT_SECONDS`] 秒。
+pub(crate) fn normalize_rpm_wait_seconds(value: &Value) -> Result<u64, AccountStoreError> {
+    match value.as_u64() {
+        Some(number) if number <= MAX_RPM_WAIT_SECONDS => Ok(number),
+        Some(_) => Err(AccountStoreError::bad_request(
+            "超速最长等待必须在 0~300 秒之间",
+        )),
+        None => Err(AccountStoreError::bad_request("超速最长等待必须是非负整数")),
     }
 }
 
@@ -402,7 +433,7 @@ impl AccountStore {
         // 单行落地：`put` 是 DELETE + INSERT，于是「更新既有记录时它在列表里
         // 往后挪」这个旧行为（`retain` + `push`）原样保留（见 `sql::put`）。
         self.with_conn(&_guard, |conn| sql::put(conn, &saved))?;
-        logging::log(
+        logging::log_with_level(
             "[Accounts]",
             &format!(
                 "✅ 账号已保存: {}（{}…，{}，优先级 {}）",
@@ -411,6 +442,7 @@ impl AccountStore {
                 edition.label,
                 priority
             ),
+            "info",
         );
         Ok(self.public_account(&saved))
     }
@@ -488,9 +520,10 @@ impl AccountStore {
             return Err(AccountStoreError::not_found("账号不存在"));
         }
         // 落库之后立刻记一笔（与批量删除同一格式）
-        logging::log(
+        logging::log_with_level(
             "[Accounts]",
             &format!("🗑️  账号已删除: {name}（{id}，{provider}）"),
+            "info",
         );
         // 落库已完成，账号锁在这里放开：注册表作废是另一把锁的操作，
         // 两者不必（也不该）嵌套（见 `invalidate_catpaw_sessions` 的说明）
@@ -620,9 +653,10 @@ impl AccountStore {
         // 自己按优先级排，没有消费方观察数组顺序（推演见 `sql.rs` 模块头「顺序」一节）。
         self.save(&state, &_guard)?;
         let current_id = Self::pick_current(&state.accounts).map(|record| record.id().to_string());
-        logging::log(
+        logging::log_with_level(
             "[Accounts]",
             &format!("⬆️  账号已置顶: {display_name}（{}）", changes.join("，")),
+            "info",
         );
         let mut result = json!({
             "id": id,
@@ -683,9 +717,15 @@ impl AccountStore {
         // 原地更新（物理位置不动）：旧实现在下标上改字段，数组顺序本来就不变 ——
         // 界面上的行序是按优先级排的，不该因为一次「改备注名」而跳动
         self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
-        logging::log(
+        if patch.contains_key("proxy") || patch.contains_key("userAgent") || patch.contains_key("usageQuery") {
+            crate::server::core::usage_query::jobs::invalidate_changed(id, &crate::server::core::usage_query::config::fingerprint(&record));
+        }
+        // 变更文案包含「失败重试 / 失败后换号」及用户输入的备注名，显式标 info，
+        // 避免 infer_level 因「失败」二字把正常配置更新误判成 error。
+        logging::log_with_level(
             "[Accounts]",
             &format!("✏️  账号已更新: {name}（{}）", changes.join("，")),
+            "info",
         );
         let limiter_changed = patch.contains_key("limiterGroups") || patch.contains_key("limiters");
         if was_enabled && now_disabled || limiter_changed {
@@ -694,6 +734,102 @@ impl AccountStore {
             if limiter_changed { limiter::counter::refresh_account(&account); }
         }
         Ok((account, changes))
+    }
+
+    /// 新建账号表单可能附带的账号级设置字段（不参与提供商凭证归一化）。
+    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 8] = [
+        "enabled",
+        "allowRouteSkip",
+        "maxConcurrent",
+        "maxRpm",
+        "rpmWaitSeconds",
+        "userAgent",
+        "usageQuery",
+        "limiterGroups",
+    ];
+
+    /// 从请求体剥离账号级设置键（供插件手动凭证归一化前清理未知字段）。
+    pub(crate) fn strip_initial_settings_keys(fields: &mut Map<String, Value>) {
+        for key in Self::INITIAL_SETTING_KEYS {
+            fields.remove(key);
+        }
+    }
+
+    /// 在创建提供商 / 写入账号前预先校验随表单提交的账号级设置，避免「账号建成功但设置非法」。
+    pub(crate) fn validate_initial_settings_patch(
+        provider: &str,
+        payload: &Value,
+    ) -> Result<(), AccountStoreError> {
+        let Some(object) = payload.as_object() else {
+            return Ok(());
+        };
+        if let Some(value) = object.get("enabled") {
+            if !value.is_boolean() {
+                return Err(AccountStoreError::bad_request("enabled 必须是布尔值"));
+            }
+        }
+        if let Some(value) = object.get("allowRouteSkip") {
+            if !value.is_boolean() {
+                return Err(AccountStoreError::bad_request("allowRouteSkip 必须是布尔值"));
+            }
+        }
+        if let Some(value) = object.get("maxConcurrent") {
+            normalize_max_concurrent(value)?;
+        }
+        if let Some(value) = object.get("maxRpm") {
+            normalize_max_rpm(value)?;
+        }
+        if let Some(value) = object.get("rpmWaitSeconds") {
+            normalize_rpm_wait_seconds(value)?;
+        }
+        if let Some(value) = object.get("userAgent") {
+            crate::server::core::user_agent::normalize_override(provider, value)?;
+        }
+        if let Some(value) = object.get("usageQuery") {
+            Self::normalize_usage_query(value)?;
+        }
+        if let Some(value) = object.get("limiterGroups") {
+            limiter::normalize_groups(value).map_err(AccountStoreError::bad_request)?;
+        }
+        Ok(())
+    }
+
+    /// 把新建账号随表单提交的账号级设置应用到刚创建的账号上，并与「账号设置」共用同一条校验与刷新语义。
+    pub(crate) fn apply_initial_account_settings(
+        &self,
+        id: &str,
+        payload: &Value,
+        include_user_agent: bool,
+    ) -> Result<Option<Value>, AccountStoreError> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let Some(object) = payload.as_object() else {
+            return Ok(None);
+        };
+        let mut patch = Map::new();
+        for key in Self::INITIAL_SETTING_KEYS {
+            if let Some(value) = object.get(key) {
+                patch.insert(key.to_string(), value.clone());
+            }
+        }
+        if !include_user_agent {
+            patch.remove("userAgent");
+        } else if patch
+            .get("userAgent")
+            .is_some_and(|value| value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            patch.remove("userAgent");
+        }
+        if patch.is_empty() {
+            return Ok(None);
+        }
+        let usage_touched = patch.contains_key("usageQuery") || patch.contains_key("userAgent");
+        let (account, _) = self.update_account(id, &Value::Object(patch))?;
+        if usage_touched {
+            crate::server::core::usage_query::refresh_configuration(self);
+        }
+        Ok(Some(account))
     }
 
     /// 把 patch 应用到**单条记录**（纯内存操作：不落库、不动记录之外的东西）。
@@ -854,14 +990,65 @@ impl AccountStore {
             }
         }
 
+        if let Some(value) = patch.get("maxRpm") {
+            // 单账号每分钟最大请求数（RPM）：0 = 不限，封顶 100000。
+            let next = normalize_max_rpm(value)?;
+            let current = record.get("maxRpm").and_then(Value::as_u64).unwrap_or(0);
+            if next != current {
+                record.set("maxRpm", Value::from(next));
+                changes.push(if next == 0 {
+                    "请求速率上限 → 不限".to_string()
+                } else {
+                    format!("请求速率上限 → {next} 次/分")
+                });
+            }
+        }
+
+        if let Some(value) = patch.get("rpmWaitSeconds") {
+            // 超出 RPM 后的最长排队等待时间（秒）：0 = 不等待，默认 60 秒，封顶 300 秒。
+            let next = normalize_rpm_wait_seconds(value)?;
+            let current = record
+                .get("rpmWaitSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_RPM_WAIT_SECONDS);
+            if next != current {
+                record.set("rpmWaitSeconds", Value::from(next));
+                changes.push(if next == 0 {
+                    "超速最长等待 → 不等待".to_string()
+                } else {
+                    format!("超速最长等待 → {next} 秒")
+                });
+            }
+        }
+
+        if let Some(value) = patch.get("userAgent") {
+            // 空串 / null = 清除；不允许覆盖的提供商忽略旧客户端提交的值。
+            let next = crate::server::core::user_agent::normalize_override(&record.provider(), value)?;
+            let current = record.get("userAgent").and_then(Value::as_str).unwrap_or("").to_string();
+            if next != current {
+                if next.is_empty() {
+                    record.remove("userAgent");
+                    changes.push("User-Agent → 默认".to_string());
+                } else {
+                    record.set("userAgent", Value::String(next.clone()));
+                    changes.push(format!("User-Agent → {next}"));
+                }
+            }
+        }
+
         if let Some(value) = patch.get("usageQuery") {
-            // 每账号自动余额查询（enabled + interval 秒）：界面的设置段每次保存
-            // 都整块发回，与 name / proxy 同一形态。归一化后恒存显式对象
-            // （关闭 = {enabled:false, interval:0}），读侧（公开形态 / 调度）
-            // 不必判「键缺失」。边界常量与读取侧同源（usage_records），
-            // 否则「接口拒绝 29 秒而手改记录接受它」。
-            let next = Self::normalize_usage_query(value)?;
+            let mut next = Self::normalize_usage_query(value)?;
             let current = Self::normalize_usage_query_lenient(record.get("usageQuery"));
+            // 旧客户端只更新开关和间隔时，保留该账号已保存的重试次数。
+            if value.is_object() && value.get("retries").is_none() {
+                next["retries"] = current["retries"].clone();
+            }
+            if value.is_object() && value.get("timeoutSeconds").is_none() {
+                next["timeoutSeconds"] = current["timeoutSeconds"].clone();
+            }
+            if value.is_object() && value.get("scheduleMode").is_none() {
+                next["scheduleMode"] = current["scheduleMode"].clone();
+            }
             if next != current {
                 record.set("usageQuery", next.clone());
                 changes.push(Self::describe_usage_query(&next));
@@ -941,51 +1128,6 @@ impl AccountStore {
         json!({ "mode": mode, "threshold": rule.threshold })
     }
 
-    /// `usageQuery` 的写入侧归一化（校验即权威：读侧只做容错展开，见 store_view）。
-    ///
-    /// 整块对象更新：`enabled` 按真值判定；`interval` 必须是整数秒，开启时必须在
-    /// `MIN~MAX_QUERY_INTERVAL_SECONDS` 内（关闭时放行任意整数 / 缺失，存 0）——
-    /// 用户先关开关保存，不会因为残留的旧间隔被 400 挡住。非对象（null / 脏值）
-    /// 一律视为「恢复缺省」= 开启、1 分钟（与读侧 `query_interval_of` 的缺省
-    /// 同一口径）；显式关闭必须是 `{enabled:false}` 对象。
-    pub(crate) fn normalize_usage_query(value: &Value) -> Result<Value, AccountStoreError> {
-        const MIN: i64 = crate::server::core::usage_records::MIN_QUERY_INTERVAL_SECONDS;
-        const MAX: i64 = crate::server::core::usage_records::MAX_QUERY_INTERVAL_SECONDS;
-        const DEFAULT: i64 = crate::server::core::usage_records::DEFAULT_QUERY_INTERVAL_SECONDS;
-        let Some(fields) = value.as_object() else {
-            return Ok(json!({ "enabled": true, "interval": DEFAULT }));
-        };
-        let enabled = fields.get("enabled").map(js_truthy).unwrap_or(false);
-        let interval = match fields.get("interval") {
-            None | Some(Value::Null) => 0,
-            Some(raw) => raw.as_i64().ok_or_else(|| {
-                AccountStoreError::bad_request("查询间隔必须是整数（单位：秒）")
-            })?,
-        };
-        if interval != 0 && !(MIN..=MAX).contains(&interval) {
-            return Err(AccountStoreError::bad_request(format!(
-                "查询间隔必须是 {MIN}~{MAX} 秒"
-            )));
-        }
-        if enabled && interval == 0 {
-            return Err(AccountStoreError::bad_request(format!(
-                "开启自动查询需要填写 {MIN}~{MAX} 秒的间隔"
-            )));
-        }
-        Ok(json!({ "enabled": enabled, "interval": interval }))
-    }
-
-    /// `usageQuery` 的比较基准：已存的值过一遍同一套归一化（容错版 —— 存量数据
-    /// 由写入侧保证合法，这里不报错）。**记录上没有这个键 = 缺省开启、1 分钟**：
-    /// 比较基准与读侧缺省一致，用户对着缺省值保存一次设置不会凭空多出一条
-    /// 「已开启」的变更日志，也不会把缺省配置物化进每条账号记录。
-    fn normalize_usage_query_lenient(value: Option<&Value>) -> Value {
-        const DEFAULT: i64 = crate::server::core::usage_records::DEFAULT_QUERY_INTERVAL_SECONDS;
-        Self::normalize_usage_query(value.unwrap_or(&Value::Null)).unwrap_or_else(|_| {
-            json!({ "enabled": true, "interval": DEFAULT })
-        })
-    }
-
     /// `lowBalance` 的写入侧归一化：mode 三选一；非 off 档要求阈值有限且 > 0；
     /// off 档阈值归零。非对象（null / 脏值）一律视为「恢复缺省」= 按 provider
     /// 区分的缺省档（与读侧 `balance_blocked` 的缺省同一口径，见
@@ -1025,23 +1167,6 @@ impl AccountStore {
     fn normalize_low_balance_lenient(value: Option<&Value>, provider: &str) -> Value {
         Self::normalize_low_balance(value.unwrap_or(&Value::Null), provider)
             .unwrap_or_else(|_| Self::low_balance_default(provider))
-    }
-
-    /// 变更提示文案：`每 90 分钟` 这类人能读的间隔。
-    pub(crate) fn describe_usage_query(next: &Value) -> String {
-        let enabled = next.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-        if !enabled {
-            return "自动查询余额 → 关闭".to_string();
-        }
-        let seconds = next.get("interval").and_then(Value::as_i64).unwrap_or(0);
-        let span = if seconds > 0 && seconds % 3600 == 0 {
-            format!("{} 小时", seconds / 3600)
-        } else if seconds > 0 && seconds % 60 == 0 {
-            format!("{} 分钟", seconds / 60)
-        } else {
-            format!("{seconds} 秒")
-        };
-        format!("自动查询余额 → 开启（每 {span}）")
     }
 
     /// 变更提示文案：低于阈值跳过 / 禁用。f64 的 Display 打整数不带小数点
@@ -1129,9 +1254,10 @@ impl AccountStore {
                 record.set_updated_at(now);
             }
         }
-        logging::log(
+        logging::log_with_level(
             "[Accounts]",
             &format!("↕️  优先级交换: {mine_name}(P{mine}) ⇄ {theirs_name}(P{theirs})"),
+            "info",
         );
         Ok(json!({
             "moved": true,
@@ -1185,5 +1311,41 @@ mod tests {
         let patch = json!({ "priority": 5 }).as_object().unwrap().clone();
         AccountStore::apply_patch(&mut record, &patch, no_holder).unwrap();
         assert_eq!(record.get("nameCustom"), None);
+    }
+
+    #[test]
+    fn max_rpm_and_wait_seconds_validate_and_persist() {
+        let mut record = StoredAccount::from_map(
+            json!({ "id": "a1", "provider": "workbuddy", "name": "限速号" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let no_holder = |_| Ok(None);
+
+        let patch = json!({ "maxRpm": 40, "rpmWaitSeconds": 30 })
+            .as_object()
+            .unwrap()
+            .clone();
+        let changes = AccountStore::apply_patch(&mut record, &patch, no_holder).unwrap();
+        assert_eq!(changes, vec!["请求速率上限 → 40 次/分", "超速最长等待 → 30 秒"]);
+        assert_eq!(record.get("maxRpm"), Some(&Value::from(40)));
+        assert_eq!(record.get("rpmWaitSeconds"), Some(&Value::from(30)));
+
+        // 设为 0（不限 / 不等待）
+        let patch_zero = json!({ "maxRpm": 0, "rpmWaitSeconds": 0 })
+            .as_object()
+            .unwrap()
+            .clone();
+        let changes_zero = AccountStore::apply_patch(&mut record, &patch_zero, no_holder).unwrap();
+        assert_eq!(changes_zero, vec!["请求速率上限 → 不限", "超速最长等待 → 不等待"]);
+
+        // 越界与非法类型返回 400
+        let too_high_rpm = json!({ "maxRpm": 100_001 }).as_object().unwrap().clone();
+        assert!(AccountStore::apply_patch(&mut record, &too_high_rpm, no_holder).is_err());
+        let too_high_wait = json!({ "rpmWaitSeconds": 301 }).as_object().unwrap().clone();
+        assert!(AccountStore::apply_patch(&mut record, &too_high_wait, no_holder).is_err());
+        let negative_rpm = json!({ "maxRpm": -1 }).as_object().unwrap().clone();
+        assert!(AccountStore::apply_patch(&mut record, &negative_rpm, no_holder).is_err());
     }
 }

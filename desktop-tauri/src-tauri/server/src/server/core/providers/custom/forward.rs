@@ -1,83 +1,31 @@
-//! 自定义提供商的 **Chat Completions 协议转发**（OpenAI 兼容透传，零转换）。
-//!
-//! ── 与内置家适配器的同与不同 ────────────────────────────────
-//! 形状与「有状态适配器的转发入口」（`ProviderAdapter::forward_conversation`）
-//! 同构：编排层（`provider_loop::attempt_custom`）完成选路、telemetry 记账，
-//! 本函数只负责「一次发送」—— 读配置与凭证 → 改写请求体 → 发出 → 把响应
-//! 包成 `ForwardOutcome`。它**不是** `ProviderAdapter` 的实现：自定义家不进
-//! `ProviderKind`（理由见 `mod.rs` 的模块头），分派发生在 `attempt_queue`
-//! 对 `is_custom_provider_id` 的显式分支上。
-//!
-//! slot / connections 作为参数进来（比编排概念的七参数签名多两个）：无状态
-//! 路径在编排层就地构造 `ForwardStream`，而本函数在 `providers::custom` 下、
-//! 离 `upstream` 模块树更远 —— 凭证的移交只能自己完成（`ForwardStream::new`
-//! 需要它们）。多带两个 `&mut` 换来「与无状态路径逐字同构的交接时序」：
-//! 流式时 `slot.take()` + `connections.handoff()` 移交给流，非流式时凭证留在
-//! 调用方栈帧、随函数返回自然析构（与无状态路径同一条生命周期规则）。
-//!
-//! ── 透传语义（本协议的全部卖点，也是全部约束）─────────────────
-//! 上游就是 OpenAI Chat Completions 形态，所以：
-//!   - 请求体：客户端的字节**原样**出去（send_body 已做过系统提示词/脱敏两层
-//!     处理），唯一的改写是 `model` 字段（映射 alias → 上游真名）与按需注入
-//!     `reasoning_effort`（思考等级绑定）—— 都是「客户端语义」的修正，不是
-//!     协议翻译。**唯一的例外**是记录显式开了 `clientEmulation`
-//!     （见 [`emulation`]：OpenCode Zen 的免费档要求请求体是「智能体形态」，
-//!     要补两个桩工具）—— 那是 opt-in 的形态伪装，默认一个字节都不动；
-//!   - 响应：上游永远以 `stream:true` 被请求（编排层入口已强制注入），流式
-//!     客户端拿 SSE 逐帧透传（reasoning 合并照走 `ForwardStream`），非流式
-//!     客户端拿聚合后的完整 JSON（照走 `aggregate_sse_completion`）—— 两者的
-//!     `model` 字段都改写回**客户端请求的名字**（参考 AutoClaw 的
-//!     `sse_model_rewrite`：上游回显的名字以网关为准）。
-//!   - usage 旁路提取在 `ForwardStream` / 聚合器内部完成（它们是 SSE 逐行
-//!     解析的唯一入口），本函数不需要再读一遍响应体。
-//!
-//! ── 鉴权头怎么发（三档，见 [`ProviderQuirks`] 的两条拼装说明）────
-//!   - 账号有 apiKey → 发 `Authorization: Bearer <key>`（或 anthropic 的
-//!     `x-api-key`）；
-//!   - 账号声明了无需鉴权（`noAuth`）→ **一个凭证头都不发**：空 Bearer 对
-//!     严格的上游等同凭证错误，与「这家不要凭证」的语义正好相反；
-//!   - 开了客户端伪装且没有 key → 用上游认的匿名凭证 `public`
-//!     （OpenCode 免费档：不填 Key 也能跑，这就是那条路）。
-//!
-//! ── 协议分派（三种协议的分派点）─────────────────────────────
-//!   - chat_completions：上游就是 chat 形态，**原样透传**（见「透传语义」）；
-//!   - responses / anthropic：上游说另一种协议，走**翻译链** —— chat 体先
-//!     过 [`rewrite_body`]（模型名 + 思考等级改写仍落在 chat 体上），再由
-//!     `protocol::responses_outbound` / `protocol::anthropic_outbound` 翻成
-//!     上游请求；上游的 SSE 事件流先过 [`ProtocolTranslateStream`] 折成标准
-//!     chat SSE，之后流式照进 `ForwardStream`（reasoning 合并 / usage 提取 /
-//!     model 回写三层不变），非流式照进聚合器。编排层零改动。
-//! 分派点就是 [`forward`] 里 `protocol` 的 match：上游恒以 `stream:true`
-//! 被请求的条策略对三种协议一体适用（翻译出的请求体上再覆写一次）。
-//!
-//! ── 错误分类（对齐 `UpstreamErrorClass` 的四档语义，让编排原样生效）──
-//! 本函数不返回 `UpstreamErrorClass`（那个类型的构造与整条链的接口都收在
-//! `providers::adapter`，自定义家不在那条链上），而是把分类结果**编码进
-//! `GatewayError` 的状态码**，让编排层的两个既有判据原样生效：
-//!   - 401 / 403 → 凭证错误（文案点明是 apiKey 的问题）。自定义账号没有可
-//!     刷新的凭证（key 是用户填的），所以**不映射成 TokenExpired**（那会触发
-//!     一次注定失败的刷新重试）—— 按普通失败落到编排层：记入 tried →
-//!     顺延下一个账号；
-//!   - 429 → 限额（`GatewayError::is_quota_limit` 的既有判据只认状态码 429）。
-//!     恢复时间按 `Retry-After` 头解析（秒数或 HTTP 日期），解析不出再从
-//!     错误文案里找（`errors::parse_quota_reset_at`）—— 解析结果以 UTC+8
-//!     文案形态并回 message，于是 `rotate::mark_account_limited` 不用改签名
-//!     也能把恢复时间读出来（那个函数内部再 parse 一次 message，两处同源）；
-//!   - 5xx / 其它 4xx → 透传上游状态码与摘要。5xx 的「可重试」由编排层的
-//!     「顺延下一个账号」承担（与有状态路径同一取向，不做原地退避）。
-//!
-//! ── 硬约束 ──────────────────────────────────────────────────
-//! 绝不 unwrap/expect（release 是 panic=abort）；serde 解析失败一律退化为
-//! 「按原样透传」或「报一条明确错误」，绝不 panic。
+//! 自定义上游的发送入口。相同协议交给原生分支，其他请求使用 Chat 转换链。
+//! 账号选路、重试与冷却由 provider_loop 持有；发送分支持有流式连接直至结束。
 
+use std::borrow::Cow;
 use std::sync::Arc;
+
+use axum::http::HeaderMap;
+use crate::server::core::protocol::native::WireProtocol;
+
+mod decisions;
+mod embeddings;
+mod images;
+mod native;
+mod errors;
+mod rerank;
+mod translate;
+pub(crate) use decisions::forward as forward_decisions;
+pub(crate) use embeddings::forward as forward_embeddings;
+pub(crate) use images::forward as forward_images;
+pub(crate) use rerank::forward as forward_rerank;
+use translate::ProtocolTranslateStream;
 
 use serde_json::Value;
 
 use crate::server::core::account_store::AccountStore;
 use crate::server::core::custom_providers;
 use crate::server::core::model_rules;
-use crate::server::core::protocol::{anthropic_outbound, responses_outbound};
+use crate::server::core::protocol::{anthropic_outbound, gemini, responses_outbound};
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::providers::custom::emulation;
 use crate::server::core::upstream::connections::ConnectionGuard;
@@ -108,6 +56,8 @@ pub(crate) async fn forward(
     provider_id: &str,
     account_id: &str,
     body: &Value,
+    native_protocol: Option<WireProtocol>,
+    client_headers: &HeaderMap,
     route_model: Option<&str>,
     proxy: Option<ResolvedProxy>,
     stream: bool,
@@ -119,10 +69,9 @@ pub(crate) async fn forward(
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
         GatewayError::with_status(503, format!("自定义提供商不存在: {}", provider_id.trim()))
     })?;
-    let protocol = provider
-        .get("protocol")
-        .and_then(Value::as_str)
-        .unwrap_or(custom_providers::PROTOCOL_CHAT_COMPLETIONS);
+    let requested_model = route_model.or_else(|| body.get("model").and_then(Value::as_str));
+    let protocol_owned = custom_providers::effective_protocol_of_provider(&provider, requested_model);
+    let protocol = protocol_owned.as_str();
     // ── 协议分派（见模块头）────────────────────────────────────
     // 配置校验只放行三种协议，未知值仍 400 兜底 —— 明确的一句比「上游报了
     // 一个看不懂的错」有用得多。
@@ -130,6 +79,31 @@ pub(crate) async fn forward(
         custom_providers::PROTOCOL_CHAT_COMPLETIONS => None,
         custom_providers::PROTOCOL_RESPONSES => Some(OutboundKind::Responses),
         custom_providers::PROTOCOL_ANTHROPIC => Some(OutboundKind::Anthropic),
+        custom_providers::PROTOCOL_GEMINI => Some(OutboundKind::Gemini),
+        custom_providers::PROTOCOL_IMAGES => {
+            return Err(GatewayError::bad_request(
+                "该模型使用图片生成协议，请通过 POST /v1/images/generations 或 POST /v1/images/edits 调用",
+            )
+            .with_code("image_generation_required"));
+        }
+        custom_providers::PROTOCOL_EMBEDDINGS => {
+            return Err(GatewayError::bad_request(
+                "该模型使用嵌入协议，请通过 POST /v1/embeddings 调用",
+            )
+            .with_code("embedding_endpoint_required"));
+        }
+        custom_providers::PROTOCOL_RERANK => {
+            return Err(GatewayError::bad_request(
+                "该模型使用重排协议，请通过 POST /v1/rerank 调用",
+            )
+            .with_code("rerank_endpoint_required"));
+        }
+        custom_providers::PROTOCOL_DECISIONS | custom_providers::PROTOCOL_SYSTEMONE => {
+            return Err(GatewayError::bad_request(
+                "该模型使用决策协议，请通过 POST /v1/decisions 或 POST /v1/systemone 调用",
+            )
+            .with_code("decision_endpoint_required"));
+        }
         other => {
             return Err(GatewayError::with_status(
                 400,
@@ -140,6 +114,7 @@ pub(crate) async fn forward(
             ));
         }
     };
+    telemetry.note_upstream_protocol(protocol);
     if account_id.trim().is_empty() {
         return Err(GatewayError::with_status(
             503,
@@ -180,12 +155,26 @@ pub(crate) async fn forward(
     // 最终地址之后**再过一次读侧迁移（提供商层已在 `custom_providers::item_of`
     // 过了一遍，账号覆盖项只在这里能碰到）。
     let base_url = custom_providers::migrate_base_url(&base_url, quirks.emulate_opencode);
+    let compatible_body = strip_assistant_reasoning(body, &provider, protocol);
+    let body = compatible_body.as_ref();
+    let user_agent = crate::server::core::user_agent::override_value(provider_id, &credential.user_agent);
+    if let Some(native_protocol) = native_protocol {
+        if WireProtocol::from_provider(protocol) != Some(native_protocol) {
+            return Err(GatewayError::with_status(409, "提供商协议在转发前发生变化，请重试；未发送错误协议的请求"));
+        }
+        return Box::pin(native::forward(
+            native_protocol, provider_id, account_id, &credential.api_key, user_agent,
+            &base_url, &quirks, body, route_model, client_headers, proxy, stream, telemetry, slot, connections,
+        ))
+        .await;
+    }
     if let Some(kind) = kind {
-        return forward_translated(
+        return Box::pin(forward_translated(
             kind,
             provider_id,
             account_id,
             &credential.api_key,
+            user_agent,
             &base_url,
             &quirks,
             body,
@@ -195,7 +184,7 @@ pub(crate) async fn forward(
             telemetry,
             slot,
             connections,
-        )
+        ))
         .await;
     }
     // chat 透传出口：入口翻译（Anthropic / Responses）暂存的内部字段（`_wb_*`，
@@ -244,6 +233,10 @@ pub(crate) async fn forward(
     // 与最终发出去的字节同源（模型名换了不影响 messages，两种取法等价，
     // 但同源更不容易在将来改坏）
     quirks.apply_emulation_to_body(&mut outbound, &base_url);
+    quirks.apply_extra_body(&mut outbound);
+    telemetry.note_upstream_reasoning(
+        model_rules::read_client_level(&outbound).filter(|level| !model_rules::reasoning_is_off(level)),
+    );
     let payload = serde_json::to_string(&outbound)
         .map_err(|error| GatewayError::with_status(500, format!("请求体序列化失败: {error}")))?;
     // ── 出站头（三段拼装，顺序不可换）────────────────────────────
@@ -263,12 +256,18 @@ pub(crate) async fn forward(
     }
     quirks.apply_emulation_headers(&mut headers, api_key, &outbound, &base_url);
     quirks.apply_to(&mut headers);
+    // 只有提供商允许的账号覆盖才在配套请求头之后生效。
+    apply_user_agent_override(&mut headers, user_agent);
 
+    let outbound_model = outbound
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     logging::verbose(
         "[CustomProvider]",
         &format!(
             "POST {url} model={} stream={stream} account={account_id} 出口={}{}",
-            if requested.is_empty() { "(默认)" } else { &requested },
+            if outbound_model.is_empty() { "(默认)" } else { outbound_model },
             describe_proxy(proxy.as_ref()),
             if quirks.emulate_opencode { " 伪装=opencode" } else { "" },
         ),
@@ -284,24 +283,14 @@ pub(crate) async fn forward(
     let response = send_chat_request(&transport)
         .await
         .map_err(|error| error.to_gateway_error())?;
+    telemetry.note_upstream_request_id(response.headers());
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（见模块头）────────────────
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        // Retry-After 要在读 body **之前**取（read_upstream_error 会吃掉响应）
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string);
+        let headers = response.headers().clone();
         let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
-        return Err(classify_custom_error(
-            status,
-            &detail.message,
-            retry_after.as_deref(),
-        ));
+        return Err(errors::from_detail(status, &detail, &headers));
     }
 
     if stream {
@@ -331,13 +320,15 @@ pub(crate) async fn forward(
     }
 }
 
-/// 出站翻译协议（[`forward_translated`] 两个分支的差异点收敛在这个枚举上）
+/// 出站翻译协议（[`forward_translated`] 各分支的差异点收敛在这个枚举上）
 #[derive(Clone, Copy)]
 enum OutboundKind {
     /// OpenAI Responses（`POST {base}/responses`）
     Responses,
     /// Anthropic Messages（`POST {base}/v1/messages`）
     Anthropic,
+    /// Google Gemini（`POST {versioned_base}/models/{model}:streamGenerateContent?alt=sse`）
+    Gemini,
 }
 
 impl OutboundKind {
@@ -346,6 +337,7 @@ impl OutboundKind {
         match self {
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -357,22 +349,26 @@ impl OutboundKind {
 /// GLM / MiniMax 的 `?beta=true` 与 `Anthropic-Beta`、OpenRouter 的来源头、
 /// MiniMax 的工具 type 补齐），手写的家没有这几个键 —— 提取时缺省即「无特判」，
 /// 旧记录不用迁移。
-struct ProviderQuirks {
+pub(super) struct ProviderQuirks {
     /// 原样追加到出站 URL 末尾的查询串（如 `?beta=true`）
-    url_suffix: String,
+    pub(super) url_suffix: String,
     /// 合并到默认头上的静态额外头（同名覆盖默认头）
-    headers: Vec<(String, String)>,
+    pub(super) headers: Vec<(String, String)>,
+    /// 合并到出站 JSON 请求体顶层的自定义字段（见 `custom_providers::validate_extra_body`）
+    pub(super) extra_body: serde_json::Map<String, Value>,
+    /// `true` = 强制覆盖同名字段（`override`）；`false` = 仅在缺失或为 null 时补充（`default`）
+    pub(super) extra_body_override: bool,
     /// 发 anthropic 上游时给每个工具补 `type: "custom"`（MiniMax 拒绝无 type 工具）
-    tool_type_custom: bool,
+    pub(super) tool_type_custom: bool,
     /// 是否按 **OpenCode 官方 CLI 的形状**补齐出站请求（`clientEmulation`，
     /// 见 [`emulation`]）：无 key 用匿名凭证 `public`、补官方会话头、请求体补
     /// 两个桩工具 —— OpenCode Zen 的免费档只有这个形状才放行。**会改写请求体**，
     /// 所以只在记录显式声明时生效。
-    emulate_opencode: bool,
+    pub(super) emulate_opencode: bool,
 }
 
 impl ProviderQuirks {
-    fn from_provider(provider: &Value) -> Self {
+    pub(super) fn from_provider(provider: &Value) -> Self {
         // 盘上数据已经过读侧归一（custom_providers::item_of），这里只做防
         // 御性提取：类型不对的值按缺省跳过，绝不让特判把转发拖成 panic
         let headers = provider
@@ -387,6 +383,27 @@ impl ProviderQuirks {
                     .collect()
             })
             .unwrap_or_default();
+        let extra_body = provider
+            .get("extraBody")
+            .and_then(Value::as_object)
+            .map(|object| {
+                object
+                    .iter()
+                    .filter(|(key, _)| {
+                        let key = key.trim();
+                        !key.is_empty() && !custom_providers::is_protected_extra_body_key(key)
+                    })
+                    .map(|(key, value)| (key.trim().to_string(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let extra_body_override = provider
+            .get("extraBodyMode")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                text.trim()
+                    .eq_ignore_ascii_case(custom_providers::EXTRA_BODY_MODE_OVERRIDE)
+            });
         Self {
             url_suffix: provider
                 .get("urlSuffix")
@@ -394,6 +411,8 @@ impl ProviderQuirks {
                 .unwrap_or("")
                 .to_string(),
             headers,
+            extra_body,
+            extra_body_override,
             tool_type_custom: provider
                 .get("anthropicToolType")
                 .and_then(Value::as_str)
@@ -409,10 +428,62 @@ impl ProviderQuirks {
         }
     }
 
+    /// 把自定义请求体顶层字段注入出站 JSON 对象。
+    ///
+    /// - `default` 模式：仅当请求体不存在该键或对应值为 `null` 时写入（保留客户端显式传入值）；
+    /// - `override` 模式：强制覆写同名顶层键；
+    /// - 受保护字段（`model`、`stream`、`_wb_*`）纵深防御跳过，不破坏路由与流式引擎。
+    pub(super) fn apply_extra_body(&self, body: &mut Value) {
+        if self.extra_body.is_empty() {
+            return;
+        }
+        let Some(object) = body.as_object_mut() else {
+            return;
+        };
+        for (key, value) in &self.extra_body {
+            if custom_providers::is_protected_extra_body_key(key) {
+                continue;
+            }
+            if self.extra_body_override
+                || !object.contains_key(key)
+                || object.get(key).is_some_and(Value::is_null)
+            {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    /// 将标量型 `extraBody` 字段注入 multipart/form-data 表单字段表（用于 `/images/edits`）。
+    /// 跳过文件字段 `images`、`image`、`image[]`、受保护字段以及非标量值。
+    pub(super) fn apply_extra_body_to_multipart_fields(
+        &self,
+        fields: &mut serde_json::Map<String, Value>,
+    ) {
+        if self.extra_body.is_empty() {
+            return;
+        }
+        for (key, value) in &self.extra_body {
+            if custom_providers::is_protected_extra_body_key(key)
+                || matches!(key.as_str(), "images" | "image" | "image[]")
+            {
+                continue;
+            }
+            if !(value.is_string() || value.is_number() || value.is_boolean()) {
+                continue;
+            }
+            if self.extra_body_override
+                || !fields.contains_key(key)
+                || fields.get(key).is_some_and(Value::is_null)
+            {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
     /// 把特判头按名合并进默认头：同名（ASCII 不区分大小写）的默认头被覆盖，
     /// 其余追加在后面。覆盖默认凭证头（Authorization / x-api-key）意味着换一种
     /// 鉴权方式 —— 那是记录持有者的选择，这里只负责如实执行。
-    fn apply_to(&self, headers: &mut Vec<(String, String)>) {
+    pub(super) fn apply_to(&self, headers: &mut Vec<(String, String)>) {
         for (key, value) in &self.headers {
             match headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
                 Some(slot) => slot.1 = value.clone(),
@@ -420,7 +491,6 @@ impl ProviderQuirks {
             }
         }
     }
-
     /// 伪装头与匿名凭证（只在 `clientEmulation: "opencode"` 时动手）。
     ///
     /// `api_key` 为空时用匿名凭证 `public` —— 这正是「不填 Key 也能用 OpenCode
@@ -467,6 +537,12 @@ impl ProviderQuirks {
     }
 }
 
+/// 已经过提供商策略过滤的账号 User-Agent，在配套头拼好后覆盖同名头。
+/// 值在落库时完成校验；空串保留默认身份，不产生重复请求头。
+pub(super) fn apply_user_agent_override(headers: &mut Vec<(String, String)>, user_agent: &str) {
+    crate::server::core::user_agent::apply(headers, user_agent);
+}
+
 /// **翻译协议**（responses / anthropic）的一次转发。
 ///
 /// 与 chat 分支同构的「一次发送」，差异只有三处（都在 [`OutboundKind`] 上
@@ -479,6 +555,7 @@ async fn forward_translated(
     provider_id: &str,
     account_id: &str,
     api_key: &str,
+    user_agent: &str,
     base_url: &str,
     quirks: &ProviderQuirks,
     body: &Value,
@@ -503,6 +580,9 @@ async fn forward_translated(
     // 客户端形态伪装：与 chat 分支同一时机（改写后、翻译前）—— 桩工具要由
     // 转换器一起翻成上游协议的形态（anthropic 的 tools 数组）；Go 面不改请求体
     quirks.apply_emulation_to_body(&mut outbound_chat, base_url);
+    telemetry.note_upstream_reasoning(
+        model_rules::read_client_level(&outbound_chat).filter(|level| !model_rules::reasoning_is_off(level)),
+    );
     // 发给上游的真名 = 改写后的 model 字段（rewrite_body 的产物；请求没带
     // model 时是空串，与 chat 分支「没有回写答案」的口径一致）
     let wire_model = outbound_chat
@@ -514,7 +594,13 @@ async fn forward_translated(
     let api_key = api_key.trim();
     let has_key = !api_key.is_empty();
 
-    let (url, headers, payload) = match kind {
+    let session_key = if matches!(kind, OutboundKind::Gemini) {
+        gemini::session_key_from_chat(&outbound_chat)
+    } else {
+        String::new()
+    };
+
+    let (url, headers, mut payload) = match kind {
         OutboundKind::Responses => {
             let url = format!(
                 "{}/responses{}",
@@ -538,6 +624,8 @@ async fn forward_translated(
             }
             quirks.apply_emulation_headers(&mut headers, api_key, &outbound_chat, base_url);
             quirks.apply_to(&mut headers);
+            apply_user_agent_override(&mut headers,
+                crate::server::core::user_agent::override_value(provider_id, user_agent));
             (url, headers, payload)
         }
         OutboundKind::Anthropic => {
@@ -586,9 +674,39 @@ async fn forward_translated(
             }
             quirks.apply_emulation_headers(&mut headers, api_key, &outbound_chat, base_url);
             quirks.apply_to(&mut headers);
+            apply_user_agent_override(&mut headers,
+                crate::server::core::user_agent::override_value(provider_id, user_agent));
+            (url, headers, payload)
+        }
+        OutboundKind::Gemini => {
+            let url = gemini::endpoint_url(base_url, &wire_model, true, &quirks.url_suffix);
+            let payload = gemini::gemini_request_from_chat(
+                &outbound_chat,
+                &wire_model,
+                &session_key,
+            )
+            .map_err(|message| GatewayError::with_status(400, message))?;
+            let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+            if has_key {
+                headers.push(("x-goog-api-key".to_string(), api_key.to_string()));
+            }
+            quirks.apply_emulation_headers(&mut headers, api_key, &outbound_chat, base_url);
+            quirks.apply_to(&mut headers);
+            apply_user_agent_override(&mut headers,
+                crate::server::core::user_agent::override_value(provider_id, user_agent));
             (url, headers, payload)
         }
     };
+    quirks.apply_extra_body(&mut payload);
+    let level = match kind {
+        OutboundKind::Anthropic => crate::server::core::protocol::anthropic_thinking::effort(&payload),
+        OutboundKind::Responses => payload.pointer("/reasoning/effort").and_then(Value::as_str).map(str::to_string),
+        OutboundKind::Gemini => gemini::read_thinking_effort(&payload),
+    };
+    telemetry.note_upstream_reasoning(level);
+    if let Some(capture) = telemetry.capture() {
+        capture.reset_request(&url, provider_id, &headers, &payload);
+    }
     let payload = serde_json::to_string(&payload)
         .map_err(|error| GatewayError::with_status(500, format!("请求体序列化失败: {error}")))?;
 
@@ -612,6 +730,7 @@ async fn forward_translated(
     let response = send_chat_request(&transport)
         .await
         .map_err(|error| error.to_gateway_error())?;
+    telemetry.note_upstream_request_id(response.headers());
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（与 chat 分支同一套）──────
     // 两种协议的错误体形状不同（responses 是 {error:{message}}、anthropic
@@ -619,27 +738,21 @@ async fn forward_translated(
     // （message → msg → error.message → 前 500 字符兜底）两条都覆盖
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        // Retry-After 要在读 body **之前**取（read_upstream_error 会吃掉响应）
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string);
+        let headers = response.headers().clone();
         let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
-        return Err(classify_custom_error(
-            status,
-            &detail.message,
-            retry_after.as_deref(),
-        ));
+        return Err(errors::from_detail(status, &detail, &headers));
     }
 
     // 上游字节流先过协议翻译（→ 标准 chat SSE），再交给既有消费层：
     // 流式进 ForwardStream（reasoning 合并 / usage 提取 / model 回写），
     // 非流式进聚合器 —— 槽位与连接计数的移交时序与 chat 分支逐字同构
-    let translated =
-        Box::pin(ProtocolTranslateStream::new(kind, &wire_model, response, telemetry));
+    let translated = Box::pin(ProtocolTranslateStream::new(
+        kind,
+        &wire_model,
+        &session_key,
+        response,
+        telemetry,
+    ));
     if stream {
         Ok(ForwardOutcome::Stream {
             status,
@@ -662,146 +775,35 @@ async fn forward_translated(
     }
 }
 
-/// 上游协议 SSE 字节流 → 标准 chat SSE 字节流（responses / anthropic 共用壳）。
-///
-/// ── 为什么需要它 ────────────────────────────────────────────
-/// `ForwardStream` 与聚合器的输入都是**标准 chat SSE**（它们是 SSE 逐行
-/// 解析的唯一入口，usage 提取 / model 回写 / reasoning 合并都挂在那两层）。
-/// 翻译协议的上游吐的是自家协议的事件流，因此进入那两层之前先过一道
-/// 「字节 → chat 帧」的翻译 —— 本结构只做管道（上游字节 → 转换器 → 帧队列），
-/// 协议知识全在 `protocol::*_outbound` 的两个转换器里。
-///
-/// 上游断开时把 reqwest 错误描述成文案转成 `io::Error` 上抛：流式路径由
-/// `ForwardStream` 补「错误帧 + [DONE]」收尾，聚合路径转成 502 —— 与 chat
-/// 协议同一条错误语义。调试采集器在这里采**上游原始字节**（翻译前），
-/// 与 chat 路径「采上游原样吐出的东西」的语义一致。
-struct ProtocolTranslateStream {
-    /// 上游字节流。错误在构造时就描述成文案折进 `io::Error`（与
-    /// `ForwardStream::new` 同一手法）：空闲守卫的入参就是这个类型，
-    /// 两个消费层（ForwardStream / 聚合器）拿到的也是同一形态。
-    inner: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
-    machine: TranslateMachine,
-    /// 已翻译待下发的帧（一个上游 chunk 可能产出多帧）
-    pending: std::collections::VecDeque<bytes::Bytes>,
-    /// 上游已结束（不再 poll 上游，把 pending 吐完即 None）
-    upstream_done: bool,
-    capture: Option<Arc<crate::server::core::debug_traffic::TrafficCapture>>,
-}
-
-/// 两个翻译状态机的分派壳（转换器接口同形，包一层枚举避免 dyn 分发）
-enum TranslateMachine {
-    Responses(responses_outbound::ChatFromResponsesStream),
-    Anthropic(anthropic_outbound::ChatFromAnthropicStream),
-}
-
-impl TranslateMachine {
-    fn push(&mut self, chunk: &[u8]) -> Vec<bytes::Bytes> {
-        match self {
-            Self::Responses(machine) => machine.push(chunk),
-            Self::Anthropic(machine) => machine.push(chunk),
-        }
+fn strip_assistant_reasoning<'a>(body: &'a Value, provider: &Value, protocol: &str) -> Cow<'a, Value> {
+    if protocol != custom_providers::PROTOCOL_CHAT_COMPLETIONS
+        || provider.get("stripAssistantReasoning").and_then(Value::as_bool) != Some(true)
+        || !body.get("messages").and_then(Value::as_array).is_some_and(|messages| messages.iter().any(|message|
+            message["role"] == "assistant" && (message.get("reasoning_content").is_some() || message.get("reasoning").is_some()))) {
+        return Cow::Borrowed(body);
     }
-
-    fn finish(&mut self) -> Vec<bytes::Bytes> {
-        match self {
-            Self::Responses(machine) => machine.finish(),
-            Self::Anthropic(machine) => machine.finish(),
-        }
-    }
-}
-
-impl ProtocolTranslateStream {
-    fn new(
-        kind: OutboundKind,
-        model: &str,
-        response: reqwest::Response,
-        telemetry: &Arc<RequestTelemetry>,
-    ) -> Self {
-        use futures::StreamExt;
-        // 上游字节 → io::Error（描述成文案）→ 空闲守卫（设置页「请求超时」
-        // 的「流式响应空闲超时」，与 chat 路径同一份口径、同一个实现）
-        let described = response.bytes_stream().map(|item| {
-            item.map_err(|error| {
-                std::io::Error::other(crate::server::core::egress::describe_error_detail(&error))
-            })
-        });
-        let guarded = crate::server::core::upstream::stall::idle_guard(
-            Box::pin(described),
-            std::time::Duration::from_millis(
-                crate::server::config::timeout_settings().stream_idle_ms(),
-            ),
-        );
-        Self {
-            inner: guarded,
-            machine: match kind {
-                OutboundKind::Responses => TranslateMachine::Responses(
-                    responses_outbound::ChatFromResponsesStream::new(model),
-                ),
-                OutboundKind::Anthropic => TranslateMachine::Anthropic(
-                    anthropic_outbound::ChatFromAnthropicStream::new(model),
-                ),
-            },
-            pending: std::collections::VecDeque::new(),
-            upstream_done: false,
-            capture: telemetry.capture(),
-        }
-    }
-}
-
-impl futures::Stream for ProtocolTranslateStream {
-    type Item = Result<bytes::Bytes, std::io::Error>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        use futures::StreamExt;
-        loop {
-            if let Some(frame) = self.pending.pop_front() {
-                return std::task::Poll::Ready(Some(Ok(frame)));
-            }
-            if self.upstream_done {
-                return std::task::Poll::Ready(None);
-            }
-            match self.inner.poll_next_unpin(cx) {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(None) => {
-                    self.upstream_done = true;
-                    // 上游 EOF：转换器收尾（finish_reason / usage / [DONE]）
-                    for frame in self.machine.finish() {
-                        self.pending.push_back(frame);
-                    }
-                }
-                std::task::Poll::Ready(Some(Ok(bytes))) => {
-                    // 调试模式：采上游原始字节（在翻译之前，与 chat 路径同语义）
-                    if let Some(capture) = &self.capture {
-                        capture.push(&bytes);
-                    }
-                    for frame in self.machine.push(&bytes[..]) {
-                        self.pending.push_back(frame);
-                    }
-                }
-                std::task::Poll::Ready(Some(Err(error))) => {
-                    self.upstream_done = true;
-                    // 文案已在构造时描述好（见 inner 字段说明）：reqwest 错误的
-                    // 描述、空闲守卫的超时原文，原样上抛
-                    return std::task::Poll::Ready(Some(Err(error)));
-                }
+    let mut outbound = body.clone();
+    if let Some(messages) = outbound.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages.iter_mut().filter(|message| message["role"] == "assistant") {
+            if let Some(message) = message.as_object_mut() {
+                message.remove("reasoning_content");
+                message.remove("reasoning");
             }
         }
     }
+    Cow::Owned(outbound)
 }
 
 /// 请求体改写：返回（要发出去的体, SSE/聚合回写参数）。
 ///
 /// ── 两道改写的细节（与内置家的对应关系）────────────────────────
 ///   - **模型名**：`custom_providers::wire_model_for` 一次解析出「上游真名 +
-///     思考等级」（两者同源，见那个函数的说明）。真名与请求名忽略大小写相同
-///     时**不复制**（零改写是常态）；不同才升级成副本；
-///   - **思考等级**：三个条件同时满足才注入 `reasoning_effort` —— 绑定非空、
-///     客户端没显式给 `reasoning_effort` / `reasoning`（用户显式意图优先）、
-///     等级不是关闭思考（`model_rules::reasoning_is_off`；本网关不向任何
-///     上游发「关闭思考」字段，判据与内置家共用）。
+///     思考等级」（两者同源，见那个函数的说明）。仅当出站 `model` 与上游
+///     真名逐字节相同时不改写；只要大小写或别名不同就改写为清单中的精确
+///     模型 ID（OpenCode Go 等大小写敏感上游不认大小写不一致的请求名）；
+///   - **思考等级**：绑定非空且不是关闭思考时，清理冲突的客户端思考参数，再
+///     强制写入 `reasoning_effort`；后续协议转换只读取覆盖后的等级。
+///     `off` / `none` 仍不注入关闭思考字段，与内置家共用判据。
 ///
 /// `rewrite` 是 SSE/聚合的 model 回写参数：请求带了 model 才给 ——
 /// 客户端没点名模型时（上游用自家默认）没有「回写成什么」的答案。
@@ -819,10 +821,19 @@ fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Opt
         return (outbound, None);
     }
     let (wire_model, reasoning) = custom_providers::wire_model_for(provider_id, requested);
-    if !wire_model.eq_ignore_ascii_case(requested) {
+    let current = outbound
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !wire_model.is_empty() && current != wire_model {
+        let reason = if wire_model.eq_ignore_ascii_case(requested) {
+            "按模型清单精确大小写改写模型名"
+        } else {
+            "按映射改写模型名"
+        };
         logging::verbose(
             "[CustomProvider]",
-            &format!("provider={provider_id} 按映射改写模型名 {requested} → {wire_model}"),
+            &format!("provider={provider_id} {reason} {current} → {wire_model}"),
         );
         if let Some(object) = outbound.as_object_mut() {
             object.insert("model".to_string(), Value::String(wire_model));
@@ -833,8 +844,6 @@ fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Opt
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        let explicit =
-            outbound.get("reasoning_effort").is_some() || outbound.get("reasoning").is_some();
         if model_rules::reasoning_is_off(level) {
             logging::verbose(
                 "[CustomProvider]",
@@ -843,25 +852,20 @@ fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Opt
                      （关闭思考），本网关不向任何上游发「关闭思考」字段，跳过注入"
                 ),
             );
-        } else if explicit {
-            logging::verbose(
-                "[CustomProvider]",
-                &format!(
-                    "provider={provider_id} 映射 {requested} 绑定的思考等级 {level} 未注入：\
-                     客户端已显式指定思考字段"
-                ),
-            );
-        } else if let Some(object) = outbound.as_object_mut() {
-            logging::verbose(
-                "[CustomProvider]",
-                &format!(
-                    "provider={provider_id} 映射 {requested} 注入思考等级 reasoning_effort={level}"
-                ),
-            );
-            object.insert(
-                "reasoning_effort".to_string(),
-                Value::String(level.to_string()),
-            );
+        } else {
+            model_rules::clear_reasoning_controls(&mut outbound);
+            if let Some(object) = outbound.as_object_mut() {
+                object.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String(level.to_string()),
+                );
+                logging::verbose(
+                    "[CustomProvider]",
+                    &format!(
+                        "provider={provider_id} 映射 {requested} 覆盖思考等级 reasoning_effort={level}"
+                    ),
+                );
+            }
         }
     }
     (
@@ -954,7 +958,7 @@ fn reset_text_at(reset_at: i64) -> String {
 
 /// 出口的可读描述（与 `upstream::describe_proxy` 同口径；那一个是
 /// `pub(super)`，为了一行 verbose 日志不值得放宽 —— 留一份两行实现）。
-fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
+pub(super) fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
     match proxy {
         Some(proxy) if !proxy.label.is_empty() => proxy.label.clone(),
         Some(proxy) => proxy.host.clone(),
@@ -994,4 +998,117 @@ pub fn cooldown_model(provider_id: &str, requested: &str) -> String {
         return String::new();
     }
     custom_providers::wire_model_for(provider_id, requested).0
+}
+
+#[cfg(test)]
+mod reasoning_compat_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reasoning_compat_strips_only_assistant_history_fields() {
+        let body = json!({"model":"example","reasoning_effort":"high","metadata":{"session":"keep"},"messages":[
+            {"role":"user","content":"question","reasoning":"keep"},
+            {"role":"assistant","content":null,"reasoning_content":"private thought","reasoning":{"content":"thought"},
+                "tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call-1","content":"result","reasoning":"keep"}
+        ]});
+        let result = strip_assistant_reasoning(&body, &json!({"stripAssistantReasoning":true}), "chat_completions");
+        let mut expected = body.clone();
+        expected["messages"][1].as_object_mut().unwrap().remove("reasoning_content");
+        expected["messages"][1].as_object_mut().unwrap().remove("reasoning");
+        assert_eq!(result.as_ref(), &expected);
+        assert!(body["messages"][1].get("reasoning_content").is_some());
+    }
+
+    #[test]
+    fn reasoning_compat_is_explicit_and_chat_only() {
+        let body = json!({"messages":[{"role":"assistant","reasoning_content":"keep"}]});
+        for provider in [json!({}), json!({"stripAssistantReasoning":false}), json!({"stripAssistantReasoning":"true"})] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, "chat_completions"), Cow::Borrowed(_)));
+        }
+        let provider = json!({"stripAssistantReasoning":true});
+        for protocol in ["responses","anthropic"] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, protocol), Cow::Borrowed(_)));
+        }
+        for body in [Value::Null, json!({}), json!({"messages":[{"role":"assistant","content":"answer"}]})] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, "chat_completions"), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn extra_body_default_mode_fills_missing_or_null_and_preserves_client_values() {
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "safety_identifier": "usr_9f81c2a0",
+                "service_tier": "priority",
+                "provider": { "order": ["Together"] },
+                "model": "blocked-model",
+                "stream": false
+            },
+            "extraBodyMode": "default"
+        }));
+        let mut outbound = json!({
+            "model": "kado",
+            "stream": true,
+            "service_tier": "auto",
+            "safety_identifier": null,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        quirks.apply_extra_body(&mut outbound);
+        assert_eq!(outbound["model"], json!("kado"));
+        assert_eq!(outbound["stream"], json!(true));
+        assert_eq!(outbound["safety_identifier"], json!("usr_9f81c2a0"));
+        assert_eq!(outbound["service_tier"], json!("auto"));
+        assert_eq!(outbound["provider"], json!({ "order": ["Together"] }));
+    }
+
+    #[test]
+    fn extra_body_override_mode_overwrites_client_values_but_protects_core_keys() {
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "safety_identifier": "usr_forced",
+                "service_tier": "priority",
+                "model": "blocked-model",
+                "stream": false,
+                "_wb_secret": "nope"
+            },
+            "extraBodyMode": "override"
+        }));
+        let mut outbound = json!({
+            "model": "kado",
+            "stream": true,
+            "safety_identifier": "usr_client",
+            "service_tier": "auto"
+        });
+        quirks.apply_extra_body(&mut outbound);
+        assert_eq!(outbound["model"], json!("kado"));
+        assert_eq!(outbound["stream"], json!(true));
+        assert_eq!(outbound["safety_identifier"], json!("usr_forced"));
+        assert_eq!(outbound["service_tier"], json!("priority"));
+        assert!(outbound.get("_wb_secret").is_none());
+    }
+
+    #[test]
+    fn extra_body_multipart_injects_only_scalars_and_protects_image_fields() {
+        let quirks = ProviderQuirks::from_provider(&json!({
+            "extraBody": {
+                "safety_identifier": "usr_img",
+                "seed": 42,
+                "nested": { "skip": true },
+                "image": "bad",
+                "model": "bad"
+            },
+            "extraBodyMode": "default"
+        }));
+        let mut fields = serde_json::Map::new();
+        fields.insert("model".to_string(), json!("gpt-image-1"));
+        fields.insert("prompt".to_string(), json!("cat"));
+        quirks.apply_extra_body_to_multipart_fields(&mut fields);
+        assert_eq!(fields.get("model"), Some(&json!("gpt-image-1")));
+        assert_eq!(fields.get("safety_identifier"), Some(&json!("usr_img")));
+        assert_eq!(fields.get("seed"), Some(&json!(42)));
+        assert!(!fields.contains_key("nested"));
+        assert!(!fields.contains_key("image"));
+    }
 }

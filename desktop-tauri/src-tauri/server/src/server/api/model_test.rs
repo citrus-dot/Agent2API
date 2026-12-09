@@ -72,9 +72,9 @@ use axum::response::Response;
 use serde_json::{json, Value};
 
 use crate::server::core::key_scope::KeyScope;
-use crate::server::core::protocol::{anthropic, responses};
+use crate::server::core::protocol::{anthropic, gemini, responses};
 use crate::server::core::proxies::ResolvedProxy;
-use crate::server::core::providers::catalog;
+use crate::server::core::providers::{catalog, images as image_models};
 use crate::server::core::upstream::aggregate::aggregate_frame_stream;
 use crate::server::core::upstream::cancellation;
 use crate::server::core::upstream::sse::FramePolicy;
@@ -86,7 +86,7 @@ use crate::server::logging;
 use crate::server::ServerState;
 
 use super::disconnect_guard::DisconnectGuard;
-use super::pipeline;
+use super::{model_test_images, pipeline};
 
 /// 用户提示词留空时的默认值（前端展示同一份文案）。
 ///
@@ -112,12 +112,19 @@ const MAX_PROMPT_CHARS: usize = 4000;
 /// 「测试超时」，而不是一个误导性的传输层错误。
 const TEST_TIMEOUT: Duration = Duration::from_secs(50);
 
-/// 网关对话协议（三选一，与 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 一一对应）
+/// 模型测试协议（对话四选一 + 图片生成/编辑 + 嵌入 Embeddings + 重排 Rerank + 决策 Decisions / System One）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestProtocol {
     ChatCompletions,
     Responses,
     Anthropic,
+    Gemini,
+    ImagesGenerations,
+    ImagesEdits,
+    Embeddings,
+    Rerank,
+    Decisions,
+    SystemOne,
 }
 
 impl TestProtocol {
@@ -126,8 +133,19 @@ impl TestProtocol {
             "" | "chat" | "chat_completions" => Ok(Self::ChatCompletions),
             "responses" => Ok(Self::Responses),
             "anthropic" | "messages" => Ok(Self::Anthropic),
+            "gemini" | "google" | "google_gemini" => Ok(Self::Gemini),
+            "images" | "image" | "images_generations" | "image_generations" | "openai_images" => {
+                Ok(Self::ImagesGenerations)
+            }
+            "images_edits" | "image_edits" | "images_edit" | "image_edit" | "edit" => {
+                Ok(Self::ImagesEdits)
+            }
+            "embeddings" | "embedding" | "openai_embeddings" => Ok(Self::Embeddings),
+            "rerank" | "reranks" | "cohere_rerank" => Ok(Self::Rerank),
+            "decisions" | "decision" | "openai_decisions" => Ok(Self::Decisions),
+            "systemone" | "system_one" | "system-one" => Ok(Self::SystemOne),
             other => Err(format!(
-                "不支持的对话协议 {other}（可选 chat_completions / responses / anthropic）"
+                "不支持的测试协议 {other}（可选 chat_completions / responses / anthropic / gemini / images_generations / images_edits / embeddings / rerank / decisions / systemone）"
             )),
         }
     }
@@ -137,7 +155,26 @@ impl TestProtocol {
             Self::ChatCompletions => "chat_completions",
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::ImagesGenerations => "images_generations",
+            Self::ImagesEdits => "images_edits",
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            Self::Decisions => "decisions",
+            Self::SystemOne => "systemone",
         }
+    }
+
+    fn image_operation(self) -> Option<image_models::ImageOperation> {
+        match self {
+            Self::ImagesGenerations => Some(image_models::ImageOperation::Generate),
+            Self::ImagesEdits => Some(image_models::ImageOperation::Edit),
+            _ => None,
+        }
+    }
+
+    fn is_image(self) -> bool {
+        self.image_operation().is_some()
     }
 }
 
@@ -152,12 +189,8 @@ fn text_field(body: &Value, key: &str, limit: usize) -> String {
 
 /// 组装标准 Chat Completions 下游请求体。
 ///
-/// ── 思考等级怎么带（「跟随映射」与「本次覆盖」在这里合流）─────────
-/// 不填 `reasoning` 时**一个等级字段都不写进 body**：映射上绑定的等级由转发层
-/// 按映射注入（`model_rules::reasoning` 的既有语义）；填了则写进
-/// `reasoning_effort` —— 那是「客户端自己指定的档位」，按既有口径**优先于映射**
-/// （映射不覆盖客户端显式指定的等级）。于是界面上那几个选项各自对应一条明确的
-/// 路径，网关侧一行特判都不需要。
+/// 思考等级留空时不写字段；填入时模拟客户端指定 `reasoning_effort`。
+/// 与真实请求一致，模型管理中已生效的等级绑定仍优先覆盖该值。
 fn build_chat_body(
     model: &str,
     prompt: &str,
@@ -246,6 +279,32 @@ fn build_anthropic_body(
     body
 }
 
+/// 组装 Google Gemini 下游请求体（对应 `POST /v1beta/models/{model}:generateContent`）。
+fn build_gemini_body(
+    model: &str,
+    prompt: &str,
+    system_prompt: &str,
+    reasoning: &str,
+) -> Value {
+    let mut body = json!({
+        "contents": [
+            { "role": "user", "parts": [{ "text": prompt }] }
+        ],
+    });
+    if !system_prompt.is_empty() {
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "systemInstruction".to_string(),
+                json!({ "parts": [{ "text": system_prompt }] }),
+            );
+        }
+    }
+    if !reasoning.is_empty() {
+        gemini::set_thinking_effort(&mut body, model, reasoning);
+    }
+    body
+}
+
 /// 按所选协议构造「下游原始请求体」与「入站翻译后的 Chat 转发请求体」。
 fn build_protocol_request(
     protocol: TestProtocol,
@@ -280,6 +339,228 @@ fn build_protocol_request(
             }
             Ok((req, chat))
         }
+        TestProtocol::Gemini => {
+            let req = build_gemini_body(model, prompt, system_prompt, reasoning);
+            let mut chat = gemini::chat_from_gemini(&req, model)?;
+            if let Some(object) = chat.as_object_mut() {
+                object.insert("stream".to_string(), Value::Bool(stream));
+                if !reasoning.is_empty() {
+                    object.insert(
+                        "reasoning_effort".to_string(),
+                        Value::String(reasoning.to_string()),
+                    );
+                }
+            }
+            Ok((req, chat))
+        }
+        TestProtocol::ImagesGenerations | TestProtocol::ImagesEdits => {
+            Err("图片协议由 model_test_images 单独构造".to_string())
+        }
+        TestProtocol::Embeddings => {
+            let req = json!({
+                "model": model,
+                "input": prompt,
+            });
+            Ok((req.clone(), req))
+        }
+        TestProtocol::Rerank => {
+            let req = json!({
+                "model": model,
+                "query": prompt,
+                "documents": [
+                    format!("关于「{prompt}」的直接相关说明文档"),
+                    "这是一条用于对比打分的无关占位文档",
+                ],
+                "top_n": 2,
+                "return_documents": false,
+            });
+            Ok((req.clone(), req))
+        }
+        TestProtocol::Decisions => {
+            let req = json!({
+                "model": model,
+                "input": prompt,
+                "questions": [
+                    {
+                        "type": "predicate",
+                        "name": "is_urgent",
+                        "instructions": "这段内容是否表达紧急或需要优先处理？"
+                    },
+                    {
+                        "type": "choice",
+                        "name": "category",
+                        "instructions": "这段内容更接近哪类主题？",
+                        "choices": [
+                            { "value": "technical", "description": "技术、故障或研发相关" },
+                            { "value": "general", "description": "日常沟通、问候或普通咨询" }
+                        ]
+                    }
+                ]
+            });
+            Ok((req.clone(), req))
+        }
+        TestProtocol::SystemOne => {
+            let req = json!({
+                "model": model,
+                "state": prompt,
+                "questions": {
+                    "is_urgent": {
+                        "type": "noul",
+                        "instructions": "这段内容是否表达紧急或需要优先处理？"
+                    },
+                    "category": {
+                        "type": "choice",
+                        "instructions": "这段内容更接近哪类主题？",
+                        "criteria": {
+                            "technical": "技术、故障或研发相关",
+                            "general": "日常沟通、问候或普通咨询"
+                        }
+                    }
+                }
+            });
+            Ok((req.clone(), req))
+        }
+    }
+}
+
+fn summarize_decision_completion(protocol: TestProtocol, response: &Value) -> String {
+    let mut parts = Vec::new();
+    match protocol {
+        TestProtocol::Decisions => {
+            let Some(answers) = response.get("answers").and_then(Value::as_array) else {
+                return "决策评估完成，但响应缺少 answers 数组".to_string();
+            };
+            for item in answers.iter().take(4) {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("question");
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "predicate" | "noul" => {
+                        if let Some(prob) = item
+                            .get("probability")
+                            .or_else(|| item.get("noul"))
+                            .and_then(Value::as_f64)
+                        {
+                            parts.push(format!("{name}={:.1}%", prob * 100.0));
+                        }
+                    }
+                    "choice" => {
+                        let choice = item.get("choice").and_then(Value::as_str).unwrap_or("-");
+                        if let Some(conf) = item.get("confidence").and_then(Value::as_f64) {
+                            parts.push(format!("{name}={choice} ({:.1}%)", conf * 100.0));
+                        } else {
+                            parts.push(format!("{name}={choice}"));
+                        }
+                    }
+                    "score" => {
+                        if let Some(score) = item.get("score").and_then(Value::as_f64) {
+                            parts.push(format!("{name}={score:.2}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if parts.is_empty() {
+                format!("决策评估完成（Decisions），共返回 {} 项结果", answers.len())
+            } else {
+                format!("决策评估完成（Decisions）：{}", parts.join("；"))
+            }
+        }
+        _ => {
+            let Some(answers) = response.get("answers").and_then(Value::as_object) else {
+                return "决策评估完成，但响应缺少 answers 对象".to_string();
+            };
+            for (name, item) in answers.iter().take(4) {
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "noul" | "predicate" => {
+                        if let Some(prob) = item
+                            .get("noul")
+                            .or_else(|| item.get("probability"))
+                            .and_then(Value::as_f64)
+                        {
+                            parts.push(format!("{name}={:.1}%", prob * 100.0));
+                        }
+                    }
+                    "choice" => {
+                        let choice = item.get("choice").and_then(Value::as_str).unwrap_or("-");
+                        if let Some(conf) = item.get("confidence").and_then(Value::as_f64) {
+                            parts.push(format!("{name}={choice} ({:.1}%)", conf * 100.0));
+                        } else {
+                            parts.push(format!("{name}={choice}"));
+                        }
+                    }
+                    "score" => {
+                        if let Some(score) = item.get("score").and_then(Value::as_f64) {
+                            parts.push(format!("{name}={score:.2}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if parts.is_empty() {
+                format!("决策评估完成（System One），共返回 {} 项结果", answers.len())
+            } else {
+                format!("决策评估完成（System One）：{}", parts.join("；"))
+            }
+        }
+    }
+}
+
+fn summarize_rerank_completion(response: &Value) -> String {
+    let Some(results) = response.get("results").and_then(Value::as_array) else {
+        return "重排完成，但响应缺少 results 数组".to_string();
+    };
+    let top = results
+        .iter()
+        .take(3)
+        .filter_map(|item| {
+            let index = item.get("index").and_then(Value::as_u64)?;
+            let score = item
+                .get("relevance_score")
+                .or_else(|| item.get("score"))
+                .and_then(Value::as_f64);
+            Some(match score {
+                Some(score) => format!("文档 #{index} (相关度 {score:.4})"),
+                None => format!("文档 #{index}"),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    if top.is_empty() {
+        format!("重排完成，共返回 {} 条结果", results.len())
+    } else {
+        format!(
+            "重排完成，共返回 {} 条结果（排序前 {}：{top}）",
+            results.len(),
+            results.len().min(3)
+        )
+    }
+}
+
+fn summarize_embedding_completion(response: &Value) -> String {
+    let items = response.get("data").and_then(Value::as_array);
+    let count = items.map_or(0, Vec::len);
+    let first = items.and_then(|list| list.first()).and_then(|item| item.get("embedding"));
+    match first {
+        Some(Value::Array(vector)) => {
+            let preview = vector
+                .iter()
+                .take(4)
+                .filter_map(|value| value.as_f64().map(|num| format!("{num:.4}")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if preview.is_empty() {
+                format!("已生成 {count} 条嵌入向量（维度 {}）", vector.len())
+            } else {
+                format!(
+                    "已生成 {count} 条嵌入向量（维度 {}，前几维示例: [{preview}, ...]）",
+                    vector.len()
+                )
+            }
+        }
+        Some(Value::String(encoded)) => format!(
+            "已生成 {count} 条嵌入向量（Base64 编码，长度 {} 字符）",
+            encoded.len()
+        ),
+        _ => format!("已生成 {count} 条嵌入结果"),
     }
 }
 
@@ -368,6 +649,31 @@ fn extract_anthropic_fields(response: &Value) -> (String, String) {
     (text_parts.join(""), thinking_parts.join(""))
 }
 
+/// 从 Gemini 响应体里提取回复正文与思考过程。
+fn extract_gemini_fields(response: &Value) -> (String, String) {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut thinking_parts: Vec<String> = Vec::new();
+    if let Some(parts) = response
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    {
+        for part in parts {
+            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                thinking_parts.push(text.to_string());
+            } else {
+                text_parts.push(text.to_string());
+            }
+        }
+    }
+    (text_parts.join(""), thinking_parts.join(""))
+}
+
 /// 把聚合后的 Chat Completion 按所选下游协议翻译并提取结果。
 fn translate_completion(
     protocol: TestProtocol,
@@ -383,10 +689,11 @@ fn translate_completion(
             reply: message_field(&chat_completion, "content"),
             reasoning_text: message_field(&chat_completion, "reasoning_content"),
             raw_response: pipeline::capture_raw_json(&chat_completion),
+            images: Vec::new(),
         },
         TestProtocol::Responses => {
             let response_body =
-                responses::responses_from_chat(&chat_completion, model, protocol_request);
+                responses::responses_from_chat(&chat_completion, model, protocol_request, false);
             let raw_response = pipeline::capture_raw_json(&response_body);
             if response_body.get("status").and_then(Value::as_str) == Some("failed") {
                 let message = response_body
@@ -401,6 +708,7 @@ fn translate_completion(
                     reply: String::new(),
                     reasoning_text: String::new(),
                     raw_response,
+                    images: Vec::new(),
                 };
             }
             let (reply, reasoning_text) = extract_responses_fields(&response_body);
@@ -410,6 +718,7 @@ fn translate_completion(
                 reply,
                 reasoning_text,
                 raw_response,
+                images: Vec::new(),
             }
         }
         TestProtocol::Anthropic => {
@@ -422,8 +731,54 @@ fn translate_completion(
                 reply,
                 reasoning_text,
                 raw_response,
+                images: Vec::new(),
             }
         }
+        TestProtocol::Gemini => {
+            let response_body = gemini::gemini_from_chat(&chat_completion, model);
+            let raw_response = pipeline::capture_raw_json(&response_body);
+            let (reply, reasoning_text) = extract_gemini_fields(&response_body);
+            TestOutcome {
+                status,
+                error: None,
+                reply,
+                reasoning_text,
+                raw_response,
+                images: Vec::new(),
+            }
+        }
+        TestProtocol::ImagesGenerations | TestProtocol::ImagesEdits => TestOutcome {
+            status: 502,
+            error: Some("图片协议响应未经过图片归一化通道".to_string()),
+            reply: String::new(),
+            reasoning_text: String::new(),
+            raw_response: pipeline::capture_raw_json(&chat_completion),
+            images: Vec::new(),
+        },
+        TestProtocol::Embeddings => TestOutcome {
+            status,
+            error: None,
+            reply: summarize_embedding_completion(&chat_completion),
+            reasoning_text: String::new(),
+            raw_response: pipeline::capture_raw_json(&chat_completion),
+            images: Vec::new(),
+        },
+        TestProtocol::Rerank => TestOutcome {
+            status,
+            error: None,
+            reply: summarize_rerank_completion(&chat_completion),
+            reasoning_text: String::new(),
+            raw_response: pipeline::capture_raw_json(&chat_completion),
+            images: Vec::new(),
+        },
+        TestProtocol::Decisions | TestProtocol::SystemOne => TestOutcome {
+            status,
+            error: None,
+            reply: summarize_decision_completion(protocol, &chat_completion),
+            reasoning_text: String::new(),
+            raw_response: pipeline::capture_raw_json(&chat_completion),
+            images: Vec::new(),
+        },
     }
 }
 
@@ -466,11 +821,12 @@ struct TestOutcome {
     reply: String,
     reasoning_text: String,
     raw_response: Option<String>,
+    images: Vec<Value>,
 }
 
 /// POST /api/models/test
 pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
-    let access = match super::model_access::authenticate(&headers, super::model_access::MODEL_TEST) {
+    let access = match super::model_access::authenticate_call(&headers, super::model_access::MODEL_TEST) {
         Ok(access) => access,
         Err(error) => return error.payload_response(),
     };
@@ -486,16 +842,74 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     if model.is_empty() {
         return errors::management_error(400, "缺少 model");
     }
+    let is_image = image_models::provider_model_is_image(&provider, &model);
+    let supports_image_gen = is_image
+        && image_models::provider_model_supports_operation(
+            &provider,
+            &model,
+            image_models::ImageOperation::Generate,
+        );
+    let supports_image_edit = is_image
+        && image_models::provider_model_supports_operation(
+            &provider,
+            &model,
+            image_models::ImageOperation::Edit,
+        );
+    let default_image_protocol = if supports_image_gen {
+        Some(TestProtocol::ImagesGenerations)
+    } else if supports_image_edit {
+        Some(TestProtocol::ImagesEdits)
+    } else {
+        None
+    };
+    let is_embedding =
+        crate::server::core::providers::embeddings::provider_model_is_embedding(&provider, &model);
+    let is_rerank =
+        crate::server::core::providers::rerank::provider_model_is_rerank(&provider, &model);
+    let is_decision =
+        crate::server::core::providers::decisions::provider_model_is_decision(&provider, &model);
+    let default_decision_protocol = if is_decision {
+        crate::server::core::custom_providers::effective_protocol_for(&provider, Some(&model))
+            .as_deref()
+            .and_then(|proto| {
+                if proto.eq_ignore_ascii_case(crate::server::core::custom_providers::PROTOCOL_SYSTEMONE) {
+                    Some(TestProtocol::SystemOne)
+                } else if proto.eq_ignore_ascii_case(crate::server::core::custom_providers::PROTOCOL_DECISIONS) {
+                    Some(TestProtocol::Decisions)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(TestProtocol::Decisions)
+    } else {
+        TestProtocol::Decisions
+    };
+    let protocol_raw = text_field(&payload, "protocol", 32);
+    let early_protocol = if protocol_raw.is_empty() && is_image {
+        default_image_protocol
+            .unwrap_or(TestProtocol::ImagesGenerations)
+            .as_str()
+    } else if protocol_raw.is_empty() && is_embedding {
+        "embeddings"
+    } else if protocol_raw.is_empty() && is_rerank {
+        "rerank"
+    } else if protocol_raw.is_empty() && is_decision {
+        default_decision_protocol.as_str()
+    } else {
+        TestProtocol::parse(&protocol_raw)
+            .map(TestProtocol::as_str)
+            .unwrap_or("chat_completions")
+    };
     let key_scope = access.scope.clone().unwrap_or_default();
     if !key_scope.allows_model(&model) {
         let error = errors::GatewayError::with_status(404, format!("模型 '{model}' 不在这把网关 Key 的可用模型列表里"))
             .with_code("model_not_found");
-        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", &access.source, &error);
+        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
         return error.payload_response();
     }
     let Some(test_scope) = key_scope.for_test_provider(&provider) else {
         let error = errors::GatewayError::with_status(403, format!("提供商 '{provider}' 不在这把网关 Key 的可用提供商列表里"));
-        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", &access.source, &error);
+        pipeline::record_early_failure(&state, logging::now_ms(), &model, "", early_protocol, &access.source, &error);
         return error.payload_response();
     };
     // 模型必须**这一家认识**：清单里没有它时，转发层的收窄会以「不在这把网关
@@ -510,14 +924,98 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
             ),
         );
     }
-    if crate::server::core::providers::images::provider_model_is_image(&provider, &model) {
-        return errors::management_error(400, "图片生成模型请通过 /v1/images/generations 调用，暂不支持对话测试");
-    }
-    let protocol_raw = text_field(&payload, "protocol", 32);
-    let protocol = match TestProtocol::parse(&protocol_raw) {
-        Ok(protocol) => protocol,
-        Err(message) => return errors::management_error(400, message),
+    let protocol = if protocol_raw.is_empty() && is_image {
+        match default_image_protocol {
+            Some(protocol) => protocol,
+            None => {
+                return errors::management_error(
+                    400,
+                    "该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件",
+                );
+            }
+        }
+    } else if protocol_raw.is_empty() && is_embedding {
+        TestProtocol::Embeddings
+    } else if protocol_raw.is_empty() && is_rerank {
+        TestProtocol::Rerank
+    } else if protocol_raw.is_empty() && is_decision {
+        default_decision_protocol
+    } else {
+        match TestProtocol::parse(&protocol_raw) {
+            Ok(protocol) => protocol,
+            Err(message) => return errors::management_error(400, message),
+        }
     };
+    if is_image {
+        if !protocol.is_image() {
+            return errors::management_error(
+                400,
+                "图片模型请使用图片生成（/v1/images/generations）或图片编辑（/v1/images/edits）协议测试",
+            );
+        }
+        if protocol == TestProtocol::ImagesGenerations && !supports_image_gen {
+            return errors::management_error(
+                400,
+                if supports_image_edit {
+                    "该模型仅支持图片编辑，请切换为图片编辑（/v1/images/edits）协议测试"
+                } else {
+                    "该提供商当前未启用图片生成通道，请检查并更新提供商插件"
+                },
+            );
+        }
+        if protocol == TestProtocol::ImagesEdits && !supports_image_edit {
+            return errors::management_error(
+                400,
+                if supports_image_gen {
+                    "该模型不支持图片编辑，请切换为图片生成（/v1/images/generations）协议测试"
+                } else {
+                    "该提供商当前未启用图片编辑通道，请检查并更新提供商插件"
+                },
+            );
+        }
+    }
+    if !is_image && protocol.is_image() {
+        return errors::management_error(
+            400,
+            "当前模型未配置为图片协议，请切换为对应协议测试，或在模型管理中调整请求协议",
+        );
+    }
+    if is_embedding && protocol != TestProtocol::Embeddings {
+        return errors::management_error(
+            400,
+            "嵌入模型请使用 Embeddings（/v1/embeddings）协议测试",
+        );
+    }
+    if is_rerank && protocol != TestProtocol::Rerank {
+        return errors::management_error(
+            400,
+            "重排模型请使用 Rerank（/v1/rerank）协议测试",
+        );
+    }
+    if is_decision && !matches!(protocol, TestProtocol::Decisions | TestProtocol::SystemOne) {
+        return errors::management_error(
+            400,
+            "决策模型请使用 Decisions（/v1/decisions）或 System One（/v1/systemone）协议测试",
+        );
+    }
+    if !is_embedding && protocol == TestProtocol::Embeddings {
+        return errors::management_error(
+            400,
+            "当前模型未配置为嵌入协议，请切换为对应协议测试，或在模型管理中调整请求协议",
+        );
+    }
+    if !is_rerank && protocol == TestProtocol::Rerank {
+        return errors::management_error(
+            400,
+            "当前模型未配置为重排协议，请切换为对应协议测试，或在模型管理中调整请求协议",
+        );
+    }
+    if !is_decision && matches!(protocol, TestProtocol::Decisions | TestProtocol::SystemOne) {
+        return errors::management_error(
+            400,
+            "当前模型未配置为决策协议，请切换为对应协议测试，或在模型管理中调整请求协议",
+        );
+    }
     let account_id = text_field(&payload, "account_id", 128);
     let proxy_raw = text_field(&payload, "proxy", 128);
     let (proxy_override, proxy_label) = match parse_proxy_override(&proxy_raw) {
@@ -551,7 +1049,15 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     let prompt = {
         let text = text_field(&payload, "prompt", MAX_PROMPT_CHARS);
         if text.is_empty() {
-            DEFAULT_TEST_PROMPT.to_string()
+            match protocol {
+                TestProtocol::ImagesGenerations => {
+                    model_test_images::DEFAULT_IMAGE_GENERATE_PROMPT.to_string()
+                }
+                TestProtocol::ImagesEdits => {
+                    model_test_images::DEFAULT_IMAGE_EDIT_PROMPT.to_string()
+                }
+                _ => DEFAULT_TEST_PROMPT.to_string(),
+            }
         } else {
             text
         }
@@ -559,17 +1065,47 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     let system_prompt = text_field(&payload, "system_prompt", MAX_PROMPT_CHARS);
     let reasoning = text_field(&payload, "reasoning", 32);
     // 缺省按流式（与前端默认一致）：流式才看得到首字延迟，而那是这个测试
-    // 最有价值的一个读数
-    let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(true);
-
-    let (protocol_request, request_body) = match build_protocol_request(
+    // 最有价值的一个读数；图片、嵌入、重排与决策请求固定非流式
+    let stream = if matches!(
         protocol,
-        &model,
-        &prompt,
-        &system_prompt,
-        &reasoning,
-        stream,
+        TestProtocol::ImagesGenerations
+            | TestProtocol::ImagesEdits
+            | TestProtocol::Embeddings
+            | TestProtocol::Rerank
+            | TestProtocol::Decisions
+            | TestProtocol::SystemOne
     ) {
+        false
+    } else {
+        payload.get("stream").and_then(Value::as_bool).unwrap_or(true)
+    };
+
+    let built_request = if let Some(operation) = protocol.image_operation() {
+        let size_raw = text_field(&payload, "size", 32);
+        match model_test_images::parse_size(&size_raw) {
+            Ok(size) => {
+                model_test_images::build_request(
+                    operation,
+                    &model,
+                    &prompt,
+                    size.as_deref(),
+                    &payload,
+                )
+                .await
+            }
+            Err(message) => Err(message),
+        }
+    } else {
+        build_protocol_request(
+            protocol,
+            &model,
+            &prompt,
+            &system_prompt,
+            &reasoning,
+            stream,
+        )
+    };
+    let (protocol_request, request_body) = match built_request {
         Ok(pair) => pair,
         Err(message) => {
             return ok_json(json!({
@@ -608,7 +1144,8 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     // `ensure_id` 只在 id 为空时才写入，所以有前端 id 时要用**没带 id 的**
     // 槽位（`new`），否则会保留自己生成的那个
     let given_id = text_field(&payload, "test_id", 64);
-    let telemetry = Arc::new(RequestTelemetry::new());
+    let telemetry = Arc::new(RequestTelemetry::new_with_model_key(access.key_source));
+    telemetry.capture_prompt_request(&access.source, &model);
     if !given_id.is_empty() {
         telemetry.ensure_id(&given_id);
     }
@@ -616,13 +1153,13 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     // 「进行中」行：与真实请求同一处时点（解析成功、转发开始前）。
     // `is_test = true` 一路带下去 —— 报表排除它、请求日志标记它。
     // 测试来源与实际通过鉴权的 Key 身份一起记录。
-    super::request_prepare::record_started(state.request_stats(), &test_id, started_at, &model, &model, &reasoning, &access.source, true).await;
+    super::request_prepare::record_started(state.request_stats(), &test_id, started_at, &model, &model, &reasoning, protocol.as_str(), &access.source, true).await;
     if let Some(token) = cancellation::register(&test_id) {
         telemetry.set_cancel_token(token);
     }
     // 断线兜底：handler 被取消（前端关掉结果弹窗 = abort 掉 fetch）时补 408 终态。
     // 正常路径必须显式 `complete()`，见下面两条出口
-    let mut guard = DisconnectGuard::new(state.request_stats(), test_id.clone());
+    let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
     // 请求日志的下游请求原文记录按所选协议组装出的请求体（预览对话可直接还原气泡）；
     // 与真实流量同一道闸：仅调试模式开启时采集（见 `capture_raw_json`）
     let raw_request = pipeline::capture_raw_json(&protocol_request);
@@ -642,8 +1179,14 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
     .await;
     let finished_at = logging::now_ms();
     let snapshot = telemetry.snapshot();
+    // 手动模型测试通过即证明该账号当前可用，直接清除运行期熔断（不动限流/冷却）。
+    if outcome.error.is_none() && !snapshot.account_id.is_empty() {
+        state.upstream().clear_breaker(&snapshot.account_id);
+    }
     let ttfb_ms = snapshot
-        .first_response_at
+        .first_content_at
+        .or(snapshot.first_response_at)
+        .or(snapshot.first_frame_at)
         .map(|at| (at - started_at).max(0));
 
     // 记账（进请求日志，报表侧按 is_test 排除）：与 /v1/* 用的是同一个
@@ -655,16 +1198,18 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         model: model.clone(),
         client_model: model.clone(),
         client_reasoning: reasoning.clone(),
+        client_protocol: protocol.as_str().to_string(),
         status: outcome.status,
         raw_request,
         raw_response: outcome.raw_response.clone(),
         is_test: true,
+        is_stream: stream,
         source: access.source.clone(),
     };
     pipeline::record_entry(&context, None);
     guard.complete();
 
-    ok_json(json!({
+    let mut response = json!({
         "success": outcome.error.is_none(),
         "status": outcome.status,
         "error": outcome.error,
@@ -690,7 +1235,11 @@ pub async fn run_model_test(State(state): State<ServerState>, headers: HeaderMap
         "prompt_tokens": snapshot.prompt_tokens,
         "completion_tokens": snapshot.completion_tokens,
         "total_tokens": snapshot.total_tokens,
-    }))
+    });
+    if !outcome.images.is_empty() {
+        response["images"] = Value::Array(outcome.images);
+    }
+    ok_json(response)
 }
 
 /// 真正发一次：转发 + 把三路结果按所选协议收敛成 [`TestOutcome`]。
@@ -713,7 +1262,15 @@ async fn run_forward(
     proxy_override: Option<Option<ResolvedProxy>>,
     test_scope: KeyScope,
 ) -> TestOutcome {
-    let forward = state.upstream().forward(ForwardRequest {
+    let timeout = if protocol.is_image() {
+        model_test_images::IMAGE_TEST_TIMEOUT
+    } else {
+        TEST_TIMEOUT
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let finalize_request = protocol.is_image().then(|| request_body.clone());
+    let finalize_proxy = proxy_override.clone();
+    let request = ForwardRequest {
         body: request_body,
         stream,
         // 不去重（见模块头）：并发测多个账号时，去重会让它们互相等待
@@ -736,55 +1293,153 @@ async fn run_forward(
         ignore_model_gate: true,
         // 本次测试临时指定的出网代理 / 直连（None = 跟随账号自身配置）
         proxy_override,
-    });
-    // 总预算套在整段转发之外（含流式聚合）：测试是一次弹窗等待，必须有上界，
-    // 否则一个卡住的上游会让弹窗一直转圈（见 TEST_TIMEOUT）
-    match tokio::time::timeout(TEST_TIMEOUT, forward).await {
-        Err(_elapsed) => TestOutcome {
+    };
+    let forward = async {
+        match protocol {
+            TestProtocol::ImagesGenerations => state.upstream().generate_images(request).await,
+            TestProtocol::ImagesEdits => state.upstream().edit_images(request).await,
+            TestProtocol::Embeddings => state.upstream().create_embeddings(request).await,
+            TestProtocol::Rerank => state.upstream().create_rerank(request).await,
+            TestProtocol::Decisions => {
+                state
+                    .upstream()
+                    .create_decisions(
+                        request,
+                        crate::server::core::protocol::decisions::DecisionProtocol::Decisions,
+                    )
+                    .await
+            }
+            TestProtocol::SystemOne => {
+                state
+                    .upstream()
+                    .create_decisions(
+                        request,
+                        crate::server::core::protocol::decisions::DecisionProtocol::SystemOne,
+                    )
+                    .await
+            }
+            _ => state.upstream().forward(request).await,
+        }
+    };
+    let timeout_error = || {
+        if let Some(token) = telemetry.cancel_token() {
+            token.cancel();
+        }
+        let message = if protocol.is_image() {
+            format!(
+                "图片测试超时（{} 秒内未返回图片，上游可能已消耗额度）",
+                timeout.as_secs()
+            )
+        } else {
+            format!("测试超时（{} 秒内没拿到完整回答）", timeout.as_secs())
+        };
+        TestOutcome {
             status: 504,
-            error: Some(format!("测试超时（{} 秒内没拿到完整回答）", TEST_TIMEOUT.as_secs())),
+            error: Some(message),
             reply: String::new(),
             reasoning_text: String::new(),
             raw_response: None,
-        },
+            images: Vec::new(),
+        }
+    };
+    // 总预算套在整段转发之外（含流式聚合与图片归一化）：测试是一次弹窗等待，必须有上界，
+    // 否则一个卡住的上游会让弹窗一直转圈（见 TEST_TIMEOUT / IMAGE_TEST_TIMEOUT）
+    match tokio::time::timeout_at(deadline, forward).await {
+        Err(_elapsed) => timeout_error(),
         Ok(Err(error)) => TestOutcome {
             status: i64::from(error.status_code),
             error: Some(error.message),
             reply: String::new(),
             reasoning_text: String::new(),
             raw_response: None,
+            images: Vec::new(),
+        },
+        Ok(Ok(ForwardOutcome::Native(_))) => TestOutcome {
+            status: 502,
+            error: Some("模型检查收到意外的原生协议响应".to_string()),
+            reply: String::new(),
+            reasoning_text: String::new(),
+            raw_response: None,
+            images: Vec::new(),
         },
         Ok(Ok(ForwardOutcome::Completion { body })) => {
-            translate_completion(protocol, model, protocol_request, 200, body)
+            if let Some(operation) = protocol.image_operation() {
+                let Some(ref image_request) = finalize_request else {
+                    return TestOutcome {
+                        status: 500,
+                        error: Some("缺少图片测试请求体".to_string()),
+                        reply: String::new(),
+                        reasoning_text: String::new(),
+                        raw_response: None,
+                        images: Vec::new(),
+                    };
+                };
+                let proxy_ref = finalize_proxy.as_ref().map(|inner| inner.as_ref());
+                match tokio::time::timeout_at(
+                    deadline,
+                    model_test_images::finalize(
+                        state,
+                        operation,
+                        image_request,
+                        body,
+                        telemetry,
+                        proxy_ref,
+                    ),
+                )
+                .await
+                {
+                    Err(_elapsed) => timeout_error(),
+                    Ok(Err(error)) => TestOutcome {
+                        status: i64::from(error.http_status().as_u16()),
+                        error: Some(error.message),
+                        reply: String::new(),
+                        reasoning_text: String::new(),
+                        raw_response: None,
+                        images: Vec::new(),
+                    },
+                    Ok(Ok(done)) => TestOutcome {
+                        status: 200,
+                        error: None,
+                        reply: done.reply,
+                        reasoning_text: String::new(),
+                        raw_response: done.raw_response,
+                        images: done.images,
+                    },
+                }
+            } else {
+                translate_completion(protocol, model, protocol_request, 200, body)
+            }
         }
         Ok(Ok(ForwardOutcome::Stream { status, stream: source })) => {
+            if protocol.is_image() {
+                return TestOutcome {
+                    status: 502,
+                    error: Some("插件错误地把图片响应当作对话流".to_string()),
+                    reply: String::new(),
+                    reasoning_text: String::new(),
+                    raw_response: None,
+                    images: Vec::new(),
+                };
+            }
             let status = i64::from(status);
             // `ForwardOutcome::Stream` 给的是 `Box<dyn Stream + Unpin>`，聚合器要
             // 的是 `BoxStream`（`Pin<Box<dyn Stream>>`）—— `boxed()` 这一步就是
             // 把这个 Unpin 的盒子换成 `'static` 的 Pin 盒子，元素类型不变
             use futures::StreamExt;
-            match tokio::time::timeout(
-                TEST_TIMEOUT,
+            match tokio::time::timeout_at(
+                deadline,
                 aggregate_frame_stream(source.boxed(), telemetry.clone(), FramePolicy::default()),
             )
             .await
             {
-                Err(_elapsed) => TestOutcome {
-                    status: 504,
-                    error: Some(format!(
-                        "测试超时（{} 秒内没拿到完整回答）",
-                        TEST_TIMEOUT.as_secs()
-                    )),
-                    reply: String::new(),
-                    reasoning_text: String::new(),
-                    raw_response: None,
-                },
+                Err(_elapsed) => timeout_error(),
                 Ok(Err(error)) => TestOutcome {
                     status: i64::from(error.status_code),
                     error: Some(error.message),
                     reply: String::new(),
                     reasoning_text: String::new(),
                     raw_response: None,
+                    images: Vec::new(),
                 },
                 Ok(Ok(aggregated)) => {
                     translate_completion(protocol, model, protocol_request, status, aggregated.body)

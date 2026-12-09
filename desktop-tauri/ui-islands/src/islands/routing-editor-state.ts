@@ -9,7 +9,11 @@ export type RoutingDraft = { mode: 'inherit' | 'custom'; profile: RouteProfile; 
 const clone = (value: RouteProfile) => structuredClone(value)
 export function editableProfile(workspace: RoutingWorkspace): RouteProfile {
   const profile = clone(workspace.profile)
-  if (!workspace.model) { profile.strategy = workspace.settings.routingStrategy; profile.sticky = workspace.settings.routingSticky }
+  if (!workspace.model) {
+    profile.strategy = workspace.settings.routingStrategy
+    profile.sticky = workspace.settings.routingSticky
+    profile.priority = workspace.settings.routingPriority || 'sticky'
+  }
   return profile
 }
 export function draftDirty(draft: RoutingDraft) {
@@ -79,6 +83,8 @@ export function useRoutingEditor(onSaved: () => void) {
         workspace: { ...synced.workspace, accounts: workspace.accounts,
           ...(refreshOrder ? { profile: workspace.profile, inheritedProfile: workspace.inheritedProfile, revision: workspace.revision } : {}),
           accountStates: workspace.accountStates, metrics: workspace.metrics, queue: workspace.queue, updatedAt: workspace.updatedAt,
+          settings: workspace.settings, globalSettings: workspace.globalSettings,
+          modelLastUsed: workspace.modelLastUsed,
           globalAccountControl: workspace.globalAccountControl, legacyGlobalParticipation: workspace.legacyGlobalParticipation } } }
     })
   }, [])
@@ -121,9 +127,10 @@ export function useRoutingEditor(onSaved: () => void) {
       adoptAccountSorting(workspace.sorting)
       notify(t('已删除独立配置，改为跟随全局'))
       onSaved()
-      return true
     } catch (failure) { setError(errorMessage(failure)); return false }
     finally { refs.current.busy = false; setBusy(false) }
+    await load('')
+    return true
   }
   // 新增模型独立配置：立即落库，而不是只打开一份未保存草稿，避免用户以为已经创建。
   const create = async (model: string): Promise<boolean> => {
@@ -139,11 +146,13 @@ export function useRoutingEditor(onSaved: () => void) {
       if (!profile.providerScope) profile.providerScope = 'all'
       if (profile.providerScope === 'selected') profile.disabledProviders = profile.disabledProviders.filter(id => profile.providers.includes(id))
       profile.excludedAccounts = profile.excludedAccounts.filter(id => workspace.accounts.some(account => account.id === id))
+      profile.accountOrderMode = { ...(profile.accountOrderMode || {}) }
       for (const provider of workspace.providers) {
         if (!profile.providers.includes(provider.id)) {
           profile.providers.push(provider.id)
           if (profile.providerScope === 'selected') profile.disabledProviders.push(provider.id)
         }
+        profile.accountOrderMode[provider.id] = 'followGroup'
         if (!profile.accountOrder[provider.id]) {
           profile.accountOrder[provider.id] = workspace.accounts.filter(account => account.provider === provider.id)
             .sort((left, right) => Number(left.priority) - Number(right.priority)).map(account => account.id)

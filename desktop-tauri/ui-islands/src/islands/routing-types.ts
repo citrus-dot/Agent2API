@@ -4,18 +4,22 @@ import type { AccountRecord, AccountSorting, BatchAccountsPayload, BatchAccounts
 export type RouteOrderChange = { kind: 'provider' } | { kind: 'account'; provider: string }
 
 export type RouteProviderScope = 'all' | 'selected'
+export type RouteAccountOrderMode = 'followGroup' | 'manual'
+export type RoutePriority = 'sticky' | 'consumption'
 
 export type RouteProfile = {
   providerScope?: RouteProviderScope
   providers: string[]
   disabledProviders: string[]
   accountOrder: Record<string, string[]>
+  accountOrderMode?: Record<string, RouteAccountOrderMode>
   excludedAccounts: string[]
   strategy?: string
   sticky?: string
+  priority?: string
 }
-export type RouteMember = { id: string; provider: string; model: string; included: boolean; accounts: string[] }
-export type RouteGroup = { id: string; name: string; model: string; description: string; strategy: string; sticky: string; members: RouteMember[] }
+export type RouteMember = { id: string; provider: string; model: string; included: boolean; accounts: string[]; accountOrderMode?: RouteAccountOrderMode }
+export type RouteGroup = { id: string; name: string; model: string; description: string; strategy: string; sticky: string; priority?: string; members: RouteMember[] }
 export type RouteModelChoice = { provider: string; providerLabel: string; model: string; name: string; accountCount: number;
   capabilities: { supportsToolCall?: boolean | null; supportsImages?: boolean | null; supportsVideo?: boolean | null; supportsReasoning?: boolean | null; maxInputTokens?: number | null; maxOutputTokens?: number | null } }
 export type RouteGroups = { groups: Array<{ group: RouteGroup; revision: string }>; newRevision: string; catalog: RouteModelChoice[] }
@@ -38,6 +42,7 @@ export type RouteEntry = {
 export type RouteDecision = {
   strategy?: string
   sticky?: string
+  priority?: string
   stickyHit?: boolean
   picked?: string
   pickedCandidate?: string
@@ -45,15 +50,34 @@ export type RouteDecision = {
   stickyId?: string
   sessionId?: string
   sessionSource?: string
-  configSnapshot?: { groupId?: string; groupName?: string; members?: Array<Omit<RouteMember, 'accounts'> & { accountCount: number }>; capturedAt: number; scope: string; strategy: string; sticky: string; providerScope?: RouteProviderScope; accountCount?: number; providerCount?: number }
+  configSnapshot?: { groupId?: string; groupName?: string; members?: Array<Omit<RouteMember, 'accounts'> & { accountCount: number }>; capturedAt: number; scope: string; strategy: string; sticky: string; priority?: string; providerScope?: RouteProviderScope; accountCount?: number; providerCount?: number }
   orderedTotal?: number
   blockedTotal?: number
+  queuedTotal?: number
+  blockedByReason?: Record<string, number>
   ordered?: RouteEntry[]
   blocked?: RouteEntry[]
+  localQueueWaitMs?: number
+  localQueueReason?: string
+  parallel?: {
+    enabled?: boolean
+    targetKey?: string
+    concurrency?: number
+    refillAttempts?: number
+    spreadMode?: string
+    triggerMode?: string
+    attemptsStarted?: number
+    failedCount?: number
+    cancelledCount?: number
+    winnerBatch?: string
+    winnerAccount?: string
+    winnerProvider?: string
+  }
 }
 export type RouteSettings = {
   routingStrategy: string
   routingSticky: string
+  routingPriority?: string
   routingFailoverBackoff: boolean
   routingSink: boolean
   routingBreakerEnabled: boolean
@@ -69,12 +93,13 @@ export type RoutingWorkspace = {
   legacyGlobalParticipation?: { revision: string; accounts: Array<{ id: string; name: string; provider: string; providerLabel: string }> } | null
   configuredModels: string[]
   models: string[]
+  modelLastUsed?: Record<string, number>
   profile: RouteProfile
   inheritedProfile?: RouteProfile
   providers: Array<{ id: string; label: string; accountCount: number; custom: boolean; available: boolean }>
   accounts: AccountRecord[]
   sorting: AccountSorting
-  queue: { strategy: string; sticky: string; pickedId: string; ordered: RouteEntry[]; blocked: RouteEntry[]; lastRequestModel?: string }
+  queue: { strategy: string; sticky: string; priority?: string; pickedId: string; ordered: RouteEntry[]; blocked: RouteEntry[]; lastRequestModel?: string }
   settings: RouteSettings
   globalSettings?: RouteSettings
   revision?: string
@@ -111,6 +136,9 @@ export type RouteAttempt = {
   error?: string | null
   notice?: string | null
   bodyBytes?: number | null
+  parallelBatch?: string
+  parallelOutcome?: 'winner' | 'cancelled' | 'failed'
+  errorPolicy?: import('../../../ui-shared/routing-errors-types').ErrorPolicyRecord
   retries?: Array<{ reason?: string; status?: number | null; delayMs?: number }>
 }
 export type ReplayRow = {
@@ -172,7 +200,7 @@ export type RoutingBridge = {
   saveRoutingProfile(payload: { model: string | null; profile: RouteProfile | null; orderChange?: RouteOrderChange; revision?: string } | { migrateGlobalAccounts: string }): Promise<RoutingWorkspace>
   batchAccounts(payload: BatchAccountsPayload): Promise<BatchAccountsResult | null | undefined>
   setRoutingConfig(patch: Partial<RouteSettings>): Promise<RouteSettings>
-  getRoutingReplays(query: { model?: string; offset: number; limit: number; status?: string }): Promise<{ entries: ReplayRow[]; matched: number; available?: boolean }>
+  getRoutingReplays(query: { model?: string; offset: number; limit: number; status?: string; includeCount?: 0 | 1 | boolean }): Promise<{ entries: ReplayRow[]; matched: number; available?: boolean }>
   getRoutingTrace(query: { model?: string; offset: number; limit: number; status?: string; search?: string; startDate?: string; endDate?: string }): Promise<{ entries: ReplayRow[]; matched: number; available?: boolean }>
   getRoutingTraceRequest(query: { id: string; ts?: number }): Promise<ReplayRow>
   getStatsRequestFilters(): Promise<{ models?: string[] }>

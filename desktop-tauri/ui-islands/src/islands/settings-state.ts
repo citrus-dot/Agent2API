@@ -31,6 +31,7 @@
  */
 
 import * as React from 'react'
+import { accountImportNotice } from '../../../ui-shared/account-import-result'
 import {
   CATEGORIES,
   CAPTCHA_POOL_FIELDS,
@@ -39,6 +40,7 @@ import {
   NO_RETRY_CODES_KEY,
   PROMPT_MODES,
   QUEUE_FIELDS,
+  REQUEST_LOG_ENABLED_KEY,
   RETENTION_FIELDS,
   RETRY_CODE_MAX,
   RETRY_CODE_MIN,
@@ -56,7 +58,6 @@ import {
   shared,
   toast,
   type AppSettings,
-  type CaptchaSetting,
   type ClineHeadersData,
   type GatewayBlocks,
   type ModelsDevState,
@@ -64,9 +65,14 @@ import {
   type PromptPatch,
 } from './settings-model'
 import {
+  INITIAL_PRIVACY, privacyStateFrom, type PrivacyPatch, type PrivacyPreviewResult,
+  type PrivacyState,
+} from './settings-privacy-model'
+import {
   INITIAL_SANITIZE, sanitizeStateFrom, type SanitizePatch, type SanitizeState,
 } from './settings-sanitize-model'
 import { t } from '../i18n'
+import { loadPricingSettings } from './model-pricing'
 import { retentionSavedMessage, retentionShrinkHead, type RetentionField } from './settings-retention-model'
 
 /* ─── 快照类型 ─────────────────────────────── */
@@ -85,18 +91,19 @@ export type BusyScope =
   | 'retry'
   | 'codes'
   | 'timeouts'
+  | 'streamKeepalive'
   | 'queue'
   | 'imageCompress'
   | 'captchaPool'
   | 'routing'
   | 'debug'
   | 'sanitize'
+  | 'privacy'
   | 'developerRoleCompat'
+  | 'reasoningCollapse'
   | 'clineHeaders'
-  | 'zcodeVersion'
   | 'cors'
   | 'prompt'
-  | 'captcha'
   | 'modelsDev'
   | 'modelsDevRefresh'
   | 'export'
@@ -123,6 +130,7 @@ export type AppState = {
   lanPanel: boolean
   /** 轻量模式：关窗销毁界面进程（释放 WebView2 内存），托盘按需重建 */
   lightweightMode: boolean
+  hardwareAcceleration: boolean
   /** 本机在局域网里的 IP（查不到为 null，地址展示退化为占位符） */
   lanIp: string | null
   /** 网关端口（0 = 还没查到），拼局域网地址用 */
@@ -133,6 +141,9 @@ export type AppState = {
 
 /** 数值面板：values 为 null 时（loading / unavailable）各输入框保持禁用 */
 export type NumericState = { status: LoadStatus; values: Record<string, number> | null }
+
+/** 数据保留面板：五项天数 / 条数上限 + 是否记录逐条请求日志明细 */
+export type RetentionState = NumericState & { requestLogEnabled: boolean }
 
 /**
  * 账号路由（策略 + 会话粘性）：两档都是受控枚举，读不到时档位回落后端默认
@@ -161,6 +172,19 @@ export type DebugState = {
 /** 开发者角色兼容开关 */
 export type DeveloperRoleCompatState = { status: LoadStatus; on: boolean }
 
+/** 第三方模型回答完自动折叠过程开关 */
+export type ReasoningCollapseState = { status: LoadStatus; on: boolean }
+
+/** 下游流式心跳保活（SSE 注释帧 / WebSocket Ping） */
+export type StreamKeepaliveState = {
+  status: LoadStatus
+  enabled: boolean
+  seconds: number
+  min: number
+  max: number
+  saveError: string
+}
+
 /**
  * 会话图片压缩：一个开关 + 三项参数。`values` 为 null（loading / unavailable）
  * 时三个输入框保持禁用；`enabled` 在读到之前按关显示（与 developerRoleCompat
@@ -182,20 +206,6 @@ export type ClineHeadersState = {
 
 /** 网关面（/v1/*）跨域访问开关 */
 export type CorsState = { status: LoadStatus; on: boolean }
-
-/**
- * ZCode 客户端版本号（`/api/zcode/version`）。
- *
- * `version` 是**设置里存的值**，空串 = 用插件内置默认值。
- * `envOverride` 非空时说明环境变量 `ZCODE_APP_VERSION` 正压着它 ——
- * 界面要如实说出「这里填的值此刻不生效」，否则用户会对着一个改了没反应的
- * 输入框反复重试。
- */
-export type ZcodeVersionState = {
-  status: LoadStatus
-  version: string
-  envOverride: string
-}
 
 /**
  * models.dev 模型元数据：开关 + 「这份数据是什么时候的、有多少条」。
@@ -292,11 +302,12 @@ export type SettingsSnapshot = {
   busy: BusyScope
   app: AppState
   unitsChinese: boolean
-  retention: NumericState
+  retention: RetentionState
   retry: NumericState
   /** 「指定错误码直接换号」名单；retry.status 为 unavailable 时是 null */
   retryCodes: number[] | null
   timeouts: NumericState
+  streamKeepalive: StreamKeepaliveState
   queue: NumericState
   /** 会话图片压缩：开关 + 三项参数（长边 / 质量 / 阈值） */
   imageCompress: ImageCompressState
@@ -305,20 +316,13 @@ export type SettingsSnapshot = {
   routing: RoutingState
   debug: DebugState
   sanitize: SanitizeState
+  privacy: PrivacyState
   developerRoleCompat: DeveloperRoleCompatState
+  reasoningCollapse: ReasoningCollapseState
   clineHeaders: ClineHeadersState
-  zcodeVersion: ZcodeVersionState
   cors: CorsState
   prompt: PromptState
   storage: StorageState
-  /**
-   * 机器人校验（ALTCHA）：两端各一个开关，`localPanel` 标出本进程是哪一端
-   * （桌面壳 true / 网页端 false），界面据此把「正在用的这一端」标出来。
-   *
-   * `available = false` 表示读不到后端状态（端点不可用），两张开关都置灰 ——
-   * 与 retention / cors 的降级口径一致。
-   */
-  captcha: { available: boolean; desktop: boolean; web: boolean; localPanel: boolean }
   /**
    * 面板账户（设置页「账户」分类）。
    *
@@ -428,24 +432,27 @@ const INITIAL: SettingsSnapshot = {
     lanAccess: false,
     lanPanel: false,
     lightweightMode: false,
+    hardwareAcceleration: true,
     lanIp: null,
     port: 0,
     adminRegistered: null,
   },
   unitsChinese: true,
-  retention: { status: 'loading', values: null },
+  retention: { status: 'loading', values: null, requestLogEnabled: true },
   retry: { status: 'loading', values: null },
   retryCodes: null,
   timeouts: { status: 'loading', values: null },
+  streamKeepalive: { status: 'loading', enabled: true, seconds: 15, min: 1, max: 300, saveError: '' },
   queue: { status: 'loading', values: null },
   imageCompress: { status: 'loading', enabled: true, values: null },
   captchaPool: { status: 'loading', values: null },
   routing: { status: 'loading', strategy: 'order', sticky: 'auto', failoverBackoff: true, sink: true, breakerEnabled: false },
   debug: { status: 'loading', on: false, count: null, limit: null },
   sanitize: INITIAL_SANITIZE,
+  privacy: INITIAL_PRIVACY,
   developerRoleCompat: { status: 'loading', on: false },
+  reasoningCollapse: { status: 'loading', on: false },
   clineHeaders: { status: 'loading', defaults: {}, overrides: {}, effective: {} },
-  zcodeVersion: { status: 'loading', version: '', envOverride: '' },
   cors: { status: 'loading', on: false },
   prompt: {
     status: 'loading',
@@ -474,7 +481,6 @@ const INITIAL: SettingsSnapshot = {
     downstreamRaw: null,
     upstreamRaw: null,
   },
-  captcha: { available: true, desktop: false, web: false, localPanel: false },
   account: { status: 'loading', registered: false, username: '', password: null },
   modelsDev: { status: 'loading', enabled: true, source: '', updatedAt: 0, count: 0 },
   ioFailure: null,
@@ -572,8 +578,19 @@ function endBusy(): void {
  * 那不该改用户手点的默认分类（写偏好的是 selectCategory）。
  */
 export function showCategory(category?: string | null): void {
-  const target = CATEGORIES.some(item => item.id === category)
-    ? String(category)
+  if (category === 'retry') {
+    const app = (window as unknown as { wbApp?: { showPage(page: string): void } }).wbApp
+    app?.showPage('routing')
+    window.dispatchEvent(new Event('wb:routing-errors-open'))
+    return
+  }
+  const normalized = category === 'timeout'
+    ? 'gateway'
+    : category === 'feedback'
+      ? 'about'
+      : category
+  const target = CATEGORIES.some(item => item.id === normalized)
+    ? String(normalized)
     : CATEGORIES[0].id
   publish({ category: target, scrollReset: snapshot.scrollReset + 1 })
 }
@@ -588,7 +605,7 @@ export function selectCategory(category: string): void {
 export function restoreCategory(): void {
   let saved: string | null = null
   try { saved = localStorage.getItem(SETTINGS_CAT_KEY) } catch { saved = null }
-  showCategory(saved)
+  showCategory(saved === 'retry' ? 'general' : saved)
 }
 
 /**
@@ -620,7 +637,7 @@ export function renderSettings(data?: unknown): void {
     return
   }
   const record = data as Record<string, unknown>
-  // 主进程返回的字段一律按「严格 true」判定，缺字段时按关闭处理（与后端默认值一致）。
+  // 硬件加速缺字段默认开启；其余字段保持原有解析口径。
   // lanIp / port / adminRegistered 是旁路读数，不在启动设置的响应里 —— 保留当前值。
   publishApp({
     status: 'ready',
@@ -629,6 +646,7 @@ export function renderSettings(data?: unknown): void {
     lanAccess: record.lanAccess === true,
     lanPanel: record.lanPanel === true,
     lightweightMode: record.lightweightMode === true,
+    hardwareAcceleration: record.hardwareAcceleration !== false,
   })
 }
 
@@ -675,11 +693,12 @@ export async function saveToggle(kind: 'tray' | 'autostart' | 'lightweight', nex
   const patch: AppSettings = {
     closeToTray: kind === 'tray' ? next : previous.closeToTray,
     autostart: kind === 'autostart' ? next : previous.autostart,
-    // 局域网访问归「局域网访问」面板管（它有自己的确认与重启流程），
+    // 网络访问归「网关 → 网络访问」面板管（它有自己的确认与重启流程），
     // 全量覆盖的 patch 里原样带上磁盘现值，避免把它悄悄抹掉
     lanAccess: previous.lanAccess,
     lanPanel: previous.lanPanel,
     lightweightMode: kind === 'lightweight' ? next : previous.lightweightMode,
+    hardwareAcceleration: previous.hardwareAcceleration,
   }
   beginBusy('app')
   publishApp(patch)
@@ -740,7 +759,7 @@ export function resolveLanConfirm(accepted: boolean): void {
  */
 async function proceedEnable(): Promise<void> {
   const api = shared().workbuddyDesktop
-  if (!api?.panelAdminStatus) { toast(t('当前环境不支持局域网访问设置'), 'err'); return }
+  if (!api?.panelAdminStatus) { toast(t('当前环境不支持网络访问设置'), 'err'); return }
   beginBusy('lan')
   let registered: boolean
   try {
@@ -804,7 +823,7 @@ export function cancelLanRegister(): void {
 async function applyLan(enabled: boolean, panel: boolean): Promise<void> {
   if (busyScope) return
   const api = shared().workbuddyDesktop
-  if (!api?.changeLanAccess) { toast(t('当前环境不支持局域网访问设置'), 'err'); return }
+  if (!api?.changeLanAccess) { toast(t('当前环境不支持网络访问设置'), 'err'); return }
   beginBusy('lan')
   publishApp({ lanAccess: enabled, lanPanel: panel })
   try {
@@ -875,11 +894,16 @@ export async function importAccounts(): Promise<void> {
       added, updated, suffix, note: providerNote,
     })
 
+    const notice = accountImportNotice(result)
+    const message = failed || notice?.warning
+      ? t('导入完成：{summary}', { summary })
+      : t('✅ 导入完成：{summary}', { summary })
+    toast(notice ? `${message}\n${t(notice.text)}` : message, failed ? 'err' : notice?.warning ? 'warn' : 'ok')
     if (failed) {
-      toast(t('导入完成：{summary}', { summary }), 'err')
       // 失败明细只列前 3 条，与账号页批量操作的展示密度保持一致；
-      // 定义警告（customProvider 标记）没有账号语义，展示时注明归属
-      const detail = errors.slice(0, 3)
+      // 跳过项带 skipped 标记，不混入失败明细；定义警告注明归属
+      const failureItems = errors.filter(item => !item?.skipped)
+      const detail = failureItems.slice(0, 3)
         .map(item => {
           const label = item?.customProvider
             ? t('自定义提供商 {id}', { id: item?.id || t('(无 id)') })
@@ -888,9 +912,7 @@ export async function importAccounts(): Promise<void> {
           return t('{label}（{message}）', { label, message })
         })
         .join(t('；'))
-      publish({ ioFailure: { failed, detail, more: errors.length > 3 } })
-    } else {
-      toast(t('✅ 导入完成：{summary}', { summary }))
+      publish({ ioFailure: { failed, detail, more: failureItems.length > 3 } })
     }
 
     // 账号被改动（新增/更新）后让主界面立刻反映：账号列表、导航计数等；
@@ -1266,10 +1288,23 @@ export function dismissDbRestore(): void {
 
 /* ─── 数据保留 ──────────────────────────── */
 
+function requestLogEnabledFlag(data: unknown, fallback: boolean): boolean {
+  if (!data || typeof data !== 'object') return fallback
+  const value = (data as Record<string, unknown>)[REQUEST_LOG_ENABLED_KEY]
+  return typeof value === 'boolean' ? value : fallback
+}
+
 export function renderRetention(data?: unknown): void {
   if (data === undefined) return
   const values = normalizeNumbers(RETENTION_FIELDS, data, snapshot.retention.values)
-  publish({ retention: { status: values === null ? 'unavailable' : 'ready', values } })
+  const requestLogEnabled = requestLogEnabledFlag(data, snapshot.retention.requestLogEnabled)
+  publish({
+    retention: {
+      status: values === null ? 'unavailable' : 'ready',
+      values,
+      requestLogEnabled,
+    },
+  })
 }
 
 async function loadRetention(): Promise<void> {
@@ -1339,7 +1374,15 @@ async function commitRetention(field: RetentionField, value: number, shrinking: 
   // 提交会走忙碌分支早退；不先记新值，用户就会看到「刚改的数字闪回旧值、过一下又变回来」。
   // 真失败了下面的 catch 会重读后端覆盖，所以这个乐观值不会被留在界面上。
   const optimistic = snapshot.retention.values
-  if (optimistic) publish({ retention: { status: 'ready', values: { ...optimistic, [field.key]: value } } })
+  if (optimistic) {
+    publish({
+      retention: {
+        ...snapshot.retention,
+        status: 'ready',
+        values: { ...optimistic, [field.key]: value },
+      },
+    })
+  }
   try {
     const saved = await shared().workbuddyDesktop?.saveRetention({ [field.key]: value })
     renderRetention(saved)
@@ -1355,6 +1398,23 @@ async function commitRetention(field: RetentionField, value: number, shrinking: 
     // 400 的 message（点名哪个字段、超出多少）比自造一句更指向具体问题
     toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
     await loadRetention() // 回滚到后端的真实值
+  } finally {
+    endBusy()
+  }
+}
+
+/** 切换「记录请求日志明细」开关（不触发历史清理，失败回滚到后端真实值） */
+export async function saveRequestLogEnabled(next: boolean): Promise<void> {
+  if (busyScope) { repaint(); return }
+  beginBusy('retention')
+  publish({ retention: { ...snapshot.retention, requestLogEnabled: next } })
+  try {
+    const saved = await shared().workbuddyDesktop?.saveRetention({ [REQUEST_LOG_ENABLED_KEY]: next })
+    renderRetention(saved)
+    toast(next ? t('✅ 已开启请求日志明细记录') : t('已关闭请求日志明细记录（已有历史不会被删除）'))
+  } catch (error) {
+    toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
+    await loadRetention()
   } finally {
     endBusy()
   }
@@ -1738,48 +1798,157 @@ export async function saveTimeoutField(field: NumberField, raw: string): Promise
   await saveNumericField(timeoutsPanel, field, raw)
 }
 
+/* ─── 下游流式心跳保活（/api/stream-keepalive）── */
+
+let streamKeepaliveSeq = 0
+
+function applyStreamKeepalive(data: unknown, keepSaveError = false): boolean {
+  const saveError = keepSaveError ? snapshot.streamKeepalive.saveError : ''
+  if (!data || typeof data !== 'object') {
+    publish({ streamKeepalive: { ...snapshot.streamKeepalive, status: 'unavailable', saveError } })
+    return false
+  }
+  const source = data as { enabled?: unknown; seconds?: unknown; minSeconds?: unknown; maxSeconds?: unknown }
+  const seconds = Number(source.seconds) || 15
+  publish({
+    streamKeepalive: {
+      status: 'ready',
+      enabled: source.enabled !== false,
+      seconds,
+      min: Number(source.minSeconds) || 1,
+      max: Number(source.maxSeconds) || 300,
+      saveError,
+    },
+  })
+  return true
+}
+
+export function clearStreamKeepaliveError(): void {
+  if (!snapshot.streamKeepalive.saveError) return
+  publish({ streamKeepalive: { ...snapshot.streamKeepalive, saveError: '' } })
+}
+
+export async function loadStreamKeepalive(): Promise<void> {
+  const seq = ++streamKeepaliveSeq
+  try {
+    const data = await shared().workbuddyDesktop?.getStreamKeepalive()
+    if (seq === streamKeepaliveSeq) applyStreamKeepalive(data, true)
+  } catch (error) {
+    console.warn('读取流式心跳保活设置失败:', errorMessage(error))
+    if (seq === streamKeepaliveSeq) {
+      publish({ streamKeepalive: { ...snapshot.streamKeepalive, status: 'unavailable' } })
+    }
+  }
+}
+
+export async function reloadStreamKeepalive(): Promise<void> {
+  if (busyScope) { repaint(); return }
+  const seq = ++streamKeepaliveSeq
+  beginBusy('streamKeepalive')
+  try {
+    const data = await shared().workbuddyDesktop?.getStreamKeepalive()
+    if (seq === streamKeepaliveSeq) applyStreamKeepalive(data, false)
+  } catch (error) {
+    console.warn('重新读取流式心跳保活设置失败:', errorMessage(error))
+    if (seq === streamKeepaliveSeq) {
+      publish({ streamKeepalive: { ...snapshot.streamKeepalive, status: 'unavailable', saveError: '' } })
+    }
+  } finally {
+    endBusy()
+  }
+}
+
+export async function saveStreamKeepalive(patch: { enabled?: boolean; seconds?: number }): Promise<void> {
+  if (busyScope || snapshot.streamKeepalive.status !== 'ready') { repaint(); return }
+  const seq = ++streamKeepaliveSeq
+  beginBusy('streamKeepalive')
+  publish({ streamKeepalive: { ...snapshot.streamKeepalive, saveError: '' } })
+  try {
+    const data = await shared().workbuddyDesktop?.saveStreamKeepalive(patch)
+    if (seq !== streamKeepaliveSeq) return
+    if (!applyStreamKeepalive(data, false)) {
+      throw new Error(t('保存失败，请重试'))
+    }
+    if ((data as { saved?: unknown } | null)?.saved === false) {
+      toast(t('设置已生效，但写入磁盘失败，重启后会恢复原值'), 'warn')
+    }
+  } catch {
+    if (seq !== streamKeepaliveSeq) return
+    const msg = t('保存失败，请重试')
+    publish({ streamKeepalive: { ...snapshot.streamKeepalive, saveError: msg } })
+    try {
+      const data = await shared().workbuddyDesktop?.getStreamKeepalive()
+      if (seq === streamKeepaliveSeq) applyStreamKeepalive(data, true)
+    } catch {
+      if (seq === streamKeepaliveSeq) {
+        publish({ streamKeepalive: { ...snapshot.streamKeepalive, status: 'unavailable', saveError: msg } })
+      }
+    }
+  } finally {
+    endBusy()
+  }
+}
+
 /* ─── 调试模式 / 指纹脱敏 ── */
+
+let debugRevision = 0
 
 export function renderDebug(data?: unknown): void {
   if (data === undefined) return
-  if (!data || typeof data !== 'object') {
-    publish({ debug: { status: 'unavailable', on: false, count: null, limit: null } })
+  const record = data && typeof data === 'object' && !Array.isArray(data)
+    ? data as Record<string, unknown> : null
+  if (!record || typeof record.debugMode !== 'boolean') {
+    publish({ debug: { ...snapshot.debug, status: 'unavailable' } })
     return
   }
-  const record = data as Record<string, unknown>
   const count = Number(record.count)
   const limit = Number(record.limit)
   publish({
     debug: {
       status: 'ready',
-      on: record.debugMode === true,
+      on: record.debugMode,
       count: Number.isInteger(count) ? count : null,
       limit: Number.isInteger(limit) ? limit : null,
     },
   })
 }
 
-async function loadDebug(): Promise<void> {
+async function readDebug(): Promise<void> {
+  const revision = ++debugRevision
   try {
-    renderDebug(await shared().workbuddyDesktop?.getDebug())
+    const data = await shared().workbuddyDesktop?.getDebug()
+    if (revision === debugRevision) renderDebug(data ?? null)
   } catch (error) {
+    if (revision !== debugRevision) return
     console.warn('读取调试模式设置失败:', errorMessage(error))
     renderDebug(null)
   }
 }
 
+export async function loadDebug(): Promise<void> {
+  if (busyScope !== 'debug') await readDebug()
+}
+
 export async function saveDebug(next: boolean): Promise<void> {
-  // 忙碌中早退：受控开关的 checked 来自快照，不写快照即等于「还原这一下拨动」
-  if (busyScope) { repaint(); return }
+  if (busyScope || snapshot.debug.status !== 'ready') { repaint(); return }
+  // 保存开始后，先前的读取结果不能覆盖新状态。
+  const previous = snapshot.debug
+  debugRevision += 1
   beginBusy('debug')
-  publish({ debug: { ...snapshot.debug, on: next } })
+  publish({ debug: { ...previous, on: next } })
   try {
-    const saved = await shared().workbuddyDesktop?.saveDebug(next)
-    renderDebug(saved)
+    const bridge = shared().workbuddyDesktop
+    if (!bridge?.saveDebug) throw new Error(t('主进程桥不可用'))
+    const saved = await bridge.saveDebug(next)
+    renderDebug(saved ?? null)
+    if (snapshot.debug.status !== 'ready' || snapshot.debug.on !== next) {
+      throw new Error(t('未能读取调试模式设置，请稍后重试'))
+    }
     toast(next ? t('✅ 调试模式已开启') : t('✅ 调试模式已关闭'))
   } catch (error) {
     toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
-    await loadDebug() // 回滚到后端的真实值
+    publish({ debug: previous })
+    await readDebug()
   } finally {
     endBusy()
   }
@@ -1794,14 +1963,14 @@ async function loadSanitize(): Promise<void> {
   try {
     renderSanitize(await shared().workbuddyDesktop?.getSanitize())
   } catch (error) {
-    console.warn('读取出站指纹脱敏设置失败:', errorMessage(error))
+    console.warn('读取关键词替换设置失败:', errorMessage(error))
     renderSanitize(null)
   }
 }
 
 export async function saveSanitize(next: boolean): Promise<void> {
   await saveSanitizeConfig({ sanitizeBlacklistFingerprints: next }, next
-    ? t('✅ 出站指纹脱敏已开启') : t('已关闭出站指纹脱敏'))
+    ? t('✅ 关键词替换已开启') : t('已关闭关键词替换'))
 }
 
 export async function saveSanitizeConfig(patch: SanitizePatch, message?: string): Promise<boolean> {
@@ -1814,12 +1983,12 @@ export async function saveSanitizeConfig(patch: SanitizePatch, message?: string)
       ? patch.sanitizeBlacklistFingerprints : patch
     const data = await api.saveSanitize(request)
     const state = sanitizeStateFrom(data, snapshot.sanitize)
-    if (state.status !== 'ready') throw new Error(t('未能读取保存后的指纹脱敏设置'))
+    if (state.status !== 'ready') throw new Error(t('未能读取保存后的关键词替换设置'))
     publish({ sanitize: state })
     toast(
       state.saved
-        ? message ?? t('✅ 指纹脱敏设置已保存')
-        : t('指纹脱敏设置仅本次运行生效，写入数据库失败，请检查配置目录'),
+        ? message ?? t('✅ 关键词替换设置已保存')
+        : t('关键词替换设置仅本次运行生效，写入数据库失败，请检查配置目录'),
       state.saved ? 'ok' : 'err',
     )
     return true
@@ -1829,6 +1998,72 @@ export async function saveSanitizeConfig(patch: SanitizePatch, message?: string)
   } finally {
     endBusy()
   }
+}
+
+/* ─── 隐私脱敏 ── */
+
+export function renderPrivacy(data?: unknown): void {
+  if (data === undefined) return
+  publish({ privacy: privacyStateFrom(data, snapshot.privacy) })
+}
+
+async function loadPrivacy(): Promise<void> {
+  try {
+    renderPrivacy(await shared().workbuddyDesktop?.getPrivacy?.())
+  } catch (error) {
+    console.warn('读取隐私脱敏设置失败:', errorMessage(error))
+    renderPrivacy(null)
+  }
+}
+
+export async function refreshPrivacy(): Promise<void> {
+  await loadPrivacy()
+  toast(t('隐私脱敏设置已刷新'))
+}
+
+export async function savePrivacyConfig(
+  patch: PrivacyPatch,
+  message?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  if (busyScope) { repaint(); return { ok: false } }
+  beginBusy('privacy')
+  try {
+    const api = shared().workbuddyDesktop
+    if (!api?.savePrivacy) throw new Error(t('主进程桥不可用'))
+    const data = await api.savePrivacy(patch as Record<string, unknown>)
+    const state = privacyStateFrom(data, snapshot.privacy)
+    if (state.status !== 'ready') throw new Error(t('未能读取保存后的隐私脱敏设置'))
+    publish({ privacy: state })
+    toast(
+      state.saved
+        ? message ?? t('✅ 隐私脱敏设置已保存')
+        : t('隐私脱敏设置仅本次运行生效，写入数据库失败，请检查配置目录'),
+      state.saved ? 'ok' : 'err',
+    )
+    return { ok: true }
+  } catch (error) {
+    const detail = errorMessage(error)
+    toast(t('保存失败：{message}', { message: detail }), 'err')
+    return { ok: false, error: detail }
+  } finally {
+    endBusy()
+  }
+}
+
+export async function testPrivacyPreview(
+  text: string,
+  draftConfig: PrivacyPatch,
+): Promise<PrivacyPreviewResult> {
+  const api = shared().workbuddyDesktop
+  if (!api?.testPrivacy) throw new Error(t('主进程桥不可用'))
+  const res = await api.testPrivacy({
+    text,
+    config: draftConfig as Record<string, unknown>,
+  })
+  if (!res || typeof res !== 'object') {
+    throw new Error(t('模拟测试返回无效结果'))
+  }
+  return res as PrivacyPreviewResult
 }
 
 /* ─── 开发者角色兼容（developer 角色消息归一为 system）── */
@@ -1863,6 +2098,43 @@ export async function saveDeveloperRoleCompat(next: boolean): Promise<void> {
   } catch (error) {
     toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
     await loadDeveloperRoleCompat() // 回滚到后端的真实值
+  } finally {
+    endBusy()
+  }
+}
+
+/* ─── 第三方模型回答完自动折叠过程（给 Responses 助手消息补阶段标记）── */
+
+export function renderReasoningCollapse(data?: unknown): void {
+  if (data === undefined) return
+  if (!data || typeof data !== 'object') {
+    publish({ reasoningCollapse: { status: 'unavailable', on: false } })
+    return
+  }
+  const record = data as Record<string, unknown>
+  publish({ reasoningCollapse: { status: 'ready', on: record.thirdPartyReasoningCollapse === true } })
+}
+
+async function loadReasoningCollapse(): Promise<void> {
+  try {
+    renderReasoningCollapse(await shared().workbuddyDesktop?.getReasoningCollapse())
+  } catch (error) {
+    console.warn('读取第三方模型回答完自动折叠过程设置失败:', errorMessage(error))
+    renderReasoningCollapse(null)
+  }
+}
+
+export async function saveReasoningCollapse(next: boolean): Promise<void> {
+  if (busyScope) { repaint(); return }
+  beginBusy('reasoningCollapse')
+  publish({ reasoningCollapse: { status: 'ready', on: next } })
+  try {
+    const saved = await shared().workbuddyDesktop?.saveReasoningCollapse(next)
+    renderReasoningCollapse(saved)
+    toast(next ? t('✅ 第三方模型回答完自动折叠过程已开启') : t('已关闭第三方模型回答完自动折叠过程'))
+  } catch (error) {
+    toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
+    await loadReasoningCollapse() // 回滚到后端的真实值
   } finally {
     endBusy()
   }
@@ -1931,61 +2203,6 @@ export async function saveClineHeaders(overrides: Record<string, string>): Promi
   }
 }
 
-/* ─── ZCode 客户端版本号（上游按它决定活动套餐下不下发）── */
-
-export function renderZcodeVersion(data?: unknown): void {
-  if (data === undefined) return
-  if (!data || typeof data !== 'object') {
-    publish({ zcodeVersion: { status: 'unavailable', version: '', envOverride: '' } })
-    return
-  }
-  const source = data as { version?: unknown; envOverride?: unknown }
-  publish({
-    zcodeVersion: {
-      status: 'ready',
-      version: typeof source.version === 'string' ? source.version : '',
-      // null / 缺失统一成空串：视图层只需判「非空 = 环境变量压着」
-      envOverride: typeof source.envOverride === 'string' ? source.envOverride : '',
-    },
-  })
-}
-
-async function loadZcodeVersion(): Promise<void> {
-  try {
-    renderZcodeVersion(await shared().workbuddyDesktop?.getZcodeVersion())
-  } catch (error) {
-    console.warn('读取 ZCode 客户端版本号失败:', errorMessage(error))
-    renderZcodeVersion(null)
-  }
-}
-
-export async function refreshZcodeVersion(): Promise<void> {
-  await loadZcodeVersion()
-  toast(t('ZCode 版本号已刷新'))
-}
-
-/**
- * 保存版本号（空串 = 清空覆盖、回落插件内置默认值）。
- *
- * 后端只校验长度与字符集，**不校验「这个版本存在」** —— 上游的版本号对我们
- * 是黑盒。填错的表现是「还是探不到套餐」，所以保存后如实回读后端值，
- * 让用户看到落库的到底是什么。
- */
-export async function saveZcodeVersion(version: string): Promise<void> {
-  if (busyScope) { repaint(); return }
-  beginBusy('zcodeVersion')
-  try {
-    const saved = await shared().workbuddyDesktop?.saveZcodeVersion(version)
-    renderZcodeVersion(saved)
-    toast(version.trim() ? t('✅ ZCode 版本号已保存') : t('已清空，回落插件内置默认值'))
-  } catch (error) {
-    toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
-    await loadZcodeVersion() // 回滚到后端的真实值
-  } finally {
-    endBusy()
-  }
-}
-
 /* ─── 网关面跨域访问（/v1/* 的 CORS，默认关）── */
 
 export function renderCors(data?: unknown): void {
@@ -2018,53 +2235,6 @@ export async function saveCors(next: boolean): Promise<void> {
   } catch (error) {
     toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
     await loadCors() // 回滚到后端的真实值
-  } finally {
-    endBusy()
-  }
-}
-
-/* ─── 机器人校验（面板登录 / 注册的 ALTCHA 开关，分两端）── */
-
-/** 把 `/api/captcha` 的响应折成快照（读与写后的回读共用一份解析） */
-function captchaState(state: CaptchaSetting | null | undefined): SettingsSnapshot['captcha'] {
-  if (!state || typeof state !== 'object') {
-    return { available: false, desktop: false, web: false, localPanel: false }
-  }
-  return {
-    available: true,
-    desktop: state.captchaDesktop === true,
-    web: state.captchaWeb === true,
-    localPanel: state.localPanel === true,
-  }
-}
-
-async function loadCaptcha(): Promise<void> {
-  try {
-    const state = await shared().workbuddyDesktop?.getCaptchaSetting()
-    publish({ captcha: captchaState(state) })
-  } catch (error) {
-    // 读失败降级禁用开关（照 retention 的模式）
-    publish({ captcha: captchaState(null) })
-    console.warn('读取机器人校验设置失败:', errorMessage(error))
-  }
-}
-
-/** 拨动某一端的开关（`side` 决定写哪个字段，另一端原样不动） */
-export async function saveCaptcha(side: 'desktop' | 'web', next: boolean): Promise<void> {
-  if (busyScope) { repaint(); return }
-  beginBusy('captcha')
-  // 乐观更新：只改拨动的那一端
-  publish({ captcha: { ...snapshot.captcha, [side]: next } })
-  const label = side === 'desktop' ? t('桌面端') : t('网页端')
-  try {
-    const state = await shared().workbuddyDesktop?.saveCaptchaSetting(
-      side === 'desktop' ? { captchaDesktop: next } : { captchaWeb: next },
-    )
-    publish({ captcha: captchaState(state) })
-    toast(next ? t('✅ 已开启「{label}」的机器人校验', { label }) : t('⚠️ 已关闭「{label}」的机器人校验', { label }))
-  } catch (error) {
-    toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
-    await loadCaptcha()
   } finally {
     endBusy()
   }
@@ -2196,6 +2366,7 @@ export async function refreshModelsDev(): Promise<void> {
     const status = String(result?.status || '')
     if (status === 'refreshed') {
       toast(t('models.dev 元数据已更新（{count} 条）', { count: Number(result?.count) || 0 }))
+      void (window as unknown as { wbProviders?: { refreshCustom?: () => Promise<unknown> } }).wbProviders?.refreshCustom?.()
     } else if (status === 'failed') {
       toast(t('刷新失败：{message}', { message: String(result?.message || '') }), 'err')
     } else {
@@ -2706,8 +2877,9 @@ export async function panelLogout(): Promise<boolean> {
  * 设置页数据入口（app.js 切入该页时调用，upgrade-panel 迁移完成后也调）。
  * 九个取数并行，各自失败各自降级 —— 一个接口挂了不该把整页拖成空白。
  */
-export async function load(): Promise<void> {
-  restoreCategory()
+export async function load({ checkUpdate = false }: { checkUpdate?: boolean } = {}): Promise<void> {
+  if (checkUpdate) showCategory('about')
+  else restoreCategory()
   renderUnits()
   publish({ panelLogin: readPanelLogin() })
   window.dispatchEvent(new Event('wb:settings-load'))
@@ -2715,25 +2887,26 @@ export async function load(): Promise<void> {
     loadSettings(),
     loadLanExtras(),
     loadRetention(),
-    loadRetry(),
     loadTimeouts(),
+    loadStreamKeepalive(),
     loadQueue(),
     loadImageCompress(),
     loadCaptchaPool(),
     loadDebug(),
     loadSanitize(),
+    loadPrivacy(),
     loadDeveloperRoleCompat(),
+    loadReasoningCollapse(),
     loadClineHeaders(),
-    loadZcodeVersion(),
     loadCors(),
-    loadPrompt(),
     loadStorage(),
-    loadCaptcha(),
     loadAccount(),
     loadModelsDev(),
+    loadPricingSettings().catch(() => null),
     reconnectDbRestore(),
-    // 软件更新面板是另一个岛（update-panel.tsx），切进设置页时让它自己刷新一次
-    shared().wbUpdatePanel?.load?.(),
+    // 托盘只检查版本，不能恢复下载任务后顺带启动已完成的安装包。
+    checkUpdate ? shared().wbUpdatePanel?.check?.() : shared().wbUpdatePanel?.load?.(),
+    window.wbServerConnection && (checkUpdate ? shared().wbClientUpdatePanel?.check?.() : shared().wbClientUpdatePanel?.load?.()),
     // 「版本信息」也是独立岛（system-info-pane.tsx）：同样在切进设置页时重拉 ——
     // 版本 / 运行时长 / 在途请求这些读数会随时间变，缓存一份旧的没有意义
     shared().wbSystemInfoPane?.load?.(),
@@ -2784,12 +2957,17 @@ export async function refreshDebug(): Promise<void> {
 
 export async function refreshSanitize(): Promise<void> {
   await loadSanitize()
-  toast(t('指纹脱敏设置已刷新'))
+  toast(t('关键词替换设置已刷新'))
 }
 
 export async function refreshDeveloperRoleCompat(): Promise<void> {
   await loadDeveloperRoleCompat()
   toast(t('开发者角色兼容设置已刷新'))
+}
+
+export async function refreshReasoningCollapse(): Promise<void> {
+  await loadReasoningCollapse()
+  toast(t('第三方模型回答完自动折叠过程设置已刷新'))
 }
 
 export async function refreshCors(): Promise<void> {

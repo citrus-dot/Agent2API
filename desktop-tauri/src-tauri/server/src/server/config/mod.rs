@@ -67,12 +67,23 @@ use crate::server::db::Db;
 
 mod account_sort;
 mod assistant_config;
+pub(crate) mod captcha;
 pub(crate) mod compact_routes;
+pub(crate) mod error_policy;
+mod error_policy_types;
+pub(crate) mod parallel_policy;
+pub(crate) mod runtime_capacity;
+pub(crate) mod title_routes;
 pub(crate) mod client_identification;
-mod github_access;
+pub(crate) mod prompt_rules;
+pub(crate) mod vision_compat;
+pub(crate) mod web_tools;
+pub(crate) mod model_key_source;
 mod mutations;
-pub(crate) use mutations::try_update_raw_field;
+pub(crate) mod plugin_task_grants;
+pub(crate) use mutations::{try_update_raw_field, try_update_raw_fields};
 pub(crate) mod parse;
+mod privacy_config;
 pub(crate) mod routing_groups;
 mod routing_profiles;
 pub(crate) mod routing_workspace;
@@ -80,19 +91,17 @@ mod sanitize_config;
 pub(crate) mod sql;
 mod types;
 mod update_policy;
+pub(crate) mod usage_schedule;
 
 pub use account_sort::{
     account_sort_settings, save_account_sort, validate_account_sort, AccountSortRule, AccountSortSettings,
-    AddedSortDirection, CreditSortDirection,
+    AddedSortDirection, BalanceSortDirection, CreditSortDirection,
 };
 pub use assistant_config::*;
-pub use github_access::{
-    github_access, set_github_access, GithubAccessMode, GithubAccessPatch,
-    GithubAccessSettings, DEFAULT_GITHUB_MIRROR,
-};
+pub use privacy_config::{save_privacy_settings, PrivacySaveError, KEY_PRIVACY_REDACTION};
 pub use sanitize_config::{
-    set_sanitize_settings, SanitizePatch, SanitizeSettings, KEY_SANITIZE_PROVIDERS,
-    KEY_SANITIZE_RULES, MAX_SANITIZE_PROVIDERS,
+    default_sanitize_providers, set_sanitize_settings, SanitizePatch, SanitizeSettings,
+    KEY_SANITIZE_PROVIDERS, KEY_SANITIZE_RULES, MAX_SANITIZE_PROVIDERS,
 };
 pub use routing_groups::{RoutingGroup, RoutingMember};
 pub use routing_profiles::{
@@ -105,6 +114,10 @@ pub use types::*;
 pub use update_policy::{
     set_update_channels, update_beta, update_channels, UpdateChannels, UpdateChannelsPatch,
     KEY_UPDATE_STABLE,
+};
+pub use usage_schedule::{
+    set_usage_schedule, usage_schedule_settings, DisabledAccountScheduleMode, UsageSchedulePatch,
+    UsageScheduleSettings, KEY_USAGE_SCHEDULE,
 };
 pub(crate) use update_policy::{sync_installed_update_channel, KEY_INSTALLED_UPDATE_VERSION};
 
@@ -140,6 +153,8 @@ pub struct RuntimeConfig {
     /// 与保留期同一理由：转发层**每次重试判定**都要取它（改完设置下一个
     /// 失败请求就用新值，不重启进程），解析一次存下来最省事。
     retry: RetrySettings,
+    error_policy: std::sync::Arc<error_policy::ErrorPolicySnapshot>,
+    parallel_policy: std::sync::Arc<parallel_policy::ParallelPolicySnapshot>,
     /// 上游请求的四项超时（设置页「通用 → 请求超时」区域）。
     ///
     /// 与 retry 同一理由：转发层**每次发送 / 每次分片**都要取它（改完设置
@@ -161,6 +176,8 @@ pub struct RuntimeConfig {
     /// 请求就生效，不重启进程），解析一次存下来最省事。默认开，见
     /// `KEY_IMAGE_COMPRESS_ENABLED` 的取舍说明。
     image_compress: ImageCompressSettings,
+    /// 余额自动查询全局调度策略（设置页「网关 → 余额自动查询调度」与账号页快捷入口）。
+    usage_schedule: UsageScheduleSettings,
     /// 账号路由的策略 / 粘性 / 退避 / 垫底 / 熔断（账号页「路由」区域）。
     ///
     /// 与 timeouts 同一理由：转发层**每次选路**都要取它（改完设置下一个
@@ -168,9 +185,13 @@ pub struct RuntimeConfig {
     routing: RoutingSettings,
     routing_profiles: std::sync::Arc<RoutingProfiles>,
     compact_routes: std::sync::Arc<compact_routes::CompactRoutesSnapshot>,
+    runtime_capacity: std::sync::Arc<runtime_capacity::CapacitySnapshot>,
+    title_routes: std::sync::Arc<title_routes::TitleRoutesSnapshot>,
     client_identification: std::sync::Arc<client_identification::ClientIdentificationSnapshot>,
+    vision_compat: std::sync::Arc<vision_compat::VisionSnapshot>,
     account_sort: std::sync::Arc<AccountSortSettings>,
     model_rules: std::sync::Arc<crate::server::core::model_rules::ModelRules>,
+    custom_providers: std::sync::Arc<Vec<Value>>,
     /// 事件日志的保存目录（原始配置值；None = 未设置，用配置目录）。
     /// 低频字段（启动 + 设置页读写），不值得为它发明解析层，存原始值即可。
     log_dir: Option<String>,
@@ -186,12 +207,19 @@ pub struct RuntimeConfig {
     debug_mode: bool,
     /// 规则在配置读取 / 保存时编译，请求间共享，同一次转发使用完整快照。
     sanitize: SanitizeSettings,
+    privacy: privacy_config::PrivacyConfigSnapshot,
     /// 开发者角色兼容开关（设置页「网关 → 开发者角色兼容」）。
     ///
     /// 与 `sanitize_fingerprints` 同一理由：转发层**每次发送前**都要判一次
     /// （改完开关下一个请求就生效，不重启进程），解析一次存下来最省事。
     /// 语义与默认值见 `KEY_DEVELOPER_ROLE_COMPAT`。
     developer_role_compat: bool,
+    /// 第三方模型回答完自动折叠过程开关（设置页「网关 → 第三方模型回答完自动折叠过程」）。
+    ///
+    /// 与 `developer_role_compat` 同一理由：协议重建层在每次下发 Responses 事件前
+    /// 判一次（改完下一个请求就生效，不重启进程），解析一次存下来最省事。
+    /// 语义与默认值见 `KEY_THIRD_PARTY_REASONING_COLLAPSE`。
+    third_party_reasoning_collapse: bool,
     /// **Cline 转发头的逐键覆盖**（设置页「Cline 伪装头」）。
     ///
     /// 存的只是**用户改过的键**（覆盖表），默认值硬编码在
@@ -255,7 +283,7 @@ pub struct RuntimeConfig {
     /// （见 `KEY_MODELS_DEV_ENABLED`）。低频读取（只在模型元数据刷新发起时问
     /// 一次），与 `captcha_enabled` 同一模式解析一次存下来。
     models_dev_enabled: bool,
-    /// 系统提示词设置（设置页「通用 → 系统提示词」）。
+    /// 系统提示词设置（设置页「网关 → 系统提示词」）。
     ///
     /// 与 `sanitize_fingerprints` 同一理由（转发层逐请求取一次，改完下一个请求
     /// 生效），另外多一件事：**提示词文件在构造快照时就读完**（见 `prompt_from`），
@@ -270,17 +298,19 @@ pub struct RuntimeConfig {
     update_proxy: Option<Value>,
     /// 正式版与 beta 的关注策略；与当前安装版本无关。
     update_channels: UpdateChannels,
-    /// GitHub 令牌的**密文信封**（`githubToken`：None = 未在界面保存）。
-    ///
-    /// 注意这里从配置里读出来的就已经是 `enc1:` 信封，**明文永远不进
-    /// config 快照**（加解密都在 `core::update::token` 里），环境变量
-    /// 兜底也不在这里管。与 update_proxy 同为低频字段，存原始字符串即可。
-    github_token: Option<String>,
     /// 磁盘上那份 JSON 对象（含未知字段），写盘时的全量底稿
     raw: Map<String, Value>,
 }
 
 impl RuntimeConfig {
+    pub(crate) fn error_policy_snapshot(&self) -> std::sync::Arc<error_policy::ErrorPolicySnapshot> {
+        self.error_policy.clone()
+    }
+
+    pub(crate) fn parallel_policy_snapshot(&self) -> std::sync::Arc<parallel_policy::ParallelPolicySnapshot> {
+        self.parallel_policy.clone()
+    }
+
     /// 当前是否存在启用的 Key 配置（含旧字段和环境变量）；不表示模型可免鉴权。
     pub fn api_key_set(&self) -> bool {
         !self.active_api_keys().is_empty()
@@ -319,6 +349,11 @@ impl RuntimeConfig {
     /// 开发者角色兼容是否开启（转发层每次发送前判一次，见字段说明）
     pub fn developer_role_compat(&self) -> bool {
         self.developer_role_compat
+    }
+
+    /// 第三方模型回答完自动折叠过程是否开启（协议重建层每次下发前判一次，见字段说明）
+    pub fn third_party_reasoning_collapse(&self) -> bool {
+        self.third_party_reasoning_collapse
     }
 
     /// 会话图片压缩设置（转发层每次发送前取一份 `Copy` 快照，见字段说明）
@@ -389,6 +424,8 @@ impl RuntimeConfig {
                 source: self.prompt.source,
             },
             &self.prompt.providers,
+            &self.prompt.rules,
+            self.prompt.rules_configured,
         )
     }
 
@@ -563,6 +600,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
     let queue = queue_from(&raw);
     let captcha_pool = captcha_pool_from(&raw);
     let image_compress = image_compress_from(&raw);
+    let usage_schedule = usage_schedule::from_raw(&raw);
     let routing = routing_from(&raw);
     RuntimeConfig {
         // 文件里有就用文件的，否则环境变量兜底（对应 `if (config.apiKey && !opts.apiKey)`）。
@@ -578,16 +616,23 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
         retention,
         scheduled,
         retry,
+        error_policy: error_policy::from_raw(&raw),
+        parallel_policy: parallel_policy::from_raw(&raw),
         timeouts,
         queue,
         captcha_pool,
         image_compress,
+        usage_schedule,
         routing,
         routing_profiles: routing_profiles::from_raw(&raw),
         compact_routes: compact_routes::from_raw(&raw),
+        runtime_capacity: runtime_capacity::from_raw(&raw),
+        title_routes: title_routes::from_raw(&raw),
         client_identification: client_identification::from_raw(&raw),
+        vision_compat: vision_compat::from_raw(&raw),
         account_sort: account_sort::from_raw(&raw),
         model_rules: std::sync::Arc::new(crate::server::core::model_rules::ModelRules::from_raw(&raw)),
+        custom_providers: std::sync::Arc::new(crate::server::core::custom_providers::parse_items_from_raw(&raw)),
         log_dir: string_field(&raw, KEY_LOG_DIR),
         request_stats_dir: string_field(&raw, KEY_REQUEST_STATS_DIR),
         debug_dir: string_field(&raw, KEY_DEBUG_DIR),
@@ -595,6 +640,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
         // 「写坏回落」同一取向 —— 这个开关控制是否把凭据落盘，宁可少采
         debug_mode: raw.get(KEY_DEBUG_MODE).and_then(Value::as_bool).unwrap_or(false),
         sanitize: sanitize_config::from_raw(&raw),
+        privacy: privacy_config::from_raw(&raw),
         // 只有字面 `false` 算关闭：**默认开**（缺失 → true）。改写语义无损
         // （developer 与 system 在 OpenAI 语义上等价），而默认关会让发 developer
         // 角色的客户端（新版 OpenAI SDK、Claude Code 等）一上来就撞不认识该角色
@@ -604,6 +650,13 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
             .get(KEY_DEVELOPER_ROLE_COMPAT)
             .and_then(Value::as_bool)
             .unwrap_or(true),
+        // 只有字面 `true` 算开启：**默认关**。它改的是下发给客户端的响应字节，
+        // 且只有 Codex 桌面端靠这个字段折叠过程；默认开会让所有下游都收到一个
+        // 原本没有的扩展字段，代价落在用户第一次真实请求上，因此宁可显式打开。
+        third_party_reasoning_collapse: raw
+            .get(KEY_THIRD_PARTY_REASONING_COLLAPSE)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         // Cline 伪装头覆盖表：只收 string → string 的项（手改库写出数字/布尔
         // 值的项直接忽略 —— 头值只会是文本），缺失 = 全默认
         cline_upstream_headers: cline_headers_from(&raw),
@@ -666,9 +719,6 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
             .filter(|value| !value.is_null())
             .cloned(),
         update_channels: UpdateChannels::from_raw(&raw),
-        // GitHub 令牌信封：空串按未设置处理（手改库写出的空值不该被当成密文）
-        github_token: string_field(&raw, KEY_GITHUB_TOKEN)
-            .filter(|envelope| !envelope.is_empty()),
         raw,
     }
 }
@@ -711,6 +761,7 @@ fn prompt_from(raw: &Map<String, Value>) -> PromptSettings {
     let file = string_field(raw, KEY_PROMPT_FILE);
     let inline = string_field(raw, KEY_PROMPT_TEXT);
     let base = resolve_choice(mode, file, inline);
+    let (rules, rules_configured, rules_error) = prompt_rules::from_raw(raw);
     PromptSettings {
         mode: base.mode,
         file: base.file,
@@ -719,6 +770,9 @@ fn prompt_from(raw: &Map<String, Value>) -> PromptSettings {
         source: base.source,
         file_error: base.file_error,
         providers: providers_from(raw),
+        rules,
+        rules_configured,
+        rules_error,
         gateway: gateway_from(raw),
         gateway_text: gateway_text_from(raw),
     }
@@ -941,18 +995,18 @@ static CONFIG: RwLock<Option<RuntimeConfig>> = RwLock::new(None);
 /// 东西搬进库」，而快照已经从旧文件读到了同样的值（`merge_legacy`），
 /// 重装只是白读一遍库。
 pub fn init(db: Option<Db>) -> RuntimeConfig {
+    let _update = plugin_task_grants::update_lock();
+    if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
+    // 先关闭原 Key 权威，再读库；相同内容初始化也不能恢复旧来源。
+    model_key_source::before_reload();
+    plugin_task_grants::before_reload();
     let db = db.filter(|db| {
         // 打不开的库句柄不该装进来（`Db` 只在打开成功时才有值，这里是防御）
         let _ = db;
         true
     });
     let _ = DB.set(db);
-    let snapshot = build(read_raw());
-    crate::server::core::providers::catalog::invalidate();
-    if let Ok(mut guard) = CONFIG.write() {
-        *guard = Some(snapshot.clone());
-    }
-    crate::server::core::providers::catalog::invalidate();
+    let (snapshot, _) = publish_reload_locked(read_raw(), true);
     snapshot
 }
 
@@ -967,12 +1021,61 @@ pub fn init(db: Option<Db>) -> RuntimeConfig {
 /// 只在迁移真的产生过结果时才由调用点触发（`db::migrate` 的返回非空）；
 /// 没有任何旧文件时不必多读一次库。
 pub fn reload() -> RuntimeConfig {
-    let snapshot = build(read_raw());
+    let _update = plugin_task_grants::update_lock();
+    let (snapshot, _) = publish_reload_locked(read_raw(), true);
+    snapshot
+}
+
+/// 仅在数据库已初始化且当前可读时从库重载配置并发布全新 Key 代次；
+/// 库不可用时不做任何覆盖，避免回落空旧文件破坏内存配置。
+pub(crate) fn try_reload_from_db() -> bool {
+    let _update = plugin_task_grants::update_lock();
+    let Some(raw) = snapshot_from_db() else {
+        return false;
+    };
+    let (_, published) = publish_reload_locked(raw, true);
+    published
+}
+
+fn snapshot_from_db() -> Option<Map<String, Value>> {
+    let db = db()?;
+    let (raw, migrated) = sql::read_snapshot(&db)?;
+    Some(if migrated { raw } else { merge_legacy(raw) })
+}
+
+fn publish_reload_locked(
+    raw: Map<String, Value>,
+    clear_replacement: bool,
+) -> (RuntimeConfig, bool) {
+    if CONFIG_UPDATE_LOCK.is_poisoned() { model_key_source::fail_closed(); }
+    if clear_replacement {
+        model_key_source::before_reload();
+        plugin_task_grants::before_reload();
+    }
+    let snapshot = build(raw);
     crate::server::core::providers::catalog::invalidate();
-    if let Ok(mut guard) = CONFIG.write() {
-        *guard = Some(snapshot.clone());
+    let published = plugin_task_grants::publish(snapshot.clone());
+    if published {
+        CONFIG_UPDATE_LOCK.clear_poison();
+        model_key_source::republish_from_db(&snapshot, clear_replacement);
+    } else {
+        model_key_source::fail_closed();
     }
     crate::server::core::providers::catalog::invalidate();
+    (snapshot, published)
+}
+
+pub(super) fn write_snapshot_or_recover() -> Option<RuntimeConfig> {
+    if CONFIG_UPDATE_LOCK.is_poisoned() || model_key_source::is_failed() {
+        model_key_source::fail_closed();
+        if let Some(raw) = snapshot_from_db() {
+            let (_, _) = publish_reload_locked(raw, false);
+        }
+    }
+    let snapshot = plugin_task_grants::write_snapshot();
+    if snapshot.is_none() {
+        model_key_source::fail_closed();
+    }
     snapshot
 }
 
@@ -1006,6 +1109,13 @@ pub(crate) fn model_rules_snapshot() -> std::sync::Arc<crate::server::core::mode
         return rules;
     }
     std::sync::Arc::new(crate::server::core::model_rules::ModelRules::default())
+}
+
+pub(crate) fn custom_providers_snapshot() -> std::sync::Arc<Vec<Value>> {
+    if let Some(items) = CONFIG.read().ok().and_then(|config| config.as_ref().map(|config| config.custom_providers.clone())) {
+        return items;
+    }
+    std::sync::Arc::new(Vec::new())
 }
 
 /// 在配置读锁内跑一个**只读、短小**的闭包，只借出快照的 `raw` 表（**不克隆**）。
@@ -1043,6 +1153,15 @@ pub fn cors_enabled() -> bool {
     if let Ok(guard) = CONFIG.read() {
         if let Some(config) = guard.as_ref() {
             return config.cors_enabled;
+        }
+    }
+    false
+}
+
+pub fn debug_mode_enabled() -> bool {
+    if let Ok(guard) = CONFIG.read() {
+        if let Some(config) = guard.as_ref() {
+            return config.debug_mode;
         }
     }
     false
@@ -1134,6 +1253,20 @@ pub fn strip_newline_keepalive() -> bool {
         }
     }
     env_strip_newline_keepalive()
+}
+
+/// 只取「第三方模型回答完自动折叠过程」开关的轻量读取（**不克隆整份 raw**）。
+///
+/// 与 [`strip_newline_keepalive`] 同一取舍：`/v1/responses` 每个请求在重建
+/// 事件流前问一次，而 `current()` 每调一次就克隆整个 `raw`（含提示词全文），
+/// 热路径上没必要。未初始化时默认关。
+pub fn third_party_reasoning_collapse() -> bool {
+    if let Ok(guard) = CONFIG.read() {
+        if let Some(config) = guard.as_ref() {
+            return config.third_party_reasoning_collapse;
+        }
+    }
+    false
 }
 
 /// 只取「长度截断自动续写」开关的轻量读取（**不克隆整份 raw**）。
@@ -1243,23 +1376,39 @@ fn update<F>(mutate: F) -> bool
 where
     F: FnOnce(&mut RuntimeConfig),
 {
+    let _usage_guard = crate::server::core::usage_query::config::lock();
     // 读改写必须串行，否则两个模型的独立配置会互相覆盖。
-    let _update_guard = CONFIG_UPDATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut next = current();
+    let _update_guard = plugin_task_grants::update_lock();
+    let Some(mut next) = write_snapshot_or_recover() else {
+        return false;
+    };
     let previous = next.clone();
     let before = synced_fingerprint(&next.raw);
     mutate(&mut next);
+    // CONFIG 克隆门已释放；本门撤销完成后才允许存储或新的配置发布。
+    model_key_source::before_change(&previous, &next);
+    plugin_task_grants::before_change(&previous.raw, &next.raw);
     if previous.raw().get(crate::server::core::model_rules::KEY_MODEL_RULES)
         != next.raw().get(crate::server::core::model_rules::KEY_MODEL_RULES) {
         next.model_rules = std::sync::Arc::new(crate::server::core::model_rules::ModelRules::from_raw(&next.raw));
+    }
+    if previous.raw().get(crate::server::core::custom_providers::KEY_CUSTOM_PROVIDERS)
+        != next.raw().get(crate::server::core::custom_providers::KEY_CUSTOM_PROVIDERS) {
+        next.custom_providers = std::sync::Arc::new(
+            crate::server::core::custom_providers::parse_items_from_raw(&next.raw),
+        );
     }
     let saved = save_raw(&next.raw);
     // 先算改动后的指纹再交出所有权：`next` 要移进内存快照
     let changed = before != synced_fingerprint(&next.raw);
     let catalog_changed = crate::server::core::providers::catalog::config_changed(&previous, &next);
     if catalog_changed { crate::server::core::providers::catalog::invalidate(); }
-    if let Ok(mut guard) = CONFIG.write() {
-        *guard = Some(next);
+    // 只有 CONFIG 确认发布后才能启用新 Key 代；失败永久关闭，不复活旧对象。
+    let key_snapshot = next.clone();
+    if plugin_task_grants::publish(next) {
+        model_key_source::published(&key_snapshot, false);
+    } else {
+        model_key_source::fail_closed();
     }
     if catalog_changed { crate::server::core::providers::catalog::invalidate(); }
     // 云同步的自动上传：只有**同步范围内的键**真的变了才发信号。
@@ -1460,11 +1609,20 @@ pub(crate) fn update_raw_field_with(key: &str, mutate: impl FnOnce(&mut Value)) 
         if key == compact_routes::KEY_COMPACT_ROUTES {
             config.compact_routes = compact_routes::from_raw(&config.raw);
         }
+        if key == title_routes::KEY_TITLE_ROUTES {
+            config.title_routes = title_routes::from_raw(&config.raw);
+        }
         if key == client_identification::KEY_CLIENT_IDENTIFICATION {
             config.client_identification = client_identification::from_raw(&config.raw);
         }
+        if key == vision_compat::KEY_VISION_COMPAT {
+            config.vision_compat = vision_compat::from_raw(&config.raw);
+        }
         if key == account_sort::KEY_ACCOUNT_SORT {
             config.account_sort = account_sort::from_raw(&config.raw);
+        }
+        if key == usage_schedule::KEY_USAGE_SCHEDULE {
+            config.usage_schedule = usage_schedule::from_raw(&config.raw);
         }
     })
 }
@@ -1500,6 +1658,12 @@ pub fn set_retention(patch: RetentionPatch) -> bool {
             &mut next.request_count,
         );
         apply(KEY_DAILY_RETENTION_DAYS, patch.daily_days, &mut next.daily_days);
+        if let Some(enabled) = patch.request_log_enabled {
+            config
+                .raw
+                .insert(KEY_REQUEST_LOG_ENABLED.to_string(), Value::Bool(enabled));
+            next.request_log_enabled = enabled;
+        }
         config.retention = next;
     })
 }
@@ -1605,6 +1769,8 @@ pub fn set_retry(patch: RetryPatch) -> bool {
             next.no_retry_codes = std::sync::Arc::from(codes.as_slice());
         }
         config.retry = next;
+        error_policy::sync_legacy(&mut config.raw, patch.no_retry_codes.is_some());
+        config.error_policy = error_policy::from_raw(&config.raw);
     })
 }
 
@@ -1654,6 +1820,54 @@ pub fn set_timeouts(patch: TimeoutPatch) -> bool {
         }
         config.timeouts = next;
     })
+}
+
+/// 下游流式连接是否启用心跳保活（默认开）。
+pub fn stream_keepalive_enabled() -> bool {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    })
+    .unwrap_or(true)
+}
+
+/// 心跳间隔（秒，夹在合法范围内）。
+pub fn stream_keepalive_seconds() -> i64 {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_SECONDS)
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+            .clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS)
+    })
+    .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+}
+
+/// 启用时返回心跳间隔，未启用返回 None。
+pub fn stream_keepalive_interval() -> Option<std::time::Duration> {
+    stream_keepalive_enabled()
+        .then(|| std::time::Duration::from_secs(stream_keepalive_seconds() as u64))
+}
+
+/// 一次原子写入心跳保活的开关与/或间隔；`None` 表示该项不动。返回是否写盘成功。
+pub fn set_stream_keepalive(enabled: Option<bool>, seconds: Option<i64>) -> bool {
+    let clamped = seconds.map(|value| value.clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS));
+    update_raw_fields(move |raw| {
+        if let Some(enabled) = enabled {
+            raw.insert(KEY_STREAM_KEEPALIVE_ENABLED.to_string(), Value::Bool(enabled));
+        }
+        if let Some(seconds) = clamped {
+            raw.insert(KEY_STREAM_KEEPALIVE_SECONDS.to_string(), Value::from(seconds));
+        }
+    })
+}
+
+pub fn set_stream_keepalive_enabled(enabled: bool) -> bool {
+    set_stream_keepalive(Some(enabled), None)
+}
+
+pub fn set_stream_keepalive_seconds(seconds: i64) -> bool {
+    set_stream_keepalive(None, Some(seconds))
 }
 
 // ─── 排队等待（queueMaxWaits / queueWaitSeconds）──────────────
@@ -1826,6 +2040,12 @@ pub fn set_routing(patch: RoutingPatch) -> bool {
                 .insert(KEY_ROUTING_STICKY.to_string(), Value::from(sticky.as_str()));
             next.sticky = sticky;
         }
+        if let Some(priority) = patch.priority {
+            config
+                .raw
+                .insert(KEY_ROUTING_PRIORITY.to_string(), Value::from(priority.as_str()));
+            next.priority = priority;
+        }
         let mut write_bool = |key: &str, value: bool, slot: &mut bool| {
             config.raw.insert(key.to_string(), Value::Bool(value));
             *slot = value;
@@ -1858,6 +2078,8 @@ pub fn set_routing(patch: RoutingPatch) -> bool {
             next.breaker_success_threshold = count;
         }
         config.routing = next;
+        error_policy::sync_legacy(&mut config.raw, false);
+        config.error_policy = error_policy::from_raw(&config.raw);
     })
 }
 
@@ -1904,6 +2126,23 @@ pub fn set_developer_role_compat(enabled: bool) -> bool {
             .raw
             .insert(KEY_DEVELOPER_ROLE_COMPAT.to_string(), Value::Bool(enabled));
         config.developer_role_compat = enabled;
+    })
+}
+
+// ─── 第三方模型回答完自动折叠过程（thirdPartyReasoningCollapse）────
+
+/// 写入第三方模型回答完自动折叠过程开关。
+///
+/// 与 `set_developer_role_compat` 同一模式：内存快照与 raw 底稿一起改 ——
+/// 前者让下一个请求立刻用新值（协议重建层逐请求读快照），后者保证写盘时
+/// 不吃掉配置里的其它字段。
+pub fn set_third_party_reasoning_collapse(enabled: bool) -> bool {
+    update(|config| {
+        config.raw.insert(
+            KEY_THIRD_PARTY_REASONING_COLLAPSE.to_string(),
+            Value::Bool(enabled),
+        );
+        config.third_party_reasoning_collapse = enabled;
     })
 }
 
@@ -2127,41 +2366,6 @@ pub fn set_update_proxy(proxy: Option<Value>) -> bool {
                 // 配置里不留没意义的空值（读侧也按缺省 = 直连处理）
                 config.raw.remove(KEY_UPDATE_PROXY);
                 config.update_proxy = None;
-            }
-        }
-    })
-}
-
-// ─── GitHub 令牌信封（githubToken）────────────────────────
-
-/// 只取 GitHub 令牌密文信封的轻量读取（**不克隆整份 raw**）。
-///
-/// 加解密都在 `core::update::token`（这里只存取信封，理由见字段说明）。
-/// 未初始化时给 None（未在界面保存）。
-pub fn github_token_envelope() -> Option<String> {
-    if let Ok(guard) = CONFIG.read() {
-        if let Some(config) = guard.as_ref() {
-            return config.github_token.clone();
-        }
-    }
-    None
-}
-
-/// 写入 GitHub 令牌的密文信封（None = 清除，连键一起删）。
-///
-/// **只收信封不收明文**：调用方（`core::update::token::set_token`）负责加密
-/// 与校验。与 `set_update_proxy` 同一模式：内存立即生效（下一次检查更新就用
-/// 新令牌），写盘时不吃掉其它字段。
-pub fn set_github_token_envelope(envelope: Option<String>) -> bool {
-    update(move |config| {
-        match envelope.clone() {
-            Some(value) => {
-                config.raw.insert(KEY_GITHUB_TOKEN.to_string(), Value::String(value));
-                config.github_token = envelope.clone();
-            }
-            None => {
-                config.raw.remove(KEY_GITHUB_TOKEN);
-                config.github_token = None;
             }
         }
     })
@@ -2634,41 +2838,102 @@ mod auto_continue_tests {
     ///     重启后读侧按「类型不符」回落默认 —— 用户会以为设置没保存住。
     #[test]
     fn the_setters_write_the_backup_and_the_snapshot_together() {
-        let _guard = hold_config();
-        // 起点固定：先回到出厂态，免得别的用例留下的状态改变这里的判据
-        let _ = set_auto_continue_patch(AutoContinuePatch {
-            enabled: Some(false),
-            max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
-        });
+        crate::test_support::isolated(
+            concat!(module_path!(), "::the_setters_write_the_backup_and_the_snapshot_together"),
+            || {
+                let _guard = hold_config();
+                init(None);
+                // 起点固定：先回到出厂态，免得别的用例留下的状态改变这里的判据
+                let _ = set_auto_continue_patch(AutoContinuePatch {
+                    enabled: Some(false),
+                    max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
+                });
 
-        let saved = set_auto_continue(true);
-        assert_eq!(saved, db().is_some(), "返回值只该由「落库成不成功」决定（测试进程里没有库）");
-        assert!(auto_continue(), "开关必须能被在线打开（轻量读取走的是解析字段）");
-        assert_eq!(current().raw()[KEY_AUTO_CONTINUE], json!(true), "底稿里必须带上这一项，否则写盘写不出它");
-        assert!(current().auto_continue(), "快照 getter 与轻量读取必须是同一个值");
+                let saved = set_auto_continue(true);
+                assert_eq!(saved, db().is_some(), "返回值只该由「落库成不成功」决定（测试进程里没有库）");
+                assert!(auto_continue(), "开关必须能被在线打开（轻量读取走的是解析字段）");
+                assert_eq!(current().raw()[KEY_AUTO_CONTINUE], json!(true), "底稿里必须带上这一项，否则写盘写不出它");
+                assert!(current().auto_continue(), "快照 getter 与轻量读取必须是同一个值");
+                assert_eq!(
+                    auto_continue_rounds_from(current().raw()),
+                    DEFAULT_AUTO_CONTINUE_MAX_ROUNDS,
+                    "只动开关不许把上限一并固化成默认之外的值"
+                );
+
+                set_auto_continue_max_rounds(AUTO_CONTINUE_MAX_ROUNDS);
+                assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MAX_ROUNDS, "上限必须能被在线收到边界值");
+                assert_eq!(current().raw()[KEY_AUTO_CONTINUE_MAX_ROUNDS], json!(8), "底稿里要落成一个 JSON 数字");
+                assert!(auto_continue(), "改上限时开关必须保持原样（部分更新不是整份替换）");
+
+                // 两项一起写（PUT 的形状）：一次 update 就该把两项都对齐
+                set_auto_continue_patch(AutoContinuePatch {
+                    enabled: Some(false),
+                    max_rounds: Some(AUTO_CONTINUE_MIN_ROUNDS),
+                });
+                assert!(!auto_continue());
+                assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MIN_ROUNDS);
+
+                // 复位出厂态：别把「开着 + 1 轮」留给后面的用例（尤其留给续写那条链）
+                let _ = set_auto_continue_patch(AutoContinuePatch {
+                    enabled: Some(false),
+                    max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
+                });
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_and_error_policy_tests {
+    use super::*;
+    use super::error_policy_types::{ErrorAction, ErrorKind, ErrorSettings, MAX_SWITCHES};
+    use serde_json::json;
+
+    #[test]
+    fn defaults_keep_transient_resends_and_raise_switch_limit() {
+        let retry = RetrySettings::default();
+        assert_eq!(retry.count, 3);
+        assert_eq!(retry.account_switch_count, 32);
+
+        let settings = ErrorSettings::default();
+        assert_eq!(settings.resends, 3);
+        assert_eq!(settings.switches, 32);
         assert_eq!(
-            auto_continue_rounds_from(current().raw()),
-            DEFAULT_AUTO_CONTINUE_MAX_ROUNDS,
-            "只动开关不许把上限一并固化成默认之外的值"
+            settings.resolve(ErrorKind::Transient, 502, "", "*", "*").action,
+            ErrorAction::RetryThenSwitch,
         );
 
-        set_auto_continue_max_rounds(AUTO_CONTINUE_MAX_ROUNDS);
-        assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MAX_ROUNDS, "上限必须能被在线收到边界值");
-        assert_eq!(current().raw()[KEY_AUTO_CONTINUE_MAX_ROUNDS], json!(8), "底稿里要落成一个 JSON 数字");
-        assert!(auto_continue(), "改上限时开关必须保持原样（部分更新不是整份替换）");
+        assert_eq!(MAX_SWITCHES, 100);
+        let mut at_max = ErrorSettings::default();
+        at_max.switches = MAX_SWITCHES;
+        assert!(at_max.validate().is_ok());
+        let mut over_max = at_max;
+        over_max.switches = MAX_SWITCHES + 1;
+        assert!(over_max.validate().is_err());
+    }
 
-        // 两项一起写（PUT 的形状）：一次 update 就该把两项都对齐
-        set_auto_continue_patch(AutoContinuePatch {
-            enabled: Some(false),
-            max_rounds: Some(AUTO_CONTINUE_MIN_ROUNDS),
-        });
-        assert!(!auto_continue());
-        assert_eq!(auto_continue_max_rounds(), AUTO_CONTINUE_MIN_ROUNDS);
+    #[test]
+    fn user_configured_switch_limit_is_preserved_and_bounded_to_100() {
+        let empty = build(Map::new());
+        assert_eq!(empty.retry.account_switch_count, 32);
+        assert_eq!(empty.error_policy.settings.switches, 32);
 
-        // 复位出厂态：别把「开着 + 1 轮」留给后面的用例（尤其留给续写那条链）
-        let _ = set_auto_continue_patch(AutoContinuePatch {
-            enabled: Some(false),
-            max_rounds: Some(DEFAULT_AUTO_CONTINUE_MAX_ROUNDS),
-        });
+        let mut custom = Map::new();
+        custom.insert(KEY_RETRY_ACCOUNT_SWITCH_COUNT.to_string(), json!(5));
+        let kept = build(custom);
+        assert_eq!(kept.retry.account_switch_count, 5);
+        assert_eq!(kept.error_policy.settings.switches, 5);
+
+        let mut at_100 = Map::new();
+        at_100.insert(KEY_RETRY_ACCOUNT_SWITCH_COUNT.to_string(), json!(100));
+        let max_cfg = build(at_100);
+        assert_eq!(max_cfg.retry.account_switch_count, 100);
+        assert_eq!(max_cfg.error_policy.settings.switches, 100);
+
+        let mut over_100 = Map::new();
+        over_100.insert(KEY_RETRY_ACCOUNT_SWITCH_COUNT.to_string(), json!(101));
+        let fallback_cfg = build(over_100);
+        assert_eq!(fallback_cfg.retry.account_switch_count, 32);
+        assert_eq!(fallback_cfg.error_policy.settings.switches, 32);
     }
 }

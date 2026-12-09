@@ -52,19 +52,26 @@ pub const STATUS_SKIPPED: &str = "skipped";
 /// 尝试刷新但失败（结果里带可读的 `message`）
 pub const STATUS_FAILED: &str = "failed";
 
-/// 周期维护的**默认**间隔说明：10 分钟。
+/// 周期维护的**默认**间隔说明：10 分钟（可在定时任务页配置 1–1440 分钟）。
 ///
-/// 为什么默认是 10 分钟（而不是更密）：三家的临期窗口是 2~5 分钟，10 分钟的间隔
-/// 意味着「进入窗口后最多等一轮就被刷」——对「账号页显示得对不对」这个目的
-/// 足够。反过来，绝大多数轮次是空操作（没有临期账号时直接早退），
-/// 间隔调密只是让空转变多，不会让凭证更早恢复；调疏则会让列表上的
-/// 「已过期」停留更久。
-///
-/// ── 间隔是可配的，本模块不再持有它 ────────────────────────────
-/// 调度由 `core::scheduled_tasks` 负责，间隔取自 config.json 的
-/// `scheduledTasks.credentialMaintenance.interval`；默认值（10 分钟）定义在
-/// `config::DEFAULT_CREDENTIAL_MAINTENANCE_MINUTES`，在定时任务页可改。
-/// 本模块因此不再导出间隔常量 —— 留一个没人读的数字只会让人以为改它有效。
+/// ── 临期窗口如何与维护间隔配合 ─────────────────────────────────
+/// 多家提供商自带的临期窗口只有 3～5 分钟，若只按自带窗口判定，在默认 10 分钟
+/// 间隔下经常上一轮因还剩 6～10 分钟跳过、下一轮到点时已跌到 0 分（已过期）。
+/// 因此本模块每次检查都会把「当前维护间隔 + 5 分钟缓冲」作为最小提前量传给
+/// 适配器/插件，与各家原有提前量取较大值；正常对话的按需续期仍走各家原窗口，
+/// 不受维护间隔影响。
+pub const MAINTENANCE_BUFFER_MS: i64 = 5 * 60_000;
+
+/// 本轮凭证维护要求的最小临期提前量（毫秒）：维护间隔 + 5 分钟缓冲。
+pub fn maintenance_lead_ms() -> i64 {
+    let minutes = crate::server::config::scheduled_settings()
+        .credential_maintenance
+        .interval
+        .max(1);
+    minutes
+        .saturating_mul(60_000)
+        .saturating_add(MAINTENANCE_BUFFER_MS)
+}
 
 /// 遍历全部账号，把「该家支持刷新 且 凭证已过期 / 临期」的那些刷新一遍。
 ///
@@ -96,13 +103,81 @@ pub const STATUS_FAILED: &str = "failed";
 /// `expiresAt` 或 `updatedAt` **任一**推进都算成功：有些家刷新后只换 token
 /// 不延长有效期（反过来也有），单看一个字段会误判。账号读不到时放行 ——
 /// 那是「记录不存在」的问题，由刷新本身报错，不该在这里编一个。
+/// 判断一次凭证刷新失败是否明确代表「登录授权 / 刷新令牌已失效，必须重新登录」。
+///
+/// 只认明确归类的凭证失效业务码，不把网络超时、代理不可达、上游 5xx / 429、
+/// 官方账号待验证（403）或偶发抖动（如 WorkBuddy 12153）误判成永久失效。
+pub(crate) fn is_relogin_refresh_error(error: &GatewayError) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(
+            "refresh_token_expired"
+                | "antigravity_credentials"
+                | "antigravity_scope_relogin"
+                | "codex_relogin_required"
+                | "raccoon_relogin"
+                | "qoder_auth_expired"
+                | "qwenwork_auth_expired"
+                | "atomcode_refresh_expired"
+                | "trae_session_expired"
+                | "trae_device_rejected"
+                | "cline_desktop_relogin_required"
+                | "codearts_refresh_token_missing"
+                | "quwork_model_expired"
+                | "kiro_auth"
+        )
+    )
+}
+
+/// 续期明确因登录凭证失效失败时，若期间凭证未被重新登录覆盖，则自动打上
+/// 「需要重新登录」标记，让界面同步展示失效态并停止后台每轮重复报错。
+/// 返回本次是否新打上了标记。
+pub(crate) fn note_refresh_failure(
+    store: &AccountStore,
+    id: &str,
+    before: Option<(f64, f64)>,
+    error: &GatewayError,
+) -> bool {
+    if id.is_empty() || !is_relogin_refresh_error(error) || store.needs_relogin(id) {
+        return false;
+    }
+    // 刷新耗时期间若用户已重新登录写入新凭证，绝不把旧请求的失败写回新凭证。
+    if before.is_some() && store.credential_stamp(id) != before {
+        return false;
+    }
+    let reason = crate::server::core::maintenance::types::safe_message(&error.message);
+    let reason = if reason.trim().is_empty() {
+        "登录凭证已失效或过期，请重新登录"
+    } else {
+        reason.as_str()
+    };
+    store.set_needs_relogin(id, Some(reason))
+}
+
+/// 续期成功后清理残留的失效计数与「需要重新登录」标记。
+pub(crate) fn note_refresh_success(store: &AccountStore, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    store.clear_refresh_token_invalid(id);
+    if store.needs_relogin(id) {
+        store.set_needs_relogin(id, None);
+    }
+}
+
 pub async fn refresh_checked(
     store: &AccountStore,
     adapter: &dyn ProviderAdapter,
     id: &str,
 ) -> Result<String, GatewayError> {
     let before = store.credential_stamp(id);
-    let token = adapter.refresh_access_token(store, id).await?;
+    let token = match adapter.refresh_access_token(store, id).await {
+        Ok(token) => token,
+        Err(error) => {
+            note_refresh_failure(store, id, before, &error);
+            return Err(error);
+        }
+    };
     let after = store.credential_stamp(id);
     if let (Some((expires_before, updated_before)), Some((expires_after, updated_after))) =
         (before, after)
@@ -116,16 +191,29 @@ pub async fn refresh_checked(
             ));
         }
     }
+    note_refresh_success(store, id);
     Ok(token)
 }
 
 pub async fn refresh_expiring_accounts(store: &AccountStore) -> Vec<Value> {
+    refresh_selected_accounts(store, None).await
+}
+
+pub async fn refresh_selected_accounts(store: &AccountStore, selected: Option<&[String]>) -> Vec<Value> {
+    refresh_accounts(store, selected, &[]).await
+}
+
+pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>, forced: &[String]) -> Vec<Value> {
+    let before = crate::server::core::maintenance::types::accounts(store);
     let snapshot = store.list_accounts();
     let accounts: Vec<Value> = snapshot
         .get("accounts")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|account| selected.is_none_or(|ids| account.get("id").and_then(Value::as_str).is_some_and(|id| ids.iter().any(|allowed| allowed == id))))
+        .collect();
 
     // 第一遍：分拣出「待刷新」的清单，其余当场落 skipped 结果。
     // 插件临期判定通过异步 RPC 取回，下面那一遍只做网络刷新。
@@ -133,6 +221,7 @@ pub async fn refresh_expiring_accounts(store: &AccountStore) -> Vec<Value> {
     // 结果按**账号下标**占位（`slots[i]`），刷新那一遍写回各自的位置 ——
     // 于是返回顺序与账号列表一致，而不是「先一堆跳过、后面才是刷新的」。
     // 界面上逐条对照时，顺序一致省掉一次按 id 重排。
+    let min_lead_ms = maintenance_lead_ms();
     let mut slots: Vec<Option<Value>> = vec![None; accounts.len()];
     // 待刷新项带着适配器本身（而不是 `ProviderKind`）：插件家没有枚举值，
     // 而这里已经查过一次表，再查一次是白费
@@ -176,28 +265,48 @@ pub async fn refresh_expiring_accounts(store: &AccountStore) -> Vec<Value> {
             ));
             continue;
         }
-        // 判不出来（没有过期信息 / 账号不存在 / 没有 refreshToken）一律 false
-        if !adapter.credentials_expiring_async(store, &id).await {
-            slots[index] = Some(skipped(&id, provider, "凭证未过期或临期"));
-            continue;
+        if !forced.iter().any(|account_id| account_id == &id) {
+            let check_before = store.credential_stamp(&id);
+            match adapter
+                .check_credentials_expiring_within(store, &id, min_lead_ms)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    slots[index] = Some(skipped(&id, provider, "凭证未过期或临期"));
+                    continue;
+                }
+                Err(error) => {
+                    let marked_relogin = note_refresh_failure(store, &id, check_before, &error);
+                    let mut row = json!({
+                        "id": id,
+                        "provider": provider,
+                        "status": STATUS_FAILED,
+                        "message": crate::server::core::maintenance::types::safe_message(&error.message),
+                        "code": error.code,
+                    });
+                    if marked_relogin {
+                        row["needsRelogin"] = json!(true);
+                    }
+                    slots[index] = Some(row);
+                    continue;
+                }
+            }
         }
         pending.push((index, id, provider.to_string(), adapter));
     }
 
     if pending.is_empty() {
-        // 绝大多数轮次走到这里（没有临期账号）：只留一行 verbose，
-        // 不写日志库 —— 每 10 分钟一条「什么都没做」的记录会把日志页淹掉
         logging::verbose(
             "[Accounts]",
-            &format!("凭证自动维护：无需刷新的账号（共 {} 个）", accounts.len()),
+            &format!("凭证自动维护：本轮没有可续期的账号（共 {} 个）", accounts.len()),
         );
-        return slots.into_iter().flatten().collect();
+    } else {
+        logging::verbose(
+            "[Accounts]",
+            &format!("检测到 {} 个临期账号，开始自动刷新凭证…", pending.len()),
+        );
     }
-
-    logging::log(
-        "[Accounts]",
-        &format!("检测到 {} 个临期账号，开始自动刷新凭证…", pending.len()),
-    );
     for (index, id, provider, adapter) in pending {
         if store.needs_relogin(&id) {
             slots[index] = Some(skipped(&id, &provider, "登录授权已失效，需要重新登录该账号"));
@@ -210,40 +319,69 @@ pub async fn refresh_expiring_accounts(store: &AccountStore) -> Vec<Value> {
         // 逐个 await（不并发）：刷新是低频维护动作、单个账号要打一次上游，
         // 串行既避开风控也保证日志顺序稳定；失败被 match 收敛成一条结果，
         // 不会中断循环（见模块头的失败隔离）。
-        slots[index] = Some(match refresh_checked(store, adapter.as_ref(), &id).await {
-            Ok(_) => {
-                // 成功也打一条：用户在日志页能看到「网关自动刷新了谁的凭证」，
-                // 否则「token 怎么自己变新了」是个无法追溯的问题
-                logging::log("[Accounts]", &format!("✅ 已自动刷新账号 {id} 的凭证"));
-                json!({
-                    "id": id,
-                    "provider": provider,
-                    "status": STATUS_REFRESHED,
-                })
-            }
-            Err(error) => {
-                logging::log(
-                    "[Accounts]",
-                    &format!("❌ 账号 {id} 凭证自动刷新失败: {}", error.message),
-                );
-                json!({
-                    "id": id,
-                    "provider": provider,
-                    "status": STATUS_FAILED,
-                    "message": error.message,
-                })
-            }
-        });
+        let started = std::time::Instant::now();
+        let credential_stamp = store.credential_stamp(&id);
+        let was_relogin = store.needs_relogin(&id);
+        let result = refresh_checked(store, adapter.as_ref(), &id).await.map(|_| ());
+        let marked_relogin = result.is_err() && !was_relogin && store.needs_relogin(&id);
+        let mut row = match &result {
+            Ok(_) => json!({
+                "id": id,
+                "provider": provider,
+                "status": STATUS_REFRESHED,
+            }),
+            Err(error) => json!({
+                "id": id,
+                "provider": provider,
+                "status": STATUS_FAILED,
+                "message": crate::server::core::maintenance::types::safe_message(&error.message),
+            }),
+        };
+        if marked_relogin {
+            row["needsRelogin"] = json!(true);
+        }
+        row["durationMs"] = json!(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+        let message = if result.is_ok() {
+            format!("✅ 已自动刷新账号 {id} 的凭证")
+        } else if marked_relogin {
+            format!(
+                "❌ 账号 {id} 凭证自动刷新失败: {}（已标记为需要重新登录）",
+                row["message"].as_str().unwrap_or_default()
+            )
+        } else {
+            format!("❌ 账号 {id} 凭证自动刷新失败: {}", row["message"].as_str().unwrap_or_default())
+        };
+        logging::console_line("[Accounts]", &message);
+        logging::log_event(
+            if result.is_ok() { "info" } else { "error" },
+            "account",
+            &format!("[Accounts] {message}"),
+            Some(json!({
+                "action": "credential.refresh",
+                "accountId": id,
+                "accountName": before.get(&id).filter(|account| account.name != id)
+                    .map(|account| crate::server::core::maintenance::types::safe_message(&account.name)),
+                "provider": provider,
+                "providerLabel": crate::server::core::providers::label_of(&provider),
+                "outcome": row["status"],
+                "code": result.as_ref().err().and_then(|error| error.code.as_deref()),
+                "needsRelogin": marked_relogin,
+                "credentialStamp": credential_stamp,
+                "durationMs": row["durationMs"],
+            })),
+        );
+        slots[index] = Some(row);
     }
 
-    let results: Vec<Value> = slots.into_iter().flatten().collect();
-    let (refreshed, skipped_count, failed) = summarize(&results);
-    // 汇总级别跟结果走：「失败 0 个」是正常收尾，不能因文案带「失败」被抬成 error
-    logging::log_with_level(
-        "[Accounts]",
-        &format!("凭证自动维护完成：成功 {refreshed}，跳过 {skipped_count}，失败 {failed}"),
-        if failed > 0 { "error" } else { "info" },
-    );
+    let mut results: Vec<Value> = slots.into_iter().flatten().collect();
+    let after = crate::server::core::maintenance::types::accounts(store);
+    for row in &mut results {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        row["expiresBefore"] = json!(before.get(&id).and_then(|account| account.expires_at));
+        row["expiresAfter"] = json!(after.get(&id).and_then(|account| account.expires_at));
+        row["forced"] = json!(forced.iter().any(|account_id| account_id == &id));
+        if row["status"] == STATUS_REFRESHED { row["credentialChanged"] = json!(true); }
+    }
     results
 }
 
@@ -265,8 +403,8 @@ pub async fn refresh_expiring_report(store: &AccountStore) -> Value {
 
 /// 统计逐条结果里的三档状态：`(refreshed, skipped, failed)`。
 ///
-/// 供路由层拼汇总用（本模块内部打日志也走它）—— 统计口径只写一份，
-/// 免得「日志说成功 2、响应说成功 3」这种对不上的情况。
+/// 供路由层拼汇总用；统计口径只写一份，
+/// 免得响应与维护记录的成功数量对不上。
 pub fn summarize(results: &[Value]) -> (usize, usize, usize) {
     let count = |status: &str| {
         results
@@ -306,5 +444,95 @@ pub fn note_manual_run() {
         interval,
     ) {
         logging::verbose("[Accounts]", &format!("凭证维护排期顺延失败：{error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::db::Db;
+    use tempfile::TempDir;
+
+    fn seed_antigravity_account(db: &Db, id: &str, updated_at: i64) {
+        let data = json!({
+            "id": id,
+            "provider": "antigravity",
+            "name": "test@gmail.com",
+            "email": "test@gmail.com",
+            "userId": "test@gmail.com",
+            "refreshToken": "1//old-refresh",
+            "expiresAt": 1_700_000_000_000_i64,
+            "updatedAt": updated_at,
+            "enabled": true,
+            "priority": 1
+        });
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts(id, provider, priority, enabled, added_at, data)
+                 VALUES(?1, 'antigravity', 1, 1, 1, ?2)",
+                rusqlite::params![id, data.to_string()],
+            )
+        })
+        .expect("db open")
+        .expect("insert account");
+    }
+
+    #[test]
+    fn marks_relogin_only_for_definite_credential_failures_and_guards_concurrent_relogin() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = Db::open(&dir.path().join("agent2api.db")).expect("temp db");
+        let id = "antigravity-test-1";
+        seed_antigravity_account(&db, id, 1_700_000_001_000);
+        let store = AccountStore::with_db(Some(db));
+
+        let before = store.credential_stamp(id);
+        let transient = GatewayError::with_status(504, "官方 Antigravity CLI 超时")
+            .with_code("antigravity_transient");
+        assert!(!note_refresh_failure(&store, id, before, &transient));
+        assert!(!store.needs_relogin(id));
+
+        let verification = GatewayError::with_status(403, "Antigravity 要求完成官方账号验证")
+            .with_code("antigravity_verification_required");
+        assert!(!note_refresh_failure(&store, id, before, &verification));
+        assert!(!store.needs_relogin(id));
+
+        let stale_before = Some((1_700_000_000_000.0, 1_699_999_999_000.0));
+        let revoked = GatewayError::with_status(401, "Antigravity 登录凭证已失效或过期，请重新登录授权")
+            .with_code("antigravity_credentials");
+        assert!(!note_refresh_failure(&store, id, stale_before, &revoked));
+        assert!(!store.needs_relogin(id));
+
+        assert!(note_refresh_failure(&store, id, before, &revoked));
+        assert!(store.needs_relogin(id));
+        let public = store
+            .routing_snapshot()
+            .public_by_id
+            .get(id)
+            .cloned()
+            .expect("public account in routing snapshot");
+        assert_eq!(public["needsRelogin"], json!(true));
+        assert_eq!(
+            public["needsReloginReason"],
+            json!("Antigravity 登录凭证已失效或过期，请重新登录授权")
+        );
+
+        let long_lived_feature = json!({ "long_lived": true, "expiry": [""] });
+        let (_, soon_relogin, long_lived_relogin) =
+            crate::server::core::accounts_list::expiry_flags(&public, &long_lived_feature, 1_700_000_000_000);
+        assert!(!soon_relogin);
+        assert!(!long_lived_relogin);
+
+        note_refresh_success(&store, id);
+        assert!(!store.needs_relogin(id));
+        let recovered_public = store
+            .routing_snapshot()
+            .public_by_id
+            .get(id)
+            .cloned()
+            .expect("recovered public account");
+        assert_eq!(recovered_public["needsRelogin"], json!(false));
+        let (_, _, long_lived_recovered) =
+            crate::server::core::accounts_list::expiry_flags(&recovered_public, &long_lived_feature, 1_700_000_000_000);
+        assert!(long_lived_recovered);
     }
 }

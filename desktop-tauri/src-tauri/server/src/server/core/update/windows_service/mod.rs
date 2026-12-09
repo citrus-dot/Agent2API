@@ -89,6 +89,9 @@ pub fn status() -> Option<ServiceUpdateTask> {
             task.set_phase("failed", Some("更新任务中断，请检查服务日志后重新更新".to_string()));
         }
     }
+    if task.obsolete_failure(super::CURRENT_VERSION) {
+        return None;
+    }
     Some(task)
 }
 
@@ -171,8 +174,7 @@ impl UpdateManager {
         {
             let archive = self.download_dir().join(&bundle);
             let task = task.clone();
-            let token = super::token::effective_token();
-            tokio::task::spawn_blocking(move || worker::launch(&task, &archive, token))
+            tokio::task::spawn_blocking(move || worker::launch(&task, &archive))
                 .await.map_err(|error| UpdateError::new(error.to_string()))?
         }
         #[cfg(not(windows))]

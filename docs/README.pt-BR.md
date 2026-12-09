@@ -12,7 +12,7 @@
 [![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
 
-[✨ Principais recursos](#-principais-recursos) • [💬 Comunidade e suporte](#-comunidade-e-suporte) • [🚀 Início rápido](#-início-rápido) • [📦 Instalação e implantação](./install.pt-BR.md) • [📸 Capturas de tela](#-capturas-de-tela) • [🔧 Desenvolvimento e build](#-desenvolvimento-e-build) • [📜 Aviso de uso](#-aviso-de-uso)
+[✨ Principais recursos](#-principais-recursos) • [💬 Comunidade e suporte](#-comunidade-e-suporte) • [🚀 Início rápido](#-início-rápido) • [📦 Instalação e implantação](./install.pt-BR.md) • [📸 Guia visual e capturas de tela](#-guia-visual-e-capturas-de-tela) • [🔧 Desenvolvimento e build](#-desenvolvimento-e-build) • [📜 Aviso de uso](#-aviso-de-uso)
 
 </div>
 
@@ -22,10 +22,11 @@ O Agent2API é um **gateway de roteamento de IA com gerenciamento de clientes Ag
 
 ## ✨ Principais recursos
 
-- 🔌 **APIs de modelos unificadas** — OpenAI Chat / Responses / Images, Anthropic Messages e catálogo unificado; Raccoon, Loomy, Antigravity, ModelScope, WorkBuddy e Doubao Work geram imagens, e Raccoon, Loomy, Antigravity, ModelScope e WorkBuddy também editam imagens de referência. Ambos os recursos estão disponíveis como ferramentas do assistente de IA
+- 🔌 **APIs de modelos unificadas** — OpenAI Chat / Responses / Images, Anthropic Messages e catálogo unificado; Raccoon, Loomy, ModelScope, WorkBuddy e Doubao Work geram imagens, e Raccoon, Loomy, ModelScope e WorkBuddy também editam imagens de referência. Ambos os recursos estão disponíveis como ferramentas do assistente de IA
 - 🧭 **Roteamento de IA** — modelos, prioridade de contas, balanceamento, afinidade de sessão e failover
 - 🤖 **Gerenciamento de clientes Agent** — vários perfis, importação de configurações, prévia de gravação e alternância de serviços
-- 🧩 **Extensões por plugins** — provedores adicionais instalados e atualizados separadamente; provedores personalizados dispensam plugins
+- 🧩 **Extensões por plugins** — provedores adicionais são instalados e atualizados separadamente, sem misturar regiões ou cotas. Os antigos pacotes básicos agora incluem conversa, login oficial, renovação gerenciada e benefícios do CodeArts; conversa, continuação de ferramentas, entrada de imagens e vínculo local autorizado do CatPaw; conversa, respostas assíncronas, upload/geração de imagens, login, importação local, check-in e recompensas do Doubao Work; e tarefas de conversa, ferramentas, login e check-in diário separados para MonkeyCode China/Internacional. Tarefas MonkeyCode e leitura de credenciais locais exigem autorização explícita. O login gerenciado do Kiro e a renovação do Cline Free após registro explícito continuam disponíveis. Essas implementações ainda não foram validadas com contas reais.
+- 🧰 **Emulação de ferramentas web** — a camada comum do gateway converte ferramentas, histórico e resultados para modelos declarados de Zhipu Qingyan, DeepSeek Web e Tabbit. Ativada por padrão e pode ser desligada. Não é suporte web nativo e ainda não foi validada com contas reais.
 - 🛡️ **Proxies de saída** — saídas do pool de proxies para contas e tarefas de atualização
 - 🔑 **Segurança do gateway** — chaves com escopo, verificação humana no painel e recusa de modelos sem chave configurada
 - 📊 **Relatórios** — volume, sucesso, tokens, acerto de cache e mapa de calor de 365 dias
@@ -34,20 +35,29 @@ O Agent2API é um **gateway de roteamento de IA com gerenciamento de clientes Ag
 
 ## ❤️ Patrocinadores
 
-<a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><img src="../assets/sponsor-proxylane.png" alt="ProxyLane (patrocinador)" width="100%" /></a>
+Agradecemos à Beichen API, à IPWO e à ProxyLane por patrocinarem este projeto.
 
 <table>
-
 <tr>
-<td width="240"><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/proxylane-logo-for-dark-bg.png" /><img src="../assets/proxylane-logo-for-light-bg.png" alt="ProxyLane" width="220" /></picture></a></td>
-<td>A <a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme">ProxyLane</a> patrocina este projeto! A ProxyLane oferece proxies de IP residencial estático nativos para contas de IA (Static Residential ISP): os IPs vêm de operadoras de banda larga residenciais reais, com pontuação de fraude baixa no Scamalytics, cada IP é dedicado a você, com tráfego ilimitado, a partir de $3.90. Adicione uma saída por conta na página "Proxy de rede". Use o código <code>AGENT2API25</code> para 25% de desconto na primeira compra.</td>
+<td width="180" align="center"><a href="https://beichenapi.com/register?aff=QWJJYF7PT8SY"><img src="../desktop-tauri/ui/assets/providers/beichen.png" alt="Beichen API" width="64" /><br /><strong>Beichen API</strong></a></td>
+<td><strong>Uma API para vários modelos de referência.</strong><br />A Beichen oferece uma API de IA intermediária compatível com OpenAI, com respostas em streaming e suporte à conexão de modelos de raciocínio prolongado. Selecione o primeiro cartão em Adicionar conta → Modelos de API no Agent2API e informe sua API Key junto ao endereço preenchido automaticamente.<br /><br /><a href="https://beichenapi.com/register?aff=QWJJYF7PT8SY"><strong>Cadastrar / Obter API Key ↗</strong></a></td>
 </tr>
-
+<tr>
+<td width="180" align="center"><a href="https://www.ipwo.net/?code=LQW28BAYK"><img src="../desktop-tauri/ui/assets/sponsors/ipwo.png" alt="IPWO" width="140" /><br /><strong>IPs residenciais IPWO</strong></a></td>
+<td><strong>Planos de proxies residenciais dinâmicos, estáticos e ilimitados.</strong><br />A IPWO oferece IPs residenciais em várias regiões, com seleção por país e cidade e suporte a HTTP(S) / SOCKS5. Adicione o endereço recebido na página "Proxy de rede" do Agent2API para usar com contas e rotas de serviço.<br /><br /><a href="https://www.ipwo.net/?code=LQW28BAYK"><strong>Ver planos / Obter IPs residenciais ↗</strong></a></td>
+</tr>
+<tr>
+<td width="180" align="center"><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/proxylane-logo-for-dark-bg.png" /><img src="../assets/proxylane-logo-for-light-bg.png" alt="ProxyLane" width="140" /></picture><br /><strong>ProxyLane IP Estático</strong></a></td>
+<td><strong>Proxies residenciais estáticos ISP dedicados para contas de IA.</strong><br />Os IPs vêm de operadoras de banda larga residenciais reais, com pontuação de fraude baixa no Scamalytics; cada IP é dedicado a você com tráfego ilimitado, a partir de $3.90. Adicione uma saída por conta na página "Proxy de rede" do Agent2API e use o código <code>AGENT2API25</code> para 25% de desconto na primeira compra.<br /><br /><a href="https://proxylane.dev/zh-cn/isp-proxies?utm_source=agent2api&utm_medium=partnership&utm_campaign=agent2api_202610&utm_content=github_readme"><strong>Ver planos / Obter IPs estáticos ↗</strong></a></td>
+</tr>
 </table>
 
 ## 💬 Comunidade e suporte
 
-- **Grupos do QQ**: grupos de chat do Agent2API — **os grupos 1 (`1127656296`) e 2 (`1130894674`) estão quase lotados, entre no grupo 3 (`1108276647`)**; pesquise o número no QQ para entrar.
+- **Grupos do QQ**: grupos de chat do Agent2API; pesquise o número do grupo no QQ para entrar.
+  - Grupo 1: `1127656296`
+  - Grupo 2: `1130894674`
+  - Grupo 3: `1108276647`
 - **Grupo do Telegram**: <https://t.me/+9gM8YPvgRL02NGRl>
 - **💖 Doação**: se o Agent2API ajuda você, fique à vontade para [pagar um café ao autor](./SPONSOR.md); doações são voluntárias e não desbloqueiam nada.
 - **🤝 Patrocínio / negócios**: quer patrocinar o projeto ou divulgar seu produto aqui? Envie um e-mail para [541675139@qq.com](mailto:541675139@qq.com).
@@ -87,19 +97,75 @@ Em qualquer forma, abra o painel depois (`http://127.0.0.1:3065/`; use o IP do h
 
 **Celular**: abra `http://<IP do gateway>:3065/m` no navegador (dá para "Adicionar à tela inicial" e virar um PWA em tela cheia). Para um ícone próprio, instale o `Agent2API-<versão>.apk` (Android) ou `Agent2API-<versão>.ipa` (iOS, não assinado — reassine você mesmo) do Release. Detalhes: [Instalação e implantação → Celular](install.pt-BR.md#celular).
 
-## 📸 Capturas de tela
+## 📸 Guia visual e capturas de tela
 
-### Contas
+> Siga estes 6 passos anotados para sair da primeira abertura até o cliente de IA conectado. Todas as capturas se adaptam automaticamente ao tema claro/escuro do GitHub; o manual completo também está embutido na página **Docs** do app e em [agent2api.dev/docs](https://agent2api.dev/docs).
 
-![Página de contas: fila global, cooldown de limite por modelo, validade e saldo](../assets/screenshots/accounts.png)
+### 1. Instalar plugins
 
-Adicionar conta:
+Abra **Plugins**, navegue por categoria, pesquise o serviço desejado e clique em **Install**:
 
-![Adicionar conta: escolha o provedor e a versão, depois faça login pela web](../assets/screenshots/add-account.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/plugins-catalog-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/plugins-catalog-light.webp" alt="Catálogo de plugins: filtrar por categoria, pesquisar e instalar com um clique" />
+</picture>
 
-### Gerenciamento de modelos
+### 2. Adicionar e gerenciar contas
 
-![Gerenciamento de modelos: catálogo por provedor com taxa, contexto e mapeamentos](../assets/screenshots/models.png)
+Clique em **Add account** para fazer login via plugin ou escolher um modelo de API / provedor personalizado:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/accounts-add-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/accounts-add-light.webp" alt="Adicionar conta: alternar entre plugins, modelos de API e provedores personalizados" />
+</picture>
+
+Gerencie o pool de contas, vincule proxies de saída independentes, ative/desative contas e acompanhe os saldos:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/accounts-list-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/accounts-list-light.webp" alt="Gerenciamento de contas: proxy por conta, cooldown 429, validade e saldo" />
+</picture>
+
+### 3. Buscar e configurar modelos
+
+Filtre por provedor, atualize o catálogo upstream, controle a exposição dos modelos e defina aliases externos:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/models-list-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/models-list-light.webp" alt="Gerenciamento de modelos: filtrar por provedor, atualizar catálogo, ativar e mapear aliases" />
+</picture>
+
+### 4. Roteamento e grupos de modelos
+
+Crie grupos virtuais, arraste cartões para definir a prioridade e failover, configure sessões fixas e valide tudo no **Request Replay**:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/routing-config-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/routing-config-light.webp" alt="Configuração de roteamento: grupos virtuais, prioridade por arraste e sessão fixa" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/routing-replay-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/routing-replay-light.webp" alt="Request Replay: verificar regras aplicadas, failover 429 e conta final" />
+</picture>
+
+### 5. Criar chaves de API do gateway
+
+Emita chaves dedicadas por cliente ou equipe com escopo de provedores/modelos, concorrência e limites de tokens ou requisições:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/keys-create-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/keys-create-light.webp" alt="Configuração de Gateway API Key: escopo de provedores/modelos e limites de uso" />
+</picture>
+
+### 6. Conexão em um clique para clientes Agent
+
+Selecione um cliente local detectado (Claude Code, Codex, OpenCode, VS Code Copilot etc.), vincule uma Gateway Key, escolha os modelos e visualize o diff antes de aplicar:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/en/clients-agent-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/en/clients-agent-light.webp" alt="Configuração de Agent: detecção automática, vínculo de Gateway Key e aplicação com backup" />
+</picture>
 
 ### Relatório
 

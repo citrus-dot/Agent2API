@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "revision": "1b66fe64f16c914b",
+  "updatedAt": "2026-12-08T02:37:37.393Z",
+  "defaultLocale": "en",
+  "legacyPluginTabMap": {
+    "overview": "plugin-overview",
+    "provider": "plugin-provider",
+    "task": "plugin-task",
+    "collector": "plugin-collector",
+    "publish": "plugin-publish"
+  },
+  "locales": {
+    "zh-CN": {
+      "revision": "7afecde99d6cfdab",
+      "bytes": 112264,
+      "updatedAt": "2026-12-08T02:37:37.393Z"
+    },
+    "en": {
+      "revision": "6524101db4e3c996",
+      "bytes": 103427,
+      "updatedAt": "2026-12-08T02:37:37.393Z"
+    }
+  }
+}

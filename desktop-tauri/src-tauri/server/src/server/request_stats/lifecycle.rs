@@ -1,8 +1,8 @@
 use rusqlite::{params, Connection};
 
-use super::clock::{date_key, day_of, now_ms};
+use super::clock::{date_key, day_of};
 use super::record::{DailyEntry, RequestEntry};
-use super::{daily, fold_into_daily, sql, RequestStats};
+use super::{daily, fold_into_daily, sql, RequestStats, RunningProgress};
 
 pub(super) fn add_to_daily(conn: &Connection, entry: &RequestEntry) -> rusqlite::Result<()> {
     if entry.is_test || entry.status == 0 { return Ok(()); }
@@ -13,11 +13,11 @@ pub(super) fn add_to_daily(conn: &Connection, entry: &RequestEntry) -> rusqlite:
 }
 
 /// 收尾与日报在同一个事务里完成；重复收尾不能把同一请求再累计一次。
-pub(super) fn finish_stale(conn: &Connection, cutoff: i64, now: i64) -> rusqlite::Result<()> {
+pub(super) fn finish_stale(conn: &Connection, cutoff: i64, now: i64) -> rusqlite::Result<Vec<RequestEntry>> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM requests WHERE status = 0 AND ts < ?1)", params![cutoff], |row| row.get(0),
     )?;
-    if !exists { return Ok(()); }
+    if !exists { return Ok(Vec::new()); }
     super::source_backfill::backfill_sources(conn)?;
     let mut entries = {
         let mut stmt = conn.prepare(&format!(
@@ -34,20 +34,28 @@ pub(super) fn finish_stale(conn: &Connection, cutoff: i64, now: i64) -> rusqlite
         entry.prompt_tokens = 0;
         entry.completion_tokens = 0;
         entry.cache_read_tokens = 0;
+        entry.cache_creation_tokens = 0;
+        entry.cache_creation_1h_tokens = 0;
         entry.credit = None;
+        entry.cost_usd = None;
         add_to_daily(conn, entry)?;
     }
-    Ok(())
+    Ok(entries)
 }
 
 impl RequestStats {
-    pub fn finalize_interrupted(&self, id: &str, error: &str) {
+    pub fn finalize_interrupted(&self, id: &str, error: &str, progress: &RunningProgress, finished_at: i64) {
         let id = id.trim();
         if id.is_empty() { return; }
+        let had_running = self.take_logged_running(id);
+        if !self.retention().request_log_enabled && !had_running {
+            return;
+        }
         let bounds = self.retention_bounds();
         let guard = self.guard();
-        let _ = self.with_conn_mut(&guard, |conn| {
+        let finished = self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction()?;
+            sql::update_running_progress(&tx, id, progress)?;
             let mut entries = {
                 let mut stmt = tx.prepare(&format!(
                     "SELECT {} FROM requests WHERE id = ?1 AND status = 0", sql::REQUEST_COLUMNS,
@@ -55,7 +63,7 @@ impl RequestStats {
                 let rows = stmt.query_map(params![id], sql::decode_request)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
-            sql::finish_running_request(&tx, id, error, now_ms())?;
+            sql::finish_running_request(&tx, id, error, finished_at)?;
             for entry in &mut entries {
                 entry.status = 408;
                 entry.error = Some(error.to_string());
@@ -63,11 +71,19 @@ impl RequestStats {
                 entry.prompt_tokens = 0;
                 entry.completion_tokens = 0;
                 entry.cache_read_tokens = 0;
+                entry.cache_creation_tokens = 0;
+                entry.cache_creation_1h_tokens = 0;
                 entry.credit = None;
+                entry.cost_usd = None;
                 add_to_daily(&tx, entry)?;
             }
             daily::delete_daily_before(&tx, &bounds.daily_key)?;
-            tx.commit()
+            tx.commit()?;
+            Ok(entries)
         });
+        if let Some(entries) = finished {
+            self.origin_daily_cache.note_recorded_many(&entries);
+            crate::server::core::panel_events::notify_requests();
+        }
     }
 }

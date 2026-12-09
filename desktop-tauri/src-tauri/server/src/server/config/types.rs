@@ -48,6 +48,12 @@ pub const KEY_REQUEST_RETENTION_DAYS: &str = "requestLogRetentionDays";
 pub const KEY_DAILY_RETENTION_DAYS: &str = "dailyAggregateRetentionDays";
 pub const KEY_LOG_RETENTION_COUNT: &str = "logRetentionCount";
 pub const KEY_REQUEST_RETENTION_COUNT: &str = "requestLogRetentionCount";
+/// 是否记录逐条请求日志明细（`requests` / `request_raw`）。
+///
+/// 默认开启（兼容旧配置）。关闭后不再写入在途行、终态明细和下游正文，
+/// 显著降低老旧 NAS / 小盘 / 极高并发场景的磁盘写入，同时保留按天聚合报表、
+/// 账号限流计数和网关 Key 用量统计。
+pub const KEY_REQUEST_LOG_ENABLED: &str = "requestLogEnabled";
 
 /// 事件日志的保存目录（config.json 键）。
 ///
@@ -80,14 +86,6 @@ pub const KEY_UPDATE_BETA: &str = "updateBeta";
 /// 多个地址全部尝试；单地址失败不影响其它地址与告警循环。
 pub const KEY_ALERT_WEBHOOK_URLS: &str = "alertWebhookUrls";
 
-/// GitHub 令牌的密文信封（config.json 键，**存的不是明文**）。
-///
-/// 值是 `core::update::token` 用 AES-256-GCM 加密出来的 `enc1:<base64>` 信封，
-/// 明文只进内存、只在拼请求头时用；密钥在库外的密钥文件里（细节见那个
-/// 模块的头注释）。API 只报「有没有、来自哪」，不回显本体。
-/// 环境变量 `GITHUB_TOKEN` 仍是兜底来源（优先级：这个键 > 环境变量）。
-pub const KEY_GITHUB_TOKEN: &str = "githubToken";
-
 /// 调试模式开关（config.json 键）。
 ///
 /// 开启后转发层会把**发给上游的请求头（脱敏）与请求体、上游返回的响应头与
@@ -117,6 +115,11 @@ pub const KEY_SANITIZE_FINGERPRINTS: &str = "sanitizeBlacklistFingerprints";
 /// 转发层逐请求读快照，改完下一个请求立即生效，不重启进程。
 /// 转换实施点见 `core::upstream::payload`（send_body 的角色归一层）。
 pub const KEY_DEVELOPER_ROLE_COMPAT: &str = "developerRoleCompat";
+
+/// 第三方模型回答完自动折叠过程开关，默认关闭。
+/// 仅影响严格识别的 Codex Responses 请求；正常完成的非空回答才补最终阶段。
+/// 报表规则与来源声明不改变此开关的作用范围。
+pub const KEY_THIRD_PARTY_REASONING_COLLAPSE: &str = "thirdPartyReasoningCollapse";
 
 /// **Cline 转发头的逐键覆盖**（config.json 键）。
 ///
@@ -324,7 +327,7 @@ pub struct ProviderPromptPatch {
     pub inline: Option<String>,
 }
 
-/// 系统提示词设置（设置页「通用 → 系统提示词」）。
+/// 系统提示词设置（设置页「网关 → 系统提示词」）。
 ///
 /// 与 `RetrySettings` 同一取舍：几个值总是一起用（转发层逐请求取一次、
 /// 接口一起返回），打包成一个值让调用方一次拿到，不必多次读锁。
@@ -352,6 +355,10 @@ pub struct PromptSettings {
     /// `BTreeMap` 而不是 `HashMap`：界面与接口响应都要有稳定顺序（同一份配置
     /// 每次渲染的行序不同，用户会以为设置被改动过）
     pub providers: BTreeMap<String, ProviderPrompt>,
+    pub rules: Vec<crate::server::core::prompt::rules::CompiledRule>,
+    /// 显式空列表也具有权威性，不能重新启用旧的提供商覆盖。
+    pub rules_configured: bool,
+    pub rules_error: Option<String>,
     /// **网关自带提示词的逐家开关**（`KEY_PROMPT_GATEWAY`）：`false` = 这一家不装，
     /// 不在表里 = 装（默认）。与 `providers` 分开的两点理由见那个键的说明。
     pub gateway: BTreeMap<String, bool>,
@@ -370,6 +377,9 @@ impl Default for PromptSettings {
             source: crate::server::core::prompt::PromptSource::None,
             file_error: None,
             providers: BTreeMap::new(),
+            rules: Vec::new(),
+            rules_configured: false,
+            rules_error: None,
             gateway: BTreeMap::new(),
             gateway_text: BTreeMap::new(),
         }
@@ -412,6 +422,7 @@ pub const DEFAULT_REQUEST_RETENTION_DAYS: i64 = 99999;
 pub const DEFAULT_DAILY_RETENTION_DAYS: i64 = 99999;
 pub const DEFAULT_LOG_RETENTION_COUNT: i64 = 10_000;
 pub const DEFAULT_REQUEST_RETENTION_COUNT: i64 = 1_000_000;
+pub const DEFAULT_REQUEST_LOG_ENABLED: bool = true;
 pub const RETENTION_MIN_COUNT: i64 = 1;
 pub const RETENTION_MAX_COUNT: i64 = 100_000_000;
 
@@ -446,6 +457,8 @@ pub struct RetentionSettings {
     pub request_count: i64,
     /// 按天聚合保留天数
     pub daily_days: i64,
+    /// 是否记录逐条请求日志明细（默认 true）
+    pub request_log_enabled: bool,
 }
 
 impl Default for RetentionSettings {
@@ -456,6 +469,7 @@ impl Default for RetentionSettings {
             request_days: DEFAULT_REQUEST_RETENTION_DAYS,
             request_count: DEFAULT_REQUEST_RETENTION_COUNT,
             daily_days: DEFAULT_DAILY_RETENTION_DAYS,
+            request_log_enabled: DEFAULT_REQUEST_LOG_ENABLED,
         }
     }
 }
@@ -469,6 +483,7 @@ pub struct RetentionPatch {
     pub request_days: Option<i64>,
     pub request_count: Option<i64>,
     pub daily_days: Option<i64>,
+    pub request_log_enabled: Option<bool>,
 }
 
 // ─── 定时任务设置的键名与边界（config.json 里的字段名**就是契约**）─────
@@ -492,8 +507,10 @@ pub const KEY_LOGS_AUTO_REFRESH: &str = "logsAutoRefresh";
 pub const KEY_REQUESTS_AUTO_REFRESH: &str = "requestsAutoRefresh";
 /// 报表页自动刷新在 `scheduledTasks` 下的子键（同上）
 pub const KEY_REPORT_AUTO_REFRESH: &str = "reportAutoRefresh";
-/// 软件版本检查在 `scheduledTasks` 下的子键（后端定时向 GitHub 查最新发布版本）
+/// 软件版本检查在 `scheduledTasks` 下的子键（后端定时向官网查最新发布版本）
 pub const KEY_UPDATE_CHECK: &str = "updateCheck";
+/// Magpie 插件清单与更新检查在 `scheduledTasks` 下的子键
+pub const KEY_MAGPIE_PLUGIN_CHECK: &str = "magpiePluginCheck";
 
 /// 凭证维护默认间隔（分钟）：与改造前的硬编码 600 秒一致
 pub const DEFAULT_CREDENTIAL_MAINTENANCE_MINUTES: i64 = 10;
@@ -503,23 +520,22 @@ pub const DEFAULT_CREDENTIAL_MAINTENANCE_MINUTES: i64 = 10;
 /// 上游（见 `providers::workbuddy` 的 `refresh_models`），间隔太密等于给上游
 /// 添无谓的负载。一小时的粒度对「模型清单变了没」这个问题足够。
 pub const DEFAULT_MODEL_REFRESH_MINUTES: i64 = 60;
-/// 两个前端自动刷新的默认间隔（秒）：每秒一次。
-///
-/// 比改造前的硬编码 10 秒密得多，这是有意的：两条任务都只在**对应页面可见时**
-/// 才请求（`document.hidden` 与当前页都判过），离开页面就完全静默，所以
-/// 「密」的代价只落在用户正盯着那一页的时候 —— 而那正是他想要实时的时刻。
-/// 两条接口都是本地读写（一条读日志库、一条查统计库），不出网。
-pub const DEFAULT_LOGS_AUTO_REFRESH_SECONDS: i64 = 1;
-pub const DEFAULT_REQUESTS_AUTO_REFRESH_SECONDS: i64 = 1;
+/// 两个前端自动刷新的默认间隔（秒）：放缓为 5 秒作为兜底/节流节拍；
+/// 日志与请求日志页优先由增量事件驱动按需刷新，空闲期不再每秒轮询数据库。
+pub const DEFAULT_LOGS_AUTO_REFRESH_SECONDS: i64 = 5;
+pub const DEFAULT_REQUESTS_AUTO_REFRESH_SECONDS: i64 = 5;
 pub const DEFAULT_REPORT_AUTO_REFRESH_SECONDS: i64 = 1;
 /// 软件版本检查默认间隔（分钟）：每 20 分钟查一次 GitHub 最新发布。
 ///
-/// 20 分钟 = 3 次/小时，相对匿名限额（60 次/小时，且**按出口 IP 计** —— 同一
-/// 出口下的其它程序共用这份额度）留足余量，又能让新版本的提示在一刻钟量级内
-/// 出现。**这个默认值只影响「没配过间隔」的情形**：已经保存过
+/// 默认软件更新自动检查间隔（分钟）：4 小时。
+///
+/// 更新策略与发布列表改为优先走静态 CDN 后仍保留 4 小时默认轮询（可通过设置界面调整），
+/// 在兼顾版本提示及时性的同时避免频繁后台唤醒与流量消耗。**这个默认值只影响「没配过间隔」的情形**：已经保存过
 /// `scheduledTasks.updateCheck.interval` 的配置按原值跑（`interval_field`
 /// 只在键缺失或越界时才回落到默认），所以调整它不会改写老用户的设置。
-pub const DEFAULT_UPDATE_CHECK_MINUTES: i64 = 20;
+pub const DEFAULT_UPDATE_CHECK_MINUTES: i64 = 240;
+/// Magpie 插件清单与更新检查默认间隔（分钟）：6 小时。
+pub const DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES: i64 = 360;
 
 /// 间隔型任务的取值范围。上下限分两套（分钟 / 秒），因为两类任务的合理区间
 /// 差着量级：后端维护任务按分钟（1 分钟～1 天），前端刷新按秒（1 秒～10 分钟）。
@@ -555,6 +571,7 @@ pub struct ScheduledSettings {
     pub requests_auto_refresh: IntervalTask,
     pub report_auto_refresh: IntervalTask,
     pub update_check: IntervalTask,
+    pub magpie_plugin_check: IntervalTask,
 }
 
 impl Default for ScheduledSettings {
@@ -583,6 +600,10 @@ impl Default for ScheduledSettings {
             update_check: IntervalTask {
                 enabled: true,
                 interval: DEFAULT_UPDATE_CHECK_MINUTES,
+            },
+            magpie_plugin_check: IntervalTask {
+                enabled: true,
+                interval: DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES,
             },
         }
     }
@@ -640,11 +661,11 @@ pub const KEY_RETRY_INTERVAL_SECONDS: &str = "retryIntervalSeconds";
 
 /// 同一账号的原地重发次数默认值：失败后再试 3 次（连同首发共 4 次发送）
 pub const DEFAULT_RETRY_COUNT: i64 = 3;
-/// 换账号的次数默认值：失败后最多换 5 个账号。
+/// 换账号的次数默认值：失败后最多换 32 个账号（账号多的部署最高可调到 100）。
 ///
 /// 比原地重发那档更宽是刻意的：换号的成本主要在「等到下一个可用账号」，
 /// 而一个账号失败往往说明它这份额度确实不通，多换几个比快速失败更符合预期。
-pub const DEFAULT_RETRY_SWITCH_COUNT: i64 = 5;
+pub const DEFAULT_RETRY_SWITCH_COUNT: i64 = 32;
 /// 重试间隔默认值：5 秒
 pub const DEFAULT_RETRY_INTERVAL_SECONDS: i64 = 5;
 
@@ -673,6 +694,8 @@ pub const RETRY_MAX_NO_RETRY_CODES: usize = 50;
 /// 该档（不重发 / 不换号），间隔 0 = 立即重发。
 pub const RETRY_MIN_COUNT: i64 = 0;
 pub const RETRY_MAX_COUNT: i64 = 10;
+/// 「换账号次数」的上界：与转发层 `MAX_ROUTE_ATTEMPTS`（100）对齐。
+pub const RETRY_MAX_SWITCH_COUNT: i64 = 100;
 pub const RETRY_MIN_INTERVAL_SECONDS: i64 = 0;
 pub const RETRY_MAX_INTERVAL_SECONDS: i64 = 300;
 
@@ -774,6 +797,14 @@ pub const DEFAULT_TIMEOUT_BODY_SECONDS: i64 = 300;
 /// 想禁用某一阶段保护的人其实要的是把它调大到上限）。
 pub const TIMEOUT_MIN_SECONDS: i64 = 1;
 pub const TIMEOUT_MAX_SECONDS: i64 = 3600;
+
+/// 下游流式连接心跳保活开关（SSE / WebSocket；默认开）。
+pub const KEY_STREAM_KEEPALIVE_ENABLED: &str = "streamKeepaliveEnabled";
+/// 心跳间隔秒数（默认 15，合法 1~300）。
+pub const KEY_STREAM_KEEPALIVE_SECONDS: &str = "streamKeepaliveSeconds";
+pub const DEFAULT_STREAM_KEEPALIVE_SECONDS: i64 = 15;
+pub const MIN_STREAM_KEEPALIVE_SECONDS: i64 = 1;
+pub const MAX_STREAM_KEEPALIVE_SECONDS: i64 = 300;
 
 /// 上游请求超时（设置页「通用 → 请求超时」区域）。
 ///
@@ -1090,6 +1121,11 @@ pub const KEY_ROUTING_STRATEGY: &str = "routingStrategy";
 ///   - `Turn`：只在单条请求内不换号（与转发既有行为一致，跨请求不粘）；
 ///   - `Off`：每条请求独立选。
 pub const KEY_ROUTING_STICKY: &str = "routingSticky";
+/// 生效优先级：会话粘滞与消耗顺序冲突时谁先生效（`routingPriority`）。
+///
+///   - `Sticky`（默认）：会话粘滞 > 消耗顺序（同一会话继续留在原账号）；
+///   - `Consumption`：消耗顺序 > 会话粘滞（队列首位变化时立即切到新首位）。
+pub const KEY_ROUTING_PRIORITY: &str = "routingPriority";
 /// 失败退避：转发失败的账号休息一会儿再回来（`routingFailoverBackoff`，默认开）
 pub const KEY_ROUTING_FAILOVER_BACKOFF: &str = "routingFailoverBackoff";
 /// 限流垫底（Sink）：还有额度时被 429 的账号排到队尾，**30 分钟后自动回到队列**，
@@ -1123,6 +1159,9 @@ pub const STICKY_OFF: &str = "off";
 pub const STICKY_TURN: &str = "turn";
 pub const STICKY_SESSION: &str = "session";
 pub const STICKY_AUTO: &str = "auto";
+
+pub const ROUTING_PRIORITY_STICKY: &str = "sticky";
+pub const ROUTING_PRIORITY_CONSUMPTION: &str = "consumption";
 
 /// 熔断阈值合法范围：1~20 次
 pub const ROUTING_BREAKER_MIN_THRESHOLD: i64 = 1;
@@ -1208,12 +1247,49 @@ impl StickyMode {
     }
 }
 
+/// 生效优先级档位（`RoutingPriority`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingPriority {
+    Sticky,
+    Consumption,
+}
+
+impl RoutingPriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sticky => ROUTING_PRIORITY_STICKY,
+            Self::Consumption => ROUTING_PRIORITY_CONSUMPTION,
+        }
+    }
+
+    pub fn from_id(value: &str) -> Self {
+        match value {
+            ROUTING_PRIORITY_CONSUMPTION => Self::Consumption,
+            _ => Self::Sticky,
+        }
+    }
+
+    /// 会话粘滞是否高于消耗顺序
+    pub fn sticky_beats_order(&self) -> bool {
+        matches!(self, Self::Sticky)
+    }
+}
+
+/// 独立路由内单个提供商的账号消耗顺序来源（跟随提供商组 / 本路由手动）。
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountOrderMode {
+    FollowGroup,
+    Manual,
+}
+
 /// 账号路由设置（账号页「路由」区域）。转发层逐请求取一次快照
 /// （`Copy`），改完设置下一个请求立即生效 —— 与超时 / 重试同一模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutingSettings {
     pub strategy: RouteStrategy,
     pub sticky: StickyMode,
+    pub priority: RoutingPriority,
     pub failover_backoff: bool,
     pub sink: bool,
     pub breaker_enabled: bool,
@@ -1233,6 +1309,7 @@ impl Default for RoutingSettings {
         Self {
             strategy: RouteStrategy::Order,
             sticky: StickyMode::Auto,
+            priority: RoutingPriority::Sticky,
             failover_backoff: true,
             sink: true,
             breaker_enabled: false,
@@ -1249,6 +1326,7 @@ impl Default for RoutingSettings {
 pub struct RoutingPatch {
     pub strategy: Option<RouteStrategy>,
     pub sticky: Option<StickyMode>,
+    pub priority: Option<RoutingPriority>,
     pub failover_backoff: Option<bool>,
     pub sink: Option<bool>,
     pub breaker_enabled: Option<bool>,

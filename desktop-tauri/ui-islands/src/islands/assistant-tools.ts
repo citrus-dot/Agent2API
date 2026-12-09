@@ -35,7 +35,13 @@ import {
 } from '../../../ui-shared/assistant-account-import-tools'
 import { callJson } from './assistant-api'
 import { checkToolSignal, runToolBatch } from '../../../ui-shared/assistant-tool-execution'
+import { newId } from '../../../ui-shared/ids'
 import { safeText } from '../../../ui-shared/assistant-read-data'
+import {
+  createModelListTool, type AssistantModelRow as ModelRow, type AssistantMappingRow as MappingRow,
+  type AssistantModelView, type ModelProviderRow,
+} from '../../../ui-shared/assistant-read-models'
+import { CAPABILITY_KEYS } from '../../../ui-shared/model-capability'
 
 export type { ModelOption } from './assistant-models'
 
@@ -77,7 +83,14 @@ type Bridge = {
   getModelManage?: () => Promise<unknown>
   getState?: () => Promise<unknown>
   setModelState?: (payload: Record<string, unknown>) => Promise<unknown>
-  addModelMapping?: (alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean) => Promise<unknown>
+  addModelMapping?: (
+    alias: string,
+    target: string,
+    provider: string,
+    reasoning?: string,
+    enabled?: boolean,
+    create?: boolean,
+  ) => Promise<unknown>
   removeModelMapping?: (alias: string, target: string, provider: string) => Promise<unknown>
   setModelCapabilities?: (provider: string, id: string, capabilities: Record<string, unknown>) => Promise<unknown>
   testModel?: (payload: Record<string, unknown>, apiKey: string) => Promise<unknown>
@@ -120,37 +133,7 @@ function errorText(error: unknown): string {
 
 /* ─── 数据形状（只声明用到的字段）── */
 
-type ModelRow = {
-  id?: unknown
-  name?: unknown
-  provider?: unknown
-  providerLabel?: unknown
-  enabled?: unknown
-  aliases?: unknown
-  kind?: unknown
-  supports_image_generation?: unknown
-  supports_image_editing?: unknown
-  /** 生效能力位（`/api/models/manage` 的 capabilities，见 core::providers::catalog::view） */
-  capabilities?: unknown
-}
-type MappingRow = {
-  alias?: unknown
-  target?: unknown
-  provider?: unknown
-  providerLabel?: unknown
-  enabled?: unknown
-  isDefault?: unknown
-  dangling?: unknown
-}
-
-/**
- * 一份与 `/api/models/manage` 同形的视图（内置家来自后端，自定义家由
- * `models-custom-source` 的 `buildView` 现造 —— 那层适配的取舍见其文件头）。
- */
-type ManageViewLike = {
-  models?: ModelRow[]
-  mappings?: MappingRow[]
-}
+type ManageViewLike = Partial<AssistantModelView>
 
 /** 自定义提供商目录里的一条记录（`providers.js` 的 `customList`） */
 type CustomProviderRecord = {
@@ -183,7 +166,7 @@ type CustomSourceModule = {
     id: string,
     alias: string,
     target: string,
-    patch?: { enabled?: boolean; reasoning?: string },
+    patch?: { enabled?: boolean; reasoning?: string; create?: boolean },
   ) => Promise<void>
   /** 删除一条映射（默认绑定不可删 —— 与内置家同口径） */
   removeMapping: (id: string, alias: string, target: string) => Promise<void>
@@ -217,7 +200,7 @@ async function customBinding(
   provider: string,
   alias: string,
   target: string,
-  patch: { enabled?: boolean; reasoning?: string },
+  patch: { enabled?: boolean; reasoning?: string; create?: boolean },
 ): Promise<void> {
   await customWriter().setBinding(provider, alias, target, patch)
 }
@@ -279,13 +262,14 @@ function customView(id: string): ManageViewLike | null {
  * 由模型管理页在前端适配。助手若只读那一条接口，回答「有哪些模型」时会漏掉
  * 用户自建的全部上游，且 `set_model_*` 系列拿不到自定义家的启用状态。
  */
-async function readModels(): Promise<{ models: ModelRow[]; mappings: MappingRow[] }> {
+async function readModels(): Promise<AssistantModelView> {
   const read = bridge().getModelManage
   if (!read) throw new Error(t('当前客户端缺少读取接口：{name}', { name: 'getModelManage' }))
   const data = await read() as ManageViewLike | undefined
   if (!Array.isArray(data?.models) || !Array.isArray(data?.mappings)) throw new Error(t('读取模型清单失败'))
   const models: ModelRow[] = data.models.slice()
   const mappings: MappingRow[] = data.mappings.slice()
+  const providers: ModelProviderRow[] = Array.isArray(data.providers) ? data.providers.slice() : []
   // 自定义家逐个适配后追加。目录缓存缺失（面板形态未注入 / 还没拉到）时
   // 只是少这一块 —— 内置家那部分照常可用，不因此整条工具失败。
   const known = new Set(models.map(row => `${str(row.provider)}\u0001${str(row.id)}`.toLowerCase()))
@@ -294,6 +278,7 @@ async function readModels(): Promise<{ models: ModelRow[]; mappings: MappingRow[
     if (!id) continue
     const view = customView(id)
     if (!view) continue
+    providers.push({ provider: id, providerLabel: str(record.name) || id })
     for (const row of view.models || []) {
       const key = `${id}\u0001${str(row.id)}`.toLowerCase()
       if (known.has(key)) continue
@@ -302,134 +287,12 @@ async function readModels(): Promise<{ models: ModelRow[]; mappings: MappingRow[
     }
     for (const mapping of view.mappings || []) mappings.push(mapping)
   }
-  return { models, mappings }
+  return { models, mappings, providers }
 }
 
-/** 模型行的可读标识（模型名一律带提供商，免得同名映射下说不清是哪一条） */
-function modelLabel(row: ModelRow): string {
-  const provider = str(row.providerLabel) || str(row.provider)
-  return provider ? `${provider} / ${str(row.id)}` : str(row.id)
-}
 /* ─── 模型工具与余额查询 ───────────────────────────────────── */
 
-/** 分页的默认页大小与上限（`list_models` 用；上限防一次把上下文打爆） */
-const PAGE_DEFAULT = 100
-const PAGE_MAX = 500
-
-/** 一页的元信息：总数 / 本页区间 / 是否还有下一页（模型与映射各一份） */
-type PageMeta = {
-  total: number
-  offset: number
-  limit: number
-  returned: number
-  hasMore: boolean
-  /** 下一页的 offset（`hasMore` 为 false 时不出现） */
-  nextOffset?: number
-}
-
-function paginate<T>(rows: T[], offset: number, limit: number): { items: T[]; meta: PageMeta } {
-  const start = Math.max(0, Math.min(offset, rows.length))
-  const items = rows.slice(start, start + limit)
-  const end = start + items.length
-  const hasMore = end < rows.length
-  return {
-    items,
-    meta: {
-      total: rows.length,
-      offset: start,
-      limit,
-      returned: items.length,
-      hasMore,
-      ...(hasMore ? { nextOffset: end } : {}),
-    },
-  }
-}
-
-/** 1 · 获取模型列表（只读，分页） */
-const listModels: AssistantTool = {
-  id: 'list_models',
-  label: t('获取模型列表'),
-  kind: 'read',
-  desc: '分页读取各提供商的模型清单（模型 ID、所属提供商、是否启用、已挂的映射名）以及映射表。**内置家（Agent）与自定义提供商都在结果里**：自定义家的 provider 以 custom- 开头，可用 providerLabel 读它的展示名。回答「有哪些模型」「哪些模型在多家重复」「某个名字挂在哪」这类问题之前先调用它。\n\n结果分页：模型与映射各自一页，响应里带 total / offset / limit / returned / hasMore / nextOffset。hasMore 为 true 时用 nextOffset 作为下一次的 offset 继续取，直到取完；不要只看第一页就下结论。',
-  params: {
-    type: 'object',
-    properties: {
-      provider: { type: 'string', description: '只看某一家（提供商 id，如 codearts / workbuddy / custom-xxxx）；不填 = 全部' },
-      keyword: { type: 'string', description: '按模型 ID 或映射名做子串过滤；不填 = 不过滤' },
-      enabledOnly: { type: 'boolean', description: 'true = 只看已启用的模型' },
-      section: {
-        type: 'string',
-        enum: ['models', 'mappings', 'both'],
-        description: '取哪一段：models = 只要模型行、mappings = 只要映射表、both = 两段都要（默认）。翻页时建议先按段取，免得重复传另一段',
-      },
-      offset: { type: 'number', description: '本页起点（从 0 开始）；翻页时传上一页的 nextOffset' },
-      limit: { type: 'number', description: `每页条数（默认 ${PAGE_DEFAULT}，最多 ${PAGE_MAX}）` },
-    },
-  },
-  run: async args => {
-    const provider = str(args.provider, 64).toLowerCase()
-    const keyword = str(args.keyword, 128).toLowerCase()
-    const enabledOnly = bool(args.enabledOnly) === true
-    const section = str(args.section, 16).toLowerCase() || 'both'
-    if (section !== 'models' && section !== 'mappings' && section !== 'both') {
-      throw new Error(t('section 只能是 models / mappings / both'))
-    }
-    const offset = Math.max(0, Math.round(num(args.offset) ?? 0))
-    const limit = Math.max(1, Math.min(PAGE_MAX, Math.round(num(args.limit) ?? PAGE_DEFAULT)))
-    const data = await readModels()
-    const payload: Record<string, unknown> = {}
-
-    if (section !== 'mappings') {
-      const rows = data.models.filter(row => {
-        if (provider && str(row.provider).toLowerCase() !== provider) return false
-        if (enabledOnly && row.enabled !== true) return false
-        if (keyword) {
-          const hay = [str(row.id), str(row.name), ...(Array.isArray(row.aliases) ? row.aliases.map(item => str(item)) : [])].join(' ').toLowerCase()
-          if (!hay.includes(keyword)) return false
-        }
-        return true
-      })
-      const page = paginate(rows.map(row => ({
-        provider: str(row.provider),
-        providerLabel: str(row.providerLabel) || str(row.provider),
-        id: str(row.id),
-        enabled: row.enabled === true,
-        kind: str(row.kind) || 'chat',
-        supports_image_generation: row.supports_image_generation === true,
-        supports_image_editing: row.supports_image_editing === true,
-        aliases: Array.isArray(row.aliases) ? row.aliases.map(item => str(item)) : [],
-      })), offset, limit)
-      payload.models = { ...page.meta, items: page.items }
-    }
-
-    if (section !== 'models') {
-      // 映射单列一段（含目标不在清单里的「未挂载」条目）：模型行上的 aliases 只
-      // 覆盖挂得上的那些，而「某个名字挂在哪」这类问题要的正是映射表本身。
-      const rows = data.mappings.filter(row => {
-        if (provider && str(row.provider).toLowerCase() !== provider) return false
-        if (enabledOnly && row.enabled !== true) return false
-        if (!keyword) return true
-        return [str(row.alias), str(row.target)].join(' ').toLowerCase().includes(keyword)
-      })
-      const page = paginate(rows.map(row => ({
-        provider: str(row.provider),
-        alias: str(row.alias),
-        target: str(row.target),
-        enabled: row.enabled === true,
-        isDefault: row.isDefault === true,
-        dangling: row.dangling === true,
-      })), offset, limit)
-      payload.mappings = { ...page.meta, items: page.items }
-    }
-
-    const modelsMeta = payload.models as PageMeta | undefined
-    const mappingsMeta = payload.mappings as PageMeta | undefined
-    const summary = modelsMeta
-      ? t('{n} 个模型', { n: modelsMeta.total })
-      : t('{n} 条映射', { n: mappingsMeta?.total ?? 0 })
-    return { text: JSON.stringify(payload), summary }
-  },
-}
+const listModels: AssistantTool = createModelListTool(readModels, t)
 
 const listAccountBalance: AssistantTool = createBalanceTool({
   accounts: async () => {
@@ -511,12 +374,14 @@ const setModelEnabled: AssistantTool = {
 
 /** 4 · 设置模型映射 ID（改动）—— 两类用法的公共入口：
  *   「同名合并」（多家各挂同一个新名字）与「前缀区分」（各家挂各自前缀的名字），
- *   都只是同一批 alias 的两组参数。 */
+ *   并支持启停已有映射及默认无前缀绑定（alias == id）。 */
+const MAPPING_ACTIONS = ['add', 'remove', 'enable', 'disable'] as const
+
 const setModelMapping: AssistantTool = {
   id: 'set_model_mapping',
   label: t('设置模型映射 ID'),
   kind: 'write',
-  desc: '给模型新增或删除映射名（对外名）。同一对外名可以在多个提供商各挂一条：下游用同一个名字请求，网关按账号优先级主备切换；也可以给不同家的同名模型各加前缀（如 ca/claude-sonnet-4.5）来精确指定某一家。一次可以改多条。删掉的映射名只是不再对外可用，不删任何模型。内置家与自定义提供商（custom- 前缀）都支持。',
+  desc: '给模型新增、删除、启用或禁用映射名（对外名）。同一对外名可以在多个提供商各挂一条：下游用同一个名字请求，网关按账号优先级主备切换；也可以给不同家的同名模型各加前缀（如 ca/claude-sonnet-4.5）来精确指定某一家。原始 ID 的默认映射（alias 与 id 相同，list_models 中 isDefault=true）不可删除，需要关闭时请用 action="disable"，重新打开时用 action="enable"；其它已有映射也可用 enable / disable 切换开关。一次可以改多条（可同批新增前缀映射并禁用默认映射）。内置家与自定义提供商（custom- 前缀）都支持。',
   params: {
     type: 'object',
     properties: {
@@ -528,8 +393,12 @@ const setModelMapping: AssistantTool = {
           properties: {
             provider: { type: 'string', description: '提供商 id' },
             id: { type: 'string', description: '上游模型 ID' },
-            alias: { type: 'string', description: '要新增 / 删除的映射名（对外名）' },
-            action: { type: 'string', enum: ['add', 'remove'], description: 'add = 新增映射，remove = 删除映射' },
+            alias: { type: 'string', description: '要新增 / 删除 / 启用 / 禁用的映射名（对外名）；开关默认无前缀映射时填与 id 相同的值' },
+            action: {
+              type: 'string',
+              enum: [...MAPPING_ACTIONS],
+              description: 'add = 新增映射，remove = 删除映射（默认映射不可删），enable = 启用已有映射或默认映射，disable = 禁用已有映射或默认映射',
+            },
           },
           required: ['provider', 'id', 'alias', 'action'],
         },
@@ -539,23 +408,41 @@ const setModelMapping: AssistantTool = {
   },
   plan: args => {
     const items = list(args.items)
-    const adds = items.filter(item => str(item.action) !== 'remove').length
-    const removes = items.length - adds
+    let adds = 0
+    let removes = 0
+    let enables = 0
+    let disables = 0
+    for (const item of items) {
+      const action = str(item.action)
+      if (action === 'add') adds += 1
+      else if (action === 'remove') removes += 1
+      else if (action === 'enable') enables += 1
+      else if (action === 'disable') disables += 1
+    }
     const parts: string[] = []
     if (adds) parts.push(t('新增 {n} 条', { n: adds }))
     if (removes) parts.push(t('删除 {n} 条', { n: removes }))
+    if (enables) parts.push(t('启用 {n} 条', { n: enables }))
+    if (disables) parts.push(t('禁用 {n} 条', { n: disables }))
+    const actionLabel = (action: string) => {
+      if (action === 'add') return t('新增')
+      if (action === 'remove') return t('删除')
+      if (action === 'enable') return t('启用')
+      if (action === 'disable') return t('禁用')
+      return action || '—'
+    }
     return {
-      lead: t('将改动 {n} 条映射（{parts}）：', { n: items.length, parts: parts.join('、') }),
+      lead: t('将改动 {n} 条映射（{parts}）：', { n: items.length, parts: parts.join('、') || '—' }),
       table: {
         head: [t('提供商'), t('上游模型'), t('操作'), t('映射名')],
         rows: items.map(item => [
           str(item.provider),
           str(item.id),
-          str(item.action) === 'remove' ? t('删除') : t('新增'),
+          actionLabel(str(item.action)),
           str(item.alias),
         ]),
       },
-      note: t('只改映射名，不动上游模型 ID；映射立即生效（新对话即可用）。'),
+      note: t('只改映射配置与启停状态，不动上游模型 ID；映射立即生效（新对话即可用）。'),
     }
   },
   run: async (args, context) => {
@@ -565,7 +452,19 @@ const setModelMapping: AssistantTool = {
       const id = str(item.id)
       const alias = str(item.alias, 128)
       const action = str(item.action)
-      if (!provider || !id || !alias || !['add', 'remove'].includes(action)) throw new Error(t('参数不完整（需要 provider / id / alias / action）'))
+      if (!provider || !id || !alias || !(MAPPING_ACTIONS as readonly string[]).includes(action)) {
+        throw new Error(t('参数不完整（需要 provider / id / alias / action）'))
+      }
+      if (action === 'enable' || action === 'disable') {
+        const enabled = action === 'enable'
+        if (isCustomProvider(provider)) {
+          await customBinding(provider, alias, id, { enabled, create: false })
+        } else {
+          if (!api.addModelMapping) throw new Error(t('当前客户端缺少读取接口：{name}', { name: 'addModelMapping' }))
+          await api.addModelMapping(alias, id, provider, undefined, enabled, false)
+        }
+        return `${enabled ? '启用' : '禁用'} ${alias} → ${provider}/${id}`
+      }
       if (isCustomProvider(provider)) {
         if (action === 'remove') await customWriter().removeMapping(provider, alias, id)
         else await customBinding(provider, alias, id, { enabled: true })
@@ -584,7 +483,6 @@ const setModelMapping: AssistantTool = {
 }
 
 /** 5 · 修改模型能力（改动） */
-const CAPABILITY_KEYS = ['maxInputTokens', 'maxOutputTokens', 'supportsToolCall', 'supportsImages', 'supportsVideo', 'supportsReasoning'] as const
 const CAPABILITY_LABELS: Record<string, string> = {
   maxInputTokens: t('上下文窗口'),
   maxOutputTokens: t('最大输出 Token'),
@@ -702,7 +600,7 @@ const testModel: AssistantTool = {
     const api = bridge()
     if (!api.testModel) throw new Error(t('当前客户端缺少读取接口：{name}', { name: 'testModel' }))
     if (!context?.apiKey) throw new Error(t('请先选择一把 API Key'))
-    const testId = crypto.randomUUID()
+    const testId = newId()
     const payload: Record<string, unknown> = { provider: str(args.provider), model: str(args.id), test_id: testId }
     const prompt = str(args.prompt, 4000)
     if (prompt) payload.prompt = prompt
@@ -773,10 +671,10 @@ export function toolsPayload(enabled: Record<string, boolean>): Array<Record<str
 export const TOOL_META: Array<{ id: string; label: string; desc: string; tag?: 'danger' | 'cost' }> = [
   ...ASSISTANT_READ_META,
   ...ASSISTANT_IMAGE_META,
-  { id: 'list_models', label: t('获取模型列表'), desc: t('读各提供商的模型清单、映射名与启用状态。') },
+  { id: 'list_models', label: t('获取模型列表'), desc: t('按提供商名称查询模型、能力、来源与映射，支持自定义提供商。') },
   { id: 'list_account_balance', label: t('查询账号余额'), desc: t('读各账号的额度 / 剩余用量。') },
   { id: 'set_model_enabled', label: t('启用 / 禁用模型'), desc: t('开关模型的对外可用性，不改其它属性。') },
-  { id: 'set_model_mapping', label: t('设置模型映射 ID'), desc: t('新增 / 删除映射名，支持批量加前缀与同名合并到多家。') },
+  { id: 'set_model_mapping', label: t('设置模型映射 ID'), desc: t('新增 / 删除 / 启停映射名，支持批量加前缀、关闭默认映射与同名合并到多家。') },
   { id: 'set_model_capability', label: t('修改模型能力'), desc: t('改上下文窗口 / 最大输出 Token / 工具调用等能力位。') },
   { id: 'test_model', label: t('发起模型测试'), desc: t('对指定模型发一次真实请求，回报连通性与耗时。'), tag: 'cost' },
   { id: 'set_provider_order', label: t('调整提供商顺位'), desc: t('改某一家的整组顺位（先试哪一家）。') },

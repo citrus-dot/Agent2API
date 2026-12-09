@@ -33,6 +33,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use axum::http::HeaderMap;
+use serde_json::Value;
+
+use crate::server::config::error_policy::{CooldownScope, ErrorRule};
+use crate::server::core::routing::{account_id, provider_of, CooldownKeys};
 
 /// 失败退避的起步时长（15 分钟）与上限（1 小时）。
 pub(super) const BACKOFF_BASE_MS: i64 = 15 * 60 * 1000;
@@ -88,8 +92,13 @@ pub(super) struct RouteState {
     sticky: super::route_sticky::StickySessions,
     /// 失败退避：账号 id → 休息记录
     backoff: Mutex<HashMap<String, BackoffEntry>>,
-    /// 限流垫底：账号 id → 沉底时刻（还有额度时被 429 的；超 [`SINK_TTL_MS`] 自动失效）
+    /// 限流垫底：账号 id → 沉底截止时刻（还有额度时被 429 的）
     sink: Mutex<HashMap<String, i64>>,
+    /// 规则显式「将优先级调到最低」：账号级 / 模型级 / 提供商级，以及连续触发次数记录
+    deprioritized_accounts: Mutex<HashMap<String, i64>>,
+    deprioritized_models: Mutex<HashMap<(String, String), i64>>,
+    deprioritized_providers: Mutex<HashMap<String, i64>>,
+    deprioritized_strikes: Mutex<HashMap<String, (i64, u64)>>,
     /// 熔断：账号 id → 状态
     breaker: Mutex<HashMap<String, BreakerEntry>>,
 }
@@ -191,7 +200,7 @@ impl RouteState {
     ///
     /// **端点无关**：同一套标识在不同协议端点上语义相同，按路径收窄反而会在
     /// 客户端换端点时丢掉同一个会话（上游的内容哈希同样是端点无关的）。
-    fn explicit_conversation_id(headers: &HeaderMap, body: &serde_json::Value) -> Option<String> {
+    pub(crate) fn explicit_conversation_id(headers: &HeaderMap, body: &serde_json::Value) -> Option<String> {
         // ① AxonHub 的**会话级**头。⚠️ 别换成 `AH-Trace-Id`：那个的粒度是
         // 「单条用户消息 + 它触发的所有请求」（AxonHub 的层级是 Thread → Trace
         // → Request），一个客户端每轮都会给它一个新值，拿它当会话键会让粘性
@@ -335,6 +344,10 @@ impl RouteState {
         self.sticky.bind(key, model, account_id, source, now, ttl_ms, generation);
     }
 
+    pub(super) fn sticky_forget(&self, key: &str, model: &str, candidate: &str, generation: u64) {
+        self.sticky.forget(key, model, candidate, generation);
+    }
+
     pub(super) fn sticky_list(&self, model: Option<&str>, now: i64) -> Vec<serde_json::Value> {
         let (profiles, base) = crate::server::config::routing_snapshot();
         self.sticky.list(model, now, |name| profiles.settings_for(name, base).sticky.ttl_ms().unwrap_or(0))
@@ -423,19 +436,20 @@ impl RouteState {
         counters
     }
 
-    /// 记一笔失败退避（连续失败翻倍，上限 1 小时），返回休息截止时刻。
+    /// 记一笔失败退避，按当前规则翻倍并封顶。
     pub(super) fn backoff_mark(&self, account_id: &str, now: i64) -> i64 {
-        let Ok(mut table) = self.backoff.lock() else {
-            return 0;
-        };
-        let entry = table.entry(account_id.to_string()).or_insert(BackoffEntry {
-            until: 0,
-            strikes: 0,
-        });
+        let settings = crate::server::config::error_policy::snapshot();
+        if !settings.settings.backoff { return 0; }
+        self.backoff_mark_for(account_id, now, settings.settings.backoff_seconds, settings.settings.backoff_cap_seconds)
+    }
+
+    pub(super) fn backoff_mark_for(&self, account_id: &str, now: i64, seconds: u64, cap: u64) -> i64 {
+        let Ok(mut table) = self.backoff.lock() else { return 0; };
+        let entry = table.entry(account_id.to_string()).or_insert(BackoffEntry { until: 0, strikes: 0 });
         entry.strikes = entry.strikes.saturating_add(1);
-        let factor = 1i64 << entry.strikes.saturating_sub(1).min(3); // 1x / 2x / 4x / 8x
-        let wait = (BACKOFF_BASE_MS * factor).min(BACKOFF_MAX_MS);
-        entry.until = now + wait;
+        let factor = 1u64 << entry.strikes.saturating_sub(1).min(30);
+        let wait = seconds.saturating_mul(1000).saturating_mul(factor).min(cap.saturating_mul(1000));
+        entry.until = now.saturating_add(wait.min(i64::MAX as u64) as i64);
         entry.until
     }
 
@@ -448,8 +462,12 @@ impl RouteState {
 
     /// 记一笔垫底（还有额度时被 429 的账号）。
     pub(super) fn sink_mark(&self, account_id: &str, now: i64) {
+        self.sink_mark_for(account_id, now, crate::server::config::error_policy::snapshot().settings.sink_seconds);
+    }
+
+    pub(super) fn sink_mark_for(&self, account_id: &str, now: i64, seconds: u64) {
         if let Ok(mut table) = self.sink.lock() {
-            table.insert(account_id.to_string(), now);
+            table.insert(account_id.to_string(), now.saturating_add(seconds.saturating_mul(1000).min(i64::MAX as u64) as i64));
         }
     }
 
@@ -458,6 +476,152 @@ impl RouteState {
         if let Ok(mut table) = self.sink.lock() {
             table.remove(account_id);
         }
+        if let Ok(mut table) = self.deprioritized_accounts.lock() {
+            table.remove(account_id);
+        }
+        if let Ok(mut table) = self.deprioritized_strikes.lock() {
+            table.remove(&format!("a:{account_id}"));
+        }
+    }
+
+    /// 规则选择「将优先级调到最低」：按作用范围写入最低优先级窗口，支持连续失败翻倍延长；
+    /// 该状态不阻塞选路，只在还有其他可用候选时排到最后，成功转发一次或到点自动恢复。
+    pub(super) fn deprioritize_mark_scoped(
+        &self,
+        account_id: &str,
+        provider: &str,
+        model: &str,
+        scope: CooldownScope,
+        rule: &ErrorRule,
+        now: i64,
+    ) -> i64 {
+        let strike_key = match scope {
+            CooldownScope::Provider => format!("p:{provider}"),
+            CooldownScope::Model if !model.is_empty() => format!("m:{account_id}:{model}"),
+            _ => format!("a:{account_id}"),
+        };
+        let strikes = if let Ok(mut table) = self.deprioritized_strikes.lock() {
+            table.retain(|_, (until, _)| until.saturating_add(1_800_000) > now);
+            let prev = table.get(&strike_key).copied().unwrap_or((0, 0));
+            let next = if now.saturating_sub(prev.0) <= 1_800_000 {
+                prev.1.saturating_add(1)
+            } else {
+                1
+            };
+            let delay = if rule.exponential {
+                rule.fallback_seconds
+                    .saturating_mul(1u64 << next.saturating_sub(1).min(30))
+                    .min(rule.fallback_cap_seconds)
+            } else {
+                rule.fallback_seconds
+            };
+            let until = now.saturating_add(delay.saturating_mul(1000).min(i64::MAX as u64) as i64);
+            table.insert(strike_key, (until, next));
+            until
+        } else {
+            now.saturating_add(rule.fallback_seconds.saturating_mul(1000).min(i64::MAX as u64) as i64)
+        };
+        match scope {
+            CooldownScope::Provider if !provider.is_empty() => {
+                if let Ok(mut table) = self.deprioritized_providers.lock() {
+                    table.retain(|_, until| *until > now);
+                    table.insert(provider.to_string(), strikes);
+                }
+            }
+            CooldownScope::Model if !model.is_empty() && !account_id.is_empty() => {
+                if let Ok(mut table) = self.deprioritized_models.lock() {
+                    table.retain(|_, until| *until > now);
+                    table.insert((account_id.to_string(), model.to_string()), strikes);
+                }
+            }
+            _ if !account_id.is_empty() => {
+                if let Ok(mut table) = self.deprioritized_accounts.lock() {
+                    table.retain(|_, until| *until > now);
+                    table.insert(account_id.to_string(), strikes);
+                }
+            }
+            _ => {}
+        }
+        strikes
+    }
+
+    pub(super) fn sink_clear_scoped(&self, account_id: &str, provider: &str, model: &str) {
+        self.sink_clear(account_id);
+        if !model.is_empty() {
+            if let Ok(mut table) = self.deprioritized_models.lock() {
+                table.remove(&(account_id.to_string(), model.to_string()));
+            }
+            if let Ok(mut table) = self.deprioritized_strikes.lock() {
+                table.remove(&format!("m:{account_id}:{model}"));
+            }
+        }
+        if !provider.is_empty() {
+            if let Ok(mut table) = self.deprioritized_providers.lock() {
+                table.remove(provider);
+            }
+            if let Ok(mut table) = self.deprioritized_strikes.lock() {
+                table.remove(&format!("p:{provider}"));
+            }
+        }
+    }
+
+    pub(super) fn merge_scoped_sunk(
+        &self,
+        accounts: &[Value],
+        keys: &CooldownKeys<'_>,
+        now: i64,
+        out: &mut HashMap<String, i64>,
+    ) {
+        let accs = self.deprioritized_accounts.lock().ok();
+        let mods = self.deprioritized_models.lock().ok();
+        let provs = self.deprioritized_providers.lock().ok();
+        let req_model = keys.request_model();
+        for account in accounts {
+            let Some(id) = account_id(account) else { continue };
+            let provider = provider_of(account);
+            let wire_model = keys.for_account(account);
+            let mut best = out.get(id).copied().unwrap_or(0);
+            if let Some(until) = accs.as_ref().and_then(|m| m.get(id)).copied().filter(|u| *u > now) {
+                best = best.max(until);
+            }
+            if let Some(mods) = mods.as_ref() {
+                if let Some(until) = mods.get(&(id.to_string(), wire_model.clone())).copied().filter(|u| *u > now) {
+                    best = best.max(until);
+                }
+                if !req_model.is_empty() && req_model != wire_model {
+                    if let Some(until) = mods.get(&(id.to_string(), req_model.to_string())).copied().filter(|u| *u > now) {
+                        best = best.max(until);
+                    }
+                }
+            }
+            if let Some(until) = provs.as_ref().and_then(|m| m.get(provider)).copied().filter(|u| *u > now) {
+                best = best.max(until);
+            }
+            if best > 0 {
+                out.insert(id.to_string(), best);
+            }
+        }
+    }
+
+    /// 面板读取的熔断明细：账号 →（熔断到期时刻，连续失败次数）。
+    /// 只返回当前仍打开的条目；到期后的半开状态不再展示为“熔断中”。
+    pub(super) fn breaker_facts(&self, now: i64) -> std::collections::HashMap<String, (i64, u32)> {
+        let Ok(table) = self.breaker.lock() else {
+            return std::collections::HashMap::new();
+        };
+        table
+            .iter()
+            .filter(|(_, entry)| entry.open_until > now)
+            .map(|(id, entry)| (id.clone(), (entry.open_until, entry.failures)))
+            .collect()
+    }
+
+    /// 手动模型测试成功时直接清除该账号熔断，不等半开期再次累计成功。
+    pub(super) fn breaker_clear(&self, account_id: &str) {
+        let Ok(mut table) = self.breaker.lock() else {
+            return;
+        };
+        table.remove(account_id);
     }
 
     /// 记一笔失败；返回熔断是否**就此打开**（用于打日志）。
@@ -514,24 +678,41 @@ impl RouteState {
         // 垫底按 [`SINK_TTL_MS`] 过滤 —— 与下面 resting / open 同款。
         // 上游原实现是整张表原样克隆（没有时间判定），于是垫底永不失效；
         // 唯一的解除路径是「该账号成功转发一次」，而它正排在队尾 —— 自锁。
-        let sunk = self
+        let settings = crate::server::config::error_policy::snapshot();
+        let mut sunk: HashMap<String, i64> = self
             .sink
             .lock()
             .map(|table| {
                 table
                     .iter()
-                    .filter(|(_, at)| now - **at < SINK_TTL_MS)
+                    .filter(|(_, until)| settings.settings.sink && **until > now)
                     .map(|(id, at)| (id.clone(), *at))
                     .collect()
             })
             .unwrap_or_default();
+        if let Ok(table) = self.deprioritized_accounts.lock() {
+            for (id, until) in table.iter() {
+                if *until > now {
+                    sunk.entry(id.clone()).and_modify(|prev| *prev = (*prev).max(*until)).or_insert(*until);
+                }
+            }
+        }
+        if !model.is_empty() {
+            if let Ok(table) = self.deprioritized_models.lock() {
+                for ((id, entry_model), until) in table.iter() {
+                    if entry_model == model && *until > now {
+                        sunk.entry(id.clone()).and_modify(|prev| *prev = (*prev).max(*until)).or_insert(*until);
+                    }
+                }
+            }
+        }
         let resting = self
             .backoff
             .lock()
             .map(|table| {
                 table
                     .iter()
-                    .filter(|(_, entry)| entry.until > now)
+                    .filter(|(_, entry)| settings.settings.backoff && entry.until > now)
                     .map(|(id, entry)| (id.clone(), entry.until))
                     .collect()
             })
@@ -542,7 +723,7 @@ impl RouteState {
             .map(|table| {
                 table
                     .iter()
-                    .filter(|(_, entry)| entry.open_until > now)
+                    .filter(|(_, entry)| settings.settings.breaker && entry.open_until > now)
                     .map(|(id, _)| id.clone())
                     .collect()
             })
@@ -575,6 +756,17 @@ mod tests {
 
     fn chat_body() -> serde_json::Value {
         json!({ "model": "m", "messages": [{ "role": "user", "content": "hello" }] })
+    }
+
+    #[test]
+    fn breaker_facts_expose_open_entries_and_clear_on_manual_test() {
+        let state = RouteState::new();
+        let now = 1_000;
+        assert!(state.breaker_failure("acct-a", 1, 60, now));
+        assert_eq!(state.breaker_facts(now).get("acct-a"), Some(&(now + 60_000, 1)));
+        assert!(state.breaker_facts(now + 60_001).is_empty());
+        state.breaker_clear("acct-a");
+        assert!(state.breaker_facts(now).is_empty());
     }
 
     /// 显式标识优先于内容哈希：同一个 body，只差一个头，必须落在两个键上。

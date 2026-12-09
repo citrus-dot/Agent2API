@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use crate::server::config;
 use crate::server::core::api_keys;
 use crate::server::core::key_scope::KeyScope;
+use crate::server::core::key_usage::{self, KeyUsageLease};
 use crate::server::errors::GatewayError;
 use crate::server::request_stats::{ApiKeyIdentity, RequestSource};
 
@@ -25,7 +26,9 @@ pub fn is_model_endpoint(path: &str) -> bool {
 
 pub struct ModelAccess {
     pub scope: Option<KeyScope>,
+    pub key_source: Option<std::sync::Arc<config::model_key_source::Source>>,
     pub source: RequestSource,
+    pub usage_lease: Option<std::sync::Arc<KeyUsageLease>>,
 }
 
 pub fn authenticate(headers: &HeaderMap, client: &str) -> Result<ModelAccess, GatewayError> {
@@ -38,31 +41,110 @@ pub fn authenticate(headers: &HeaderMap, client: &str) -> Result<ModelAccess, Ga
             .and_then(|value| value.to_str().ok())
             .map(crate::server::http::strip_bearer_prefix)
     };
+    verify_presented_key(presented, client)
+}
+
+/// `/v1beta/*` 专用只读鉴权：按 `x-goog-api-key` → `x-api-key` → `Bearer` → `?key=` 顺序提取，
+/// 严格 fail-closed，绝不回落面板会话；且 `?key=` 仅限 `/v1beta/*`。
+pub fn authenticate_gemini(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    client: &str,
+) -> Result<ModelAccess, GatewayError> {
+    let owned = extract_gemini_key(headers, query);
+    verify_presented_key(owned.as_deref(), client)
+}
+
+/// `/v1beta/*` 真实生成调用鉴权：校验 Key 有效并预占该 Key 的用量限额。
+pub fn authenticate_gemini_call(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    client: &str,
+) -> Result<ModelAccess, GatewayError> {
+    let mut access = authenticate_gemini(headers, query, client)?;
+    access.usage_lease = check_usage_limit(access.scope.as_ref())?;
+    Ok(access)
+}
+
+/// 判断 `/v1beta/models` 探测请求是否显式携带了任意 Gemini 认证凭证。
+pub fn has_gemini_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
+    headers.contains_key("x-goog-api-key")
+        || headers.contains_key("x-api-key")
+        || headers.contains_key(axum::http::header::AUTHORIZATION)
+        || query_key_param(query).is_some()
+}
+
+fn extract_gemini_key(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(value) = headers.get("x-goog-api-key") {
+        return value.to_str().ok().map(|text| text.trim().to_string());
+    }
+    if let Some(value) = headers.get("x-api-key") {
+        return value.to_str().ok().map(|text| text.trim().to_string());
+    }
+    if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
+        return value
+            .to_str()
+            .ok()
+            .map(|text| crate::server::http::strip_bearer_prefix(text).trim().to_string());
+    }
+    query_key_param(query)
+}
+
+fn query_key_param(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "key" {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+fn verify_presented_key(presented: Option<&str>, client: &str) -> Result<ModelAccess, GatewayError> {
     let key = presented.filter(|key| !key.is_empty()).ok_or_else(|| {
         GatewayError::with_status(401, "模型调用必须选择并携带 API Key，请先在「网关 Key」页创建并启用一把 Key")
             .with_code("model_api_key_required")
     })?;
-    let snapshot = config::current();
-    let (scope, identity) = if config::parse::env_api_key_value().as_deref() == Some(key) {
-        (None, ApiKeyIdentity { source: "env".to_string(), ..Default::default() })
+    let (scope, key_source, identity) = if config::parse::env_api_key_value().as_deref() == Some(key) {
+        (None, None, ApiKeyIdentity { source: "env".to_string(), ..Default::default() })
     } else {
-        let entry = api_keys::entries_from(snapshot.raw())
-            .into_iter()
-            .find(|entry| entry.is_usable() && entry.key == key)
-            .ok_or_else(|| {
-                GatewayError::with_status(401, "所选 API Key 已失效、停用或不可用，请重新选择一把启用的 Key")
-                    .with_code("invalid_api_key")
-            })?;
-        (Some(KeyScope::from_entry(&entry)), ApiKeyIdentity {
-            id: entry.id,
-            name: entry.name,
-            source: "key".to_string(),
-        })
+        let (scope, source) = config::model_key_source::authenticate_key(key).ok_or_else(|| {
+            GatewayError::with_status(401, "所选 API Key 已失效、停用或不可用，请重新选择一把启用的 Key")
+                .with_code("invalid_api_key")
+        })?;
+        let identity = source.log_identity();
+        (Some(scope), Some(std::sync::Arc::new(source)), identity)
     };
     Ok(ModelAccess {
         scope,
+        key_source,
         source: RequestSource { client: client.to_string(), api_key: identity, ..Default::default() },
+        usage_lease: None,
     })
+}
+
+/// 真实模型调用入口的鉴权：除校验 Key 有效外，同时核对并预占该 Key 的用量限额。
+/// 只读查询（`/v1/models`、`count_tokens`、管理面探测）应继续使用 [`authenticate`]。
+pub fn authenticate_call(headers: &HeaderMap, client: &str) -> Result<ModelAccess, GatewayError> {
+    let mut access = authenticate(headers, client)?;
+    access.usage_lease = check_usage_limit(access.scope.as_ref())?;
+    Ok(access)
+}
+
+pub fn check_usage_limit(scope: Option<&KeyScope>) -> Result<Option<std::sync::Arc<KeyUsageLease>>, GatewayError> {
+    let Some(scope) = scope else {
+        return Ok(None);
+    };
+    let Some(key_id) = scope.key_id() else {
+        return Ok(None);
+    };
+    let lease = key_usage::check_and_reserve(
+        key_id,
+        scope.key_name().unwrap_or(""),
+        scope.usage_limit(),
+        scope.max_concurrent(),
+    )?;
+    Ok(Some(std::sync::Arc::new(lease)))
 }
 
 pub async fn models(
@@ -101,6 +183,8 @@ pub fn key_choices() -> Vec<Value> {
             "enabled": true,
             "allowedProviders": [],
             "allowedModels": [],
+            "usageLimit": null,
+            "maxConcurrent": null,
         }));
     }
     choices

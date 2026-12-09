@@ -33,6 +33,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Spinner,
   Switch,
   Tooltip,
   TooltipArrow,
@@ -47,31 +48,44 @@ import {
   displayNameOf, expiryMillis, formatIntervalSeconds, formatResetText,
   formatTokenCount, identifierKeyOf, identifierOf, isDesktopAccount, isEnabled, isFreePlan, planBadgeLabel,
   providerFeatures,
-  providerOf, supportsCreditDetail, supportsUsage, supportsUsageDetail,
+  providerOf, supportsCreditDetail, supportsCreditExpiry, supportsUsage, supportsUsageDetail,
   tokenBlockedOf, tokenCountdownText, tokenDisableTriggeredOf, tokenExpiryOf, tokenReadingForRule,
   tokenRulesOf, tokenWindowInfo, zcodePlanStateLabel,
 } from './accounts-domain'
 import { CreditDetailButton, creditRowsOf } from './accounts-credit-detail'
-import { creditExpirySummaryOf, creditExpiryText, creditExpiryUnitOf, expiringCreditsOf, type CreditExpirySummary, type ExpiringCredit } from '../../../ui-shared/credit-expiry'
+import { creditExpirySummaryOf, creditExpiryText, creditExpiryUnitOf } from '../../../ui-shared/credit-expiry'
 import { useDisplayClock } from '../../../ui-shared/use-display-clock'
 import { UsageWindowsCell, usageWindows } from './accounts-usage-windows'
+import { GroupBalanceBadge, groupBalanceOf } from './accounts-usage-group'
+import { dailyBurnRevision, groupDailyBurnOf } from './accounts-daily-burn'
+import { GroupDailyBurnBadge } from './accounts-daily-burn-cell'
 import { accountReloginText } from './accounts-authorization'
 import { credentialExpiryRowsOf, credentialExpiryText, type CredentialExpiryRow } from '../../../ui-shared/credential-expiry'
-import { creditStatisticsWalletsOf, isSnapshotWallet, snapshotReadingsOf, usageAggregateOf, usageSupplementReadingsOf, usageUnitLabel, usageWarningsOf, usageWindowLabel, usageWindowView } from '../../../ui-shared/usage-readings'
+import { balanceWalletOf, creditStatisticsWalletsOf, isSingleScalarBalanceWindows, isSnapshotWallet, isUsageNoQuota, snapshotReadingsOf, usageAggregateOf, usageAvailableViewOf, usageEmptyStateOf, usageHeadlineAmountOf, usageModelQuotasOf, usageSupplementReadingsOf, usageUnitLabel, usageWarningsOf, usageWindowLabel, usageWindowView } from '../../../ui-shared/usage-readings'
 import { LimitDetailButton, limitRowsOf } from './accounts-limit-detail'
 import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-shared/account-upstream-state'
 import { LimiterStatus } from './accounts-limiter-status'
 import { limiterHit } from './accounts-limiter-model'
 import {
   PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, applyProxyPick,
-  connectionsOf, getStore, groupSortRules, maskName, openBatchDialog, openGroupDialog, openSettingsDialog,
-  poolError, proxyPoolSnapshot, queryUsageOnce, setAccountEnabled, setGroupEnabled,
+  connectionsOf, getStore, subscribe, subscribeProxyPool, groupSortRules, maskName, openGroupDialog, openSettingsDialog,
+  poolError, proxyPoolSnapshot, queryGroupUsage, queryUsageOnce, setAccountEnabled, setGroupEnabled,
   tokenUsageOf, toggleGroupCollapsed, toggleNamesHidden, usageEntryOf, usageFailureOf, usageFailureStatusOf, usageUpdatedAtOf,
 } from './accounts-data'
 import type { AccountGroup } from './accounts-domain'
 import { activeGroupSortRules, groupSortSummary, manualOrderBlockedMessage } from './accounts-group-settings'
 import { exportAccountFiles } from './accounts-export'
-import { PROVIDER_ICONS } from './add-provider-pick'
+import { openManualWarmupDialog } from './accounts-warmup'
+import { useProviderIcon } from './provider-icon'
+import { usageTaskPending } from '../../../ui-shared/usage-query-task'
+import { cancelUsageQuery } from './accounts-usage-tasks'
+import { usageSettlementOf } from './accounts-usage-cache'
+import {
+  CheckMarkSmallIcon, ClockSmallIcon, USAGE_BUTTON_FLASH_MS, UsageDeltaChip, UsageFailurePopover,
+  UsageInlineRightStatus, UsagePlainInlinePill, useUsageFeedbackState, useUsageLiveClock,
+  type UsageFeedbackState,
+} from './accounts-usage-feedback'
+import { DesktopLaunchButton, useRemoteLocalActiveClients } from './accounts-desktop-launch'
 import { t } from '../i18n'
 import { Empty } from '@ui'
 
@@ -123,17 +137,11 @@ export function OrderCell({ account, rank, sortActive }: {
 /* ─── 分组带 ────────────────────────────────── */
 
 /**
- * 分组带的 ⋯ 菜单：整组启用 / 禁用、批量操作本组、折叠本组。
+ * 分组带的 ⋯ 菜单：整组启用 / 禁用、预热本组、导出本组账号、折叠本组。
  *
- * 「整组启用 / 禁用」直接落批量端点（一次改一组，与单行开关同一口径）；
- * 「批量操作本组」打开既有那一个批量弹窗（改代理、设置并发上限这类要挑参数的
- * 动作用它）—— 挑参数的动作个个都要在弹窗里给一档，但**入口只留这一个**，
- * 不为每件参数化动作在菜单里再各开一项；折叠那一项与组头那颗箭头同一个状态 ——
- * **它是个开关**，所以文案必须跟着当前状态变：已经收起的那一组，这一项写
- * 「展开这一组」才是它真做的事。
- *
- * 这一项**不带省略号**（别照「开弹窗就加 …」的惯例补回来）：同菜单其余项都不带，
- * 而它后面还空着半截宽度，尾巴上那一个 … 只会被读成「文字被截断了」。
+ * 参数化的本组批量操作（修改代理、并发上限、速率、查询设置、限制器、刷新 Token、删除）
+ * 已合并入左侧齿轮按钮的「分组设置」弹窗，此处仅保留一键/单一动作。
+ * 折叠那一项与整条组头共用同一个状态 —— 已经收起的那一组显示「展开这一组」。
  */
 function GroupMenu({ group, ids, collapsed }: { group: AccountGroup; ids: string[]; collapsed: boolean }) {
   const [open, setOpen] = React.useState(false)
@@ -154,9 +162,13 @@ function GroupMenu({ group, ids, collapsed }: { group: AccountGroup; ids: string
             {t('全部禁用（{n}）', { n: ids.length })}
           </Button>
           <Button variant='ghost' size='sm' className={itemClass}
-            title={t('打开批量操作弹窗，并预选这一组的账号（改代理等动作在弹窗里挑参数）')}
-            onClick={() => { setOpen(false); openBatchDialog(ids, 'proxy') }}>
-            {t('批量操作本组')}
+            title={t('向本组启用的满额账号发送极简对话，提前启动重置倒计时')}
+            onClick={() => {
+              setOpen(false)
+              const enabledIds = group.members.filter(isEnabled).map(account => account.id)
+              openManualWarmupDialog(t('预热 {name} 本组', { name: t(group.label) }), enabledIds)
+            }}>
+            {t('预热本组')}
           </Button>
           <Button variant='ghost' size='sm' className={itemClass}
             title={t('导出本组全部账号，每个账号一个 JSON 文件（含被筛选隐藏的）')}
@@ -174,293 +186,33 @@ function GroupMenu({ group, ids, collapsed }: { group: AccountGroup; ids: string
   )
 }
 
-/* ─── 组头读数（可用合计 / 可用最低）────────────── */
-
-/**
- * 组头读数的中间产物（`groupBalanceOf` 的产物）。
- *
- * 各计数项分开记的理由在 tooltip：`counted` 是真正给出读数的账号数，其余几项
- * （没查 / 失败 / 没有可用读数）都是「为什么它没算进来」的答案 —— 一个组头数字
- * 最怕的是「看着像全组的，其实只代表三分之一」。
- *
- * 两种口径分开表达：绝对数量（积分 / 额度 / 次）走 `sum`；百分比读数走
- * `lowest` / `ratioWindows` —— 百分比不能相加，见 `groupBalanceOf` 的
- * 「百分比不能相加」一节。
- */
-type GroupBalance = {
-  /** 给出读数的账号数（绝对数量或百分比都算） */
-  counted: number
-  /** 参与统计的账号数（整组口径 = 组内全部；按筛选口径 = 可见的那些） */
-  total: number
-  /** 绝对数量的合计；一个都加不起来时 null（百分比读数不用它） */
-  sum: number | null
-  /** 不限额度的账号数（>0 时合计记 ∞） */
-  unlimited: number
-  /** 合计的单位（取第一个计入的账号；空 = 没读到单位） */
-  unit: string
-  /** 整次查询失败的账号数（「未配置凭证」是中性状态，不算失败） */
-  failed: number
-  /** 读到了、但既没有绝对数也没有可用比例的账号数 */
-  uncountable: number
-  /** 还没查到（未查询 / 查询中）的账号数 */
-  pending: number
-  /** 半次失败（两台网关有一台没回话）：读数计入，但要点 ⚠ */
-  partial: number
-  /** 统计口径：整组（默认）还是当前筛选后的可见行 —— tooltip 要照着说 */
-  scope: 'group' | 'filtered'
-  /** 读数是否可相加：绝对数量可加，百分比不可加 */
-  additive: boolean
-  /** 不可加时的最低读数（窗口名 + 百分比；label 为空 = 账号主读数） */
-  lowest: GroupRatioReading | null
-  /** 不可加时逐窗口的最低读数（tooltip 逐条列出；按首次出现的窗口顺序） */
-  ratioWindows: GroupRatioReading[]
-  expiring: CreditExpirySummary
-}
-
-/** 一条百分比读数：窗口名 + 剩余比例（0–100） */
-type GroupRatioReading = {
-  /** 窗口名（含模型组前缀，如 `Claude · 5 小时`）；空 = 账号主读数 */
-  label: string
-  /** 剩余百分比 */
-  percent: number
-}
-
-/** 百分比单位：这类读数是「某一档还剩百分之几」，不是可以相加的额度 */
-function isRatioUnit(unit: string): boolean {
-  return unit.trim() === '%'
-}
-
-/**
- * 组头读数：这一组账号的可用余额之和（绝对数量）或组内最低剩余比例（百分比）。
- *
- * ── 两种口径（设置 → 显示 → 账号列表 的开关切）──────────────
- *   · **整组**（默认）：算这一组**全部**账号，不受筛选 / 搜索 / 分页影响。
- *     组头回答的是「这一家有多少家底」，而组折叠起来之后行都没了，组头这个
- *     合计是唯一还看得见的余额读数 —— 它要是随筛选跳，收起来连个稳当的数都没有。
- *   · **按筛选**（用户显式打开）：只算当前可见的行，与筛选徽标所见即所得。
- *     总量口径会让人困惑：明明只显示一行 100，合计却是 1,000（另一行的 900
- *     被筛掉了却仍计入）—— 打开这个开关就得到 100。
- *
- * 分页**不**参与这个开关：口径说的是「筛选 / 搜索」，翻页只是看同一份结果的
- * 不同屏，把合计切成「当前页之和」会让同一个筛选下每翻一页数字都变。
- *
- * ── 为什么禁用账号也算 ────────────────────────────────────
- * 余额是**资产**不是流量：禁用只表示不参与转发，额度仍在账上。只算启用的话，
- * 合计会与旁边那行「启用 10 · 禁用 0」自相矛盾。百分比口径同理：算哪些账号只由
- * 设置里的「只统计当前筛选出来的账号」决定，这里不再另加一层启用 / 禁用过滤。
- *
- * ── 什么算「计入」──────────────────────────────────────────
- * 读到一个**可用读数**：`totalLeft`（WorkBuddy 的既有形状）、`available`
- * （其余家），或至少一条逐窗口百分比（Antigravity 刻意不写 `available`）。
- * 下面三类都不计入，但理由分开记（tooltip 逐条说）：
- *   · 还没查询 / 查询中（`undefined` / `null`）；
- *   · 查询失败（`usageFailureOf` 的判据，与余额列同源）；
- *   · 读数里既没有绝对数，也没有可用比例。
- * 单位不同的不相加：同一家理论上不会出现，真出现就按第一个计入的单位记账，
- * 其余算「没计入」—— 把两种单位加成一个数才是真正的谎。
- *
- * ── 百分比不能相加 ───────────────────────────────────────
- * `available` 不都是「还剩多少积分」：OpenCode Go / SenseNova 给的是剩余百分比，
- * Antigravity 只给 `windows[].remainingPercent`。百分比求和没有意义（94% + 2%
- * 不是 96% 的额度，三家各 90% 更不该是 270%），所以这类组不求和，改取**组内
- * 最低的剩余比例**：它回答的是「这一组最紧的那条线还剩多少」。有 `windows[]`
- * 时逐窗口取最低（tooltip 全列出来），没有时退回账号主读数。
- */
-function groupBalanceOf(members: AccountRecord[], scope: 'group' | 'filtered' = 'group', now = Date.now()): GroupBalance {
-  const out: GroupBalance = {
-    counted: 0, total: members.length, sum: null, unlimited: 0, unit: '',
-    failed: 0, uncountable: 0, pending: 0, partial: 0, scope,
-    additive: true, lowest: null, ratioWindows: [], expiring: creditExpirySummaryOf([], now),
-  }
-  const expiring: ExpiringCredit[] = []
-  let sum = 0
-  /** 这一组的读数形态：第一份有效读数决定，后面不一致的算「没计入」 */
-  let mode: 'additive' | 'ratio' | null = null
-  /** 逐窗口最低值：键是窗口名（含模型组前缀），值是这批账号里的最低剩余比例 */
-  const windowMin = new Map<string, GroupRatioReading>()
-  for (const account of members) {
-    const entry = usageEntryOf(account)
-    if (entry === undefined || entry === null) { out.pending++; continue }
-    const failure = usageFailureOf(entry)
-    if (failure) {
-      // 「未配置查询凭证」在余额列里是中性灰字（不是故障），这里同样不点 ⚠
-      if (!failure.notConfigured) out.failed++
-      continue
-    }
-    if (typeof entry !== 'object' || Array.isArray(entry)) { out.uncountable++; continue }
-    const data = entry as Record<string, unknown>
-    if (data.statisticsError || usageWarningsOf(data).length > 0) out.partial++
-    if (supportsCreditDetail(account)) expiring.push(...expiringCreditsOf(entry, now))
-    // 不限额度：这组根本花不完，合计只能是 ∞（`totalLeft` 形状里它是布尔位）
-    if (data.unlimited === true) { out.unlimited++; continue }
-    const hasTotalLeft = Object.prototype.hasOwnProperty.call(data, 'totalLeft')
-    const raw = hasTotalLeft ? data.totalLeft : data.available
-    // null / undefined 必须显式拦下：`Number(null)` 是 0，照直转会把「没读到」
-    // 算成 0（与 accounts-domain 的 balanceBlockedOf 同一条纪律）
-    const rawNumber = raw === null || raw === undefined || raw === ''
-      ? null
-      : Number(raw)
-    const rawValue = rawNumber !== null && Number.isFinite(rawNumber) ? rawNumber : null
-    const windows = usageWindows(entry).filter(row => row.percent !== null)
-    const unit = String(data.unit || t('积分')).trim()
-    // 读数形态：绝对数量可加；百分比 / 只有窗口比例的读数不可加。
-    // 「只有窗口」也算比例形态 —— Antigravity 的 available 是刻意不写的，
-    // 只看 available 会把整家都判成「没有绝对数」而漏掉它的逐窗口读数。
-    const entryMode: 'additive' | 'ratio' | null =
-      rawValue === null && windows.length === 0
-        ? null
-        : isRatioUnit(unit) || rawValue === null ? 'ratio' : 'additive'
-    if (entryMode === null) { out.uncountable++; continue }
-    if (mode === null) mode = entryMode
-    // 同一组里量纲必须一致：绝对值与百分比混在一组时不相加
-    if (mode !== entryMode) { out.uncountable++; continue }
-    if (entryMode === 'additive' && out.unit && unit !== out.unit) { out.uncountable++; continue }
-    if (!out.unit) out.unit = unit
-    out.counted++
-    if (entryMode === 'additive') {
-      if (rawValue !== null) sum += rawValue
-      continue
-    }
-    if (windows.length) {
-      for (const row of windows) {
-        const percent = row.percent
-        if (percent === null) continue
-        const label = row.group ? `${row.group} · ${row.window}` : row.window
-        const prev = windowMin.get(label)
-        if (!prev || percent < prev.percent) windowMin.set(label, { label, percent })
-        if (!out.lowest || percent < out.lowest.percent) out.lowest = { label, percent }
-      }
-    } else if (rawValue !== null) {
-      if (!out.lowest || rawValue < out.lowest.percent) out.lowest = { label: '', percent: rawValue }
-    }
-  }
-  out.additive = mode !== 'ratio'
-  out.ratioWindows = [...windowMin.values()]
-  out.expiring = creditExpirySummaryOf(expiring, now)
-  if (out.additive && out.counted) out.sum = Number(sum.toFixed(2))
-  return out
-}
-
-/** 合计的读数：一万以内给精确值（整数带千分位），再往上按万 / 亿（或 k / M）缩写
- *  —— 与 units.js 的「一万以内不用缩写」同一口径，ZCode 那种九位数才不至于挤爆组头 */
-function balanceAmountText(value: number): string {
-  const api = (window as unknown as { wbUnits?: UnitsBridge }).wbUnits
-  if (value < 10_000) {
-    return Number.isInteger(value) && api?.formatInt ? api.formatInt(value) : numberText(value)
-  }
-  return api?.formatTokens ? api.formatTokens(value) : numberText(value)
-}
-
-/**
- * 组头读数的悬停全文：先讲口径（求和 / 取最低，整组 / 按筛选），
- * 再把逐窗口最低与没算进来的账号逐条交代。
- */
-function groupBalanceTitle(balance: GroupBalance): string {
-  const parts = [
-    balance.additive
-      ? balance.scope === 'filtered'
-        ? t('当前筛选下 {n} 个账号的可用余额之和（随筛选、搜索变化，不受分页影响）', { n: balance.total })
-        : t('本组 {n} 个账号的可用余额之和，按整组统计（不受筛选、搜索影响）', { n: balance.total })
-      : balance.scope === 'filtered'
-        ? t('当前筛选下 {n} 个账号的百分比读数不能相加，取最低的剩余比例（随筛选、搜索变化，不受分页影响）', { n: balance.total })
-        : t('本组 {n} 个账号的百分比读数不能相加，取组内最低的剩余比例（按整组统计，不受筛选、搜索影响）', { n: balance.total }),
-  ]
-  parts.push(t('{n} 个已计入', { n: balance.counted }))
-  if (balance.unlimited) parts.push(t('含 {n} 个不限额度账号，合计记为 ∞', { n: balance.unlimited }))
-  if (!balance.additive && balance.ratioWindows.length) {
-    parts.push(t('逐窗口最低：{list}', {
-      list: balance.ratioWindows.map(row => `${row.label} ${numberText(row.percent)}%`).join(' · '),
-    }))
-  }
-  if (balance.pending) parts.push(t('{n} 个还没查到（未查询或正在查询）', { n: balance.pending }))
-  if (balance.failed) parts.push(t('{n} 个查询失败', { n: balance.failed }))
-  if (balance.uncountable) {
-    parts.push(balance.additive
-      ? t('{n} 个读数没有绝对数（只给比例或无额度），未计入', { n: balance.uncountable })
-      : t('{n} 个读数里没有可用比例，未计入', { n: balance.uncountable }))
-  }
-  if (balance.partial) parts.push(t('{n} 个读数只读到一半（读数可信但不完整）', { n: balance.partial }))
-  const expiryText = creditExpiryText(balance.expiring, t, balanceAmountText, balance.unit === t('积分') ? '积分' : balance.unit)
-  if (expiryText.detail) parts.push(expiryText.detail)
-  return parts.join('；')
-}
-
-/**
- * 组头上的读数徽标：`可用合计 1,347 · 计入 8/10 ⚠`；
- * 百分比读数改为 `可用最低 每周 2% · 计入 2/2`（见 `groupBalanceOf` 的
- * 「百分比不能相加」一节）。
- *
- * 语义色与行内 `.usage-sum` 对齐：绿 = 读到了，黄 = 读到了但有账号没算进来 /
- * 只读到一半 / 最低比例已低于 20%（与行内窗口条的告警阈值一致），灰 = 一个都
- * 没读到（`—`）。`—` 不是 0 —— 「没读到」与「用光了」在这一列是两件事，
- * 与余额列同一条规矩。
- */
-function GroupBalanceBadge({ balance }: { balance: GroupBalance }) {
-  const expiryText = creditExpiryText(balance.expiring, t, balanceAmountText, balance.unit === t('积分') ? '积分' : balance.unit)
-  const warned = balance.failed + balance.partial > 0
-  const empty = balance.additive
-    ? balance.sum === null && balance.unlimited === 0
-    : balance.lowest === null && balance.unlimited === 0
-  // 百分比读数没有「合计」，只剩最低值：低于 20% 与行内窗口条同一档黄色，
-  // 免得组头把一条快见底的窗口涂成绿色
-  const low = !balance.additive && balance.lowest !== null && balance.lowest.percent < 20
-  // 有失败时黄色优先于灰色：一个都没读到 + 有账号查询失败，读作「这次没读到」
-  // （⚠ 与黄字），不是「这家没有余额概念」那档中性灰
-  const tone = warned || low ? 'warn' : empty ? 'muted' : 'ok'
-  const amount = balance.unlimited > 0
-    ? '∞'
-    : balance.sum === null ? '—' : balanceAmountText(balance.sum)
-  // 单位只在不是「积分」时拼出来：绝大多数家的单位就是积分，写出来只是把组头撑长
-  const unit = balance.additive && balance.unit && balance.unit !== '积分' && balance.unit !== t('积分')
-    ? usageUnitLabel(balance.unit, t)
-    : ''
-  // 有 ∞ 时不报「计入 x/y」：那会让人以为 ∞ 也是加出来的
-  const note = balance.unlimited === 0 && balance.counted < balance.total
-    ? t('计入 {counted}/{total}', { counted: balance.counted, total: balance.total })
-    : ''
-  return (
-    <span className={`grp-balance ${tone}`} title={groupBalanceTitle(balance)}>
-      <span className='k'>{balance.additive ? t('可用合计') : t('可用最低')}</span>
-      {balance.additive ? (
-        <>
-          <b className='v'>{amount}</b>
-          {unit ? <span className='u'>{unit}</span> : null}
-        </>
-      ) : balance.unlimited > 0 ? (
-        <b className='v'>∞</b>
-      ) : balance.lowest ? (
-        <>
-          {balance.lowest.label ? <span className='k'>{balance.lowest.label}</span> : null}
-          <b className='v'>{numberText(balance.lowest.percent)}%</b>
-        </>
-      ) : (
-        <b className='v'>—</b>
-      )}
-      {note ? <span className='n'>{note}</span> : null}
-      {expiryText.group ? <span className='n soon' title={expiryText.detail}>{expiryText.group}</span> : null}
-      {warned ? <span className='warn-mark' aria-hidden>⚠</span> : null}
-    </span>
-  )
-}
-
 /**
  * 分组带：一家的分隔横幅（`<tbody>` 的第一行，通栏一格）。
  *
  * 从左到右：拖动把手（整组顺位的唯一拖动起点）→ 顺位 → 家图标 + 家名 → 统计
- * （N 个账号 · 启用 x · 禁用 y · 限流 z）→ 组头读数 → 右侧折叠箭头与 ⋯ 菜单。
+ * （N 个账号 · 启用 x · 禁用 y · 限流 z）→ 组头读数 → 添加账号、设置与 ⋯ 菜单。
  * 统计读的永远是**整组**（「这一家有多少账号」不随筛选变）；读数的口径由设置里
  * 的开关决定（见 `groupBalanceOf`）：默认整组，打开后只算当前可见的行。
  *
  * 样式刻意保持中性（surface 底 + 一条 hairline）：一家一色会让整页像调色板，
  * 而「哪一段是哪一家」由家名与图标已经说清楚了。
  */
-export function GroupBandRow({ group, collapsed, colSpan }: {
+export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCount = 0, virtualIndex, measure, stickyTop, groupLocked, groupLockTitle, showDailyBurn }: {
   group: AccountGroup
   collapsed: boolean
   colSpan: number
+  pageCount?: number
+  loadingCount?: number
+  virtualIndex?: number
+  measure?: (element: HTMLTableRowElement | null) => void
+  stickyTop?: number
+  groupLocked?: boolean
+  groupLockTitle?: string
+  showDailyBurn?: boolean
 }) {
   const now = useDisplayClock()
-  const icon = PROVIDER_ICONS[group.provider]
+  const { src: icon, onError: onIconError } = useProviderIcon(group.provider)
+  React.useSyncExternalStore(subscribe, dailyBurnRevision)
   // 合计口径：默认整组（`members`），设置里打开「按筛选」后改用可见行（`accounts`）。
   // 分页不参与 —— 见 groupBalanceOf 的说明。
   const filtered = getStore().groupTotalFiltered
@@ -469,8 +221,15 @@ export function GroupBandRow({ group, collapsed, colSpan }: {
   // 逐字重复）；而**加哪些账号**看的是当前口径。两者不能合成一个判据：按筛选口径下
   // 筛出唯一一行时，合计正是用户要的那个数（100），不能因为「可见只剩一行」就藏掉。
   const worthSumming = group.members.length > 1 && members.length > 0
-  const balance = worthSumming && members.some(supportsUsage)
+  const balance = group.summary?.balance ? { ...group.summary.balance, ratio: group.summary.balance.ratio ? {
+    ...group.summary.balance.ratio,
+    windows: group.summary.balance.ratio.windows.map(row => ({ ...row, label: row.label.split(' · ').map(part =>
+      part === 'daily' ? t('每日') : part === 'weekly' ? t('每周') : part === 'monthly' ? t('每月') : part === '5h' ? t('{n} 小时', { n: 5 }) : part).join(' · ') })),
+  } : null } : worthSumming && members.some(supportsUsage)
     ? groupBalanceOf(members, filtered ? 'filtered' : 'group', now)
+    : null
+  const groupDailyBurn = showDailyBurn && (group.summary?.total ?? group.members.length) > 1
+    ? (group.summary?.dailyBurn ?? (worthSumming && members.some(supportsUsage) ? groupDailyBurnOf(members) : null))
     : null
   /**
    * 整条分组带可点折叠。
@@ -485,30 +244,59 @@ export function GroupBandRow({ group, collapsed, colSpan }: {
     if (String(window.getSelection?.() || '').length > 0) return
     toggleGroupCollapsed(group.provider)
   }
-  const sortSummary = groupSortSummary(groupSortRules(group.provider))
+  const sortSummary = groupSortSummary(activeGroupSortRules(group.provider, groupSortRules(group.provider)))
+  const groupMemberIds = React.useMemo(() => group.members.map(account => account.id), [group.members])
+  const groupUsageIds = React.useMemo(
+    () => group.members.filter(account => supportsUsage(account) && account.available !== false).map(account => account.id),
+    [group.members],
+  )
+  const groupBusy = React.useSyncExternalStore(subscribe, () => {
+    const inflight = getStore().usageInflight
+    let busy = 0
+    for (const id of groupUsageIds) if (inflight.has(id)) busy++
+    return busy
+  })
+  const groupDone = Math.max(0, groupUsageIds.length - groupBusy)
   return (
-    <TableRow className='grp-band' data-provider={group.provider}>
-      <TableCell colSpan={colSpan} onClick={onBandClick}>
+    <TableRow className='grp-band' data-provider={group.provider} data-index={virtualIndex} ref={measure}>
+      <TableCell colSpan={colSpan} onClick={onBandClick}
+        style={stickyTop === undefined ? undefined : { position: 'sticky', top: stickyTop, zIndex: 1, background: 'var(--surface)' }}>
         <div className='grp-band-inner'>
-          <span className='queue-grip' role='button' tabIndex={-1} aria-label={t('拖动调整整组顺序')}
-            title={t('按住拖动，调整这一家的组顺位（整组一起动）')}
+          <span className={`queue-grip${groupLocked ? ' locked' : ''}`} role='button' tabIndex={-1}
+            aria-label={t('拖动调整整组顺序')}
+            aria-disabled={groupLocked || undefined}
+            title={groupLocked ? (groupLockTitle || t('当前列表不能拖动整组')) : t('按住拖动，调整这一家的组顺位（整组一起动）')}
             dangerouslySetInnerHTML={{ __html: iconHtml('gripVertical', 14) }} />
           <span className='grp-rank' title={t('组顺位：越小越先用（拖动分组带调整）')}>
             {t('第 {rank} 顺位', { rank: group.rank })}
           </span>
           <span className='grp-logo'>
             {icon
-              ? <img src={icon} alt='' loading='lazy' />
+              ? <img src={icon} alt='' loading='lazy' onError={onIconError} />
               : <span className='grp-logo-txt'>{String(group.label || '?').trim().slice(0, 1).toUpperCase()}</span>}
           </span>
           <span className='grp-name'>{t(group.label)}</span>
           <span className='grp-stat'>{t('{total} 个账号 · 启用 {enabled} · 禁用 {disabled}{limited}', {
-            total: group.members.length,
-            enabled: group.enabled,
-            disabled: group.disabled,
-            limited: group.limited > 0 ? t(' · 限流 {n}', { n: group.limited }) : '',
+            total: group.summary?.total ?? group.members.length,
+            enabled: group.summary?.enabled ?? group.enabled,
+            disabled: group.summary?.disabled ?? group.disabled,
+            limited: (group.summary?.limited ?? group.limited) > 0 ? t(' · 限流 {n}', { n: group.summary?.limited ?? group.limited }) : '',
           })}</span>
-          {balance ? <GroupBalanceBadge balance={balance} /> : null}
+          {pageCount !== undefined ? <span className='grp-stat'>{t('本页 {n} 个', { n: pageCount })}</span> : null}
+          {balance && (group.summary?.total ?? group.members.length) > 1 ? (
+            <GroupBalanceBadge balance={balance} />
+          ) : loadingCount > 0 && worthSumming && members.some(supportsUsage) ? (
+            <span className='grp-balance' aria-hidden='true'>
+              <span className='k'>{t('可用合计')}</span>
+              <span className='acct-skel is-pill' style={{ width: 52, height: 11 }} />
+            </span>
+          ) : null}
+          {groupDailyBurn ? <GroupDailyBurnBadge summary={groupDailyBurn} /> : null}
+          {loadingCount > 0 ? (
+            <span className='acct-grp-sync-tag' role='status'>
+              {t('正在读取 {n} 条详情', { n: loadingCount })}
+            </span>
+          ) : null}
           {sortSummary ? (
             <Button size='default' variant='ghost' type='button' className='grp-sort-mark'
               title={t('当前排序规则：{rules}。点击调整', { rules: sortSummary })}
@@ -517,16 +305,48 @@ export function GroupBandRow({ group, collapsed, colSpan }: {
               {sortSummary}
             </Button>
           ) : null}
+          {groupBusy > 0 ? (
+            <span className='uq-grp-progress' role='status'>
+              <Spinner className='size-2.5' />
+              <span>{t('查余额 {done}/{total}', { done: groupDone, total: groupUsageIds.length })}</span>
+            </span>
+          ) : null}
           <span className='grp-spacer' />
-          <Button size='default' variant='ghost' type='button' className='grp-iconbtn grp-fold' aria-expanded={!collapsed}
-            title={collapsed ? t('展开这一组') : t('折叠这一组')}
-            onClick={() => toggleGroupCollapsed(group.provider)}
-            dangerouslySetInnerHTML={{ __html: iconHtml('chevronDown', 14) }} />
-          <Button size='default' variant='ghost' type='button' className='grp-iconbtn' title={t('分组设置')}
+          {groupUsageIds.length > 0 ? (
+            <Button
+              size='default'
+              variant='ghost'
+              type='button'
+              className={cn('grp-iconbtn uq-grp-refresh', groupBusy > 0 && 'is-busy')}
+              title={t('查询「{name}」本组全部账号余额', { name: t(group.label) })}
+              aria-label={t('查询「{name}」本组全部账号余额', { name: t(group.label) })}
+              onClick={event => {
+                event.stopPropagation()
+                void queryGroupUsage(t(group.label), groupUsageIds)
+              }}
+            >
+              {groupBusy > 0 ? <Spinner className='size-3' /> : (
+                <span dangerouslySetInnerHTML={{ __html: iconHtml('refresh', 13) }} />
+              )}
+            </Button>
+          ) : null}
+          <Button size='default' variant='ghost' type='button' className='grp-iconbtn' aria-haspopup='dialog'
+            title={t('添加 {name} 账号', { name: t(group.label) })}
+            aria-label={t('添加 {name} 账号', { name: t(group.label) })}
+            onClick={event => {
+              event.stopPropagation()
+              shared().wbAddAccountModal?.openProvider?.(group.provider)
+            }}>
+            <svg viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor'
+              strokeWidth='1.8' strokeLinecap='round' aria-hidden='true' focusable='false'>
+              <path d='M12 5v14M5 12h14' />
+            </svg>
+          </Button>
+          <Button size='default' variant='ghost' type='button' className='grp-iconbtn' title={t('分组设置（消耗顺序与批量操作）')}
             aria-label={t('分组设置')}
             onClick={() => openGroupDialog(group.provider)}
             dangerouslySetInnerHTML={{ __html: iconHtml('settings', 14) }} />
-          <GroupMenu group={group} ids={group.accounts.map(account => account.id)} collapsed={collapsed} />
+          <GroupMenu group={group} ids={groupMemberIds} collapsed={collapsed} />
         </div>
       </TableCell>
     </TableRow>
@@ -543,6 +363,18 @@ export function GroupBandRow({ group, collapsed, colSpan }: {
  */
 export function StatusCell({ account }: { account: AccountRecord }) {
   const enabled = isEnabled(account)
+  const breakerUntil = Number(account.breakerUntil) || 0
+  const [, forceBreakerTick] = React.useState(0)
+  React.useEffect(() => {
+    if (breakerUntil <= Date.now()) return
+    const timer = window.setInterval(() => {
+      if (Date.now() >= breakerUntil) {
+        window.clearInterval(timer)
+      }
+      forceBreakerTick(value => value + 1)
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [breakerUntil])
   const tags = accountTags(account)
   // Token 限额的禁用档命中且账号已被禁用：补一枚红色徽章回答「为什么是禁的」
   // —— 禁用动作本身不带「为什么」的标记，当前窗口的消耗读数就是证据（与后端
@@ -562,8 +394,9 @@ export function StatusCell({ account }: { account: AccountRecord }) {
         onCheckedChange={next => void setAccountEnabled(account.id, next)} />
       {tags.length ? (
         <div className='status-tags'>
-          {tags.map(tag => (
-            <Badge key={tag.text} shape='tag' variant={tag.kind === 'bad' ? 'destructive' : 'secondary'}
+          {tags.map((tag, index) => (
+            <Badge key={`${tag.kind}-${index}`} shape='tag'
+              variant={tag.kind === 'bad' ? 'destructive' : tag.kind === 'warn' ? 'warning' : 'secondary'}
               title={tag.title}>{tag.text}</Badge>
           ))}
         </div>
@@ -655,6 +488,13 @@ export function LimitsCell({ account, onClear }: {
  * 时刻，但上游随时可能作废）。判据是能力表的 `longLived` 位，不是「字段为空」。
  */
 export function ExpiryCell({ account }: { account: AccountRecord }) {
+  if (account.needsRelogin) {
+    return (
+      <Badge variant='destructive' shape='tag' title={accountReloginText(account)}>
+        {t('已失效')}
+      </Badge>
+    )
+  }
   const features = providerFeatures(providerOf(account))
   const expiresAt = features.edition ? expiryMillis(account.expiresAt) : tokenExpiryOf(account)
   const rows = credentialExpiryRowsOf(account, expiresAt)
@@ -697,14 +537,14 @@ function CredentialExpiryLine({ row }: { row: CredentialExpiryRow }) {
 }
 
 /**
- * 连接数：此刻正在使用这个账号的请求数（2 秒一轮的实时计数）。
+ * 连接数：此刻正在使用这个账号的请求数。
  * 口径与 OmniProxy 上游管理页的「连接」列一致 —— 有连接时显示数字、为 0 时**什么都不
  * 显示**（留空）。满屏的 0 会把少数几个真正在跑的账号淹没；要看「谁是 0」时空白本身
  * 就是答案。计数缺失（还没拉到、后端不可达）与 0 同样处理：把一个尚未知的值渲染成 0
  * 会读成「这个账号没在用」，而事实可能是「数据还没到」。
  */
 export function ConnectionsCell({ account }: { account: AccountRecord }) {
-  const value = connectionsOf(account.id)
+  const value = React.useSyncExternalStore(subscribe, () => connectionsOf(account.id))
   if (value <= 0) return null
   return (
     <span className='conn-count' title={t('{n} 个请求正在使用该账号（含还在下发内容的流式请求）', { n: value })}>
@@ -795,17 +635,19 @@ export function pendingPlansTitle(plans: Array<Record<string, unknown>>): string
  * 摘要文案刻意压到「数字 + 单位」，完整句（各钱包 / 套餐 / 到期）放进 title ——
  * 余额列是这张表里最窄的几列之一。
  */
-export function usageSummary(entry: UsageEntry): { text: string; kind: string; title: string } {
+export function usageSummary(entry: UsageEntry): { text: string; kind: string; title: string; noQuota?: boolean } {
   if (entry === undefined) return { text: t('未查询'), kind: 'muted', title: t('尚未查询该账号的余额') }
-  if (entry === null) return { text: t('查询中…'), kind: 'muted', title: t('正在查询') }
+  if (entry === null) return { text: '—', kind: 'muted', title: '' }
   const failure = usageFailureOf(entry)
   if (failure) {
-    return failure.notConfigured
-      ? { text: t('未配置'), kind: 'muted', title: t('{message}（去该账号的「设置」里填上查询凭证即可）', { message: failure.message }) }
+    return failure.notice
+      ? { text: failure.notice, kind: failure.noticeTone, title: failure.message }
       : { text: t('查询失败'), kind: 'bad', title: failure.message }
   }
   if (typeof entry !== 'object' || entry === null) return { text: t('无数据'), kind: 'muted', title: String(entry) }
   const data = entry as Record<string, unknown>
+  const empty = usageEmptyStateOf(data, t)
+  if (empty) return { text: empty.text, kind: 'muted', title: empty.detail }
   if (Object.prototype.hasOwnProperty.call(data, 'totalLeft')) {
     const total = data.unlimited ? '∞' : numberText(data.totalLeft)
     return {
@@ -818,11 +660,26 @@ export function usageSummary(entry: UsageEntry): { text: string; kind: string; t
   }
   if (Array.isArray(data.windows) && data.windows.length) {
     const windows = data.windows as Array<Record<string, unknown>>
+    const modelRows = usageModelQuotasOf(data)
     const missing = usageWarningsOf(data)
+    const headline = usageHeadlineAmountOf(data)
+    const unit = headline?.unit ? usageUnitLabel(headline.unit, t) : ''
+    const headlineText = headline && !headline.unlimited && headline.value !== null
+      ? t('可用 {value} {unit}', { value: numberText(headline.value), unit }).trim()
+      : headline?.unlimited
+        ? t('可用 {total}', { total: '∞' })
+        : t('分窗口额度')
     return {
-      text: t('分窗口额度'),
+      text: headlineText,
       kind: missing.length ? 'warn' : 'ok',
-      title: [...new Set([...usageSupplementReadingsOf(data, t, numberText), subscriptionText(data.subscription), ...windows.filter(row => row && typeof row === 'object').map(row => [usageWindowLabel(row.label, t), usageWindowView(row, t, numberText)].filter(Boolean).join(' ')), ...missing.map(line => t(line))].filter(Boolean))].join(' · '),
+      title: [...new Set([
+        headlineText !== t('分窗口额度') ? headlineText : '',
+        ...usageSupplementReadingsOf(data, t, numberText),
+        subscriptionText(data.subscription),
+        ...windows.filter(row => row && typeof row === 'object').map(row => [usageWindowLabel(row.label, t), usageWindowView(row, t, numberText)].filter(Boolean).join(' ')),
+        ...modelRows.map(item => [item.name || item.id, usageWindowView(item.row, t, numberText)].filter(Boolean).join(' ')),
+        ...missing.map(line => t(line)),
+      ].filter(Boolean))].join(' · '),
     }
   }
   if (Object.prototype.hasOwnProperty.call(data, 'available') || Array.isArray(data.wallets)) {
@@ -861,11 +718,10 @@ export function usageSummary(entry: UsageEntry): { text: string; kind: string; t
     // `usagePercent`：issue #242 的「可用 — %」）—— 此时读**钱包里的实际读数**
     // （`balance` + 自己的 `unit`），有可读的钱包就不再拼「—」。钱包也没有
     // （真读空了）才落回「—」，如实说没读到。
-    const fallbackWallet = data.available == null
-      ? wallets.find(wallet => numberOrNull(wallet?.balance) !== null)
-      : undefined
-    const available = data.availableView
-      ? String(data.availableView)
+    const fallbackWallet = data.available == null ? balanceWalletOf(wallets) : null
+    const availableView = usageAvailableViewOf(data, t)
+    const available = availableView
+      ? availableView
       : fallbackWallet
         ? t('可用 {value} {unit}', {
             value: numberText(fallbackWallet.balance),
@@ -878,12 +734,14 @@ export function usageSummary(entry: UsageEntry): { text: string; kind: string; t
       data.statisticsError ? t('订阅统计未读到：{error}', { error: String(data.statisticsError) }) : '',
     ].filter(Boolean)
     const supplement = usageSupplementReadingsOf(data, t, numberText)
-    const missingNumber = numberOrNull(data.available) === null && !fallbackWallet && !data.availableView
-    const knownView = missingNumber && supplement.length ? supplement[0] : available
+    const noQuota = isUsageNoQuota(data)
+    const missingNumber = numberOrNull(data.available) === null && !fallbackWallet && (!data.availableView || noQuota)
+    const knownView = missingNumber && supplement.length && !noQuota ? supplement[0] : available
     return {
       text: knownView + (missing.length ? ' ⚠' : ''),
       kind: missing.length ? 'warn' : missingNumber ? 'muted' : 'ok',
-      title: [...new Set([knownView, detail, readings, subscription, ...supplement, ...notes, ...missing].filter(Boolean))].join(' · '),
+      noQuota,
+      title: [...new Set([knownView, data.availableView ? String(data.availableView) : '', detail, readings, subscription, ...supplement, ...notes, ...missing].filter(Boolean))].join(' · '),
     }
   }
   return { text: t('无数据'), kind: 'muted', title: t('未返回可识别的余额数据') }
@@ -1143,14 +1001,9 @@ type UsageDetail = {
   missing: string[]
 }
 
-/** units.js 的公开面（本文件只读 formatTokens / formatInt）：量级词（万 / 亿 与 k / M）
- *  已按界面语言在那边一处处理，这里不再自己拼字面量。局部窄类型 + 转型而不是
- *  declare global —— wbUnits 是多页共享的桥，各岛各 declare 一份会撞 TS2717
- *  （同 report-charts 的处理）。 */
+/** units.js 的公开面：量级词（万 / 亿 与 k / M）按界面语言在桥内统一处理。 */
 type UnitsBridge = {
   formatTokens?: (value: unknown) => string
-  /** 千分位整数（组头合计在一万以内用它，与报表读数同一套数字分组） */
-  formatInt?: (value: unknown) => string
 }
 
 /**
@@ -1286,28 +1139,9 @@ function prominentTokenLimit(account: AccountRecord): React.ReactNode {
 }
 
 export function UsageCell({ account }: { account: AccountRecord }) {
-  const entry = usageEntryOf(account)
-  const failureStatus = supportsUsage(account) ? usageFailureStatusOf(account) : null
-  const lastUsage = failureStatus && entry && typeof entry === 'object' ? entry.lastUsage : null
-  if (!failureStatus || !lastUsage || typeof lastUsage !== 'object' || Array.isArray(lastUsage)) {
-    return <UsageReadingCell account={account} entry={entry} />
-  }
-  return (
-    <span className='usage-sum-wrap flex flex-col gap-1' title={failureStatus.detail}>
-      <UsageReadingCell account={account} entry={lastUsage as Record<string, unknown>} />
-      <span className='text-[11px] text-destructive whitespace-normal leading-snug' title={failureStatus.detail}>
-        {failureStatus.text}
-      </span>
-    </span>
-  )
-}
-
-function UsageReadingCell({ account, entry }: { account: AccountRecord; entry: UsageEntry }) {
-  const now = useDisplayClock()
+  const retry = React.useCallback(() => { void queryUsageOnce(account.id) }, [account.id])
+  const feedback = useUsageFeedbackState(account, retry)
   if (!supportsUsage(account)) {
-    // 访客账号与「这家没有余额概念」是两件不同的事，文案要分开：前者是
-    // 「这条账号本来就没有积分」，后者是「这一家没有查询能力」。写成同一句
-    // 会让用户以为智谱清言整家不支持余额（登录账号其实能查）。
     return (
       <span className='muted'
         title={account.isGuest === true
@@ -1315,14 +1149,29 @@ function UsageReadingCell({ account, entry }: { account: AccountRecord; entry: U
           : t('该提供商尚未接入余额查询')}>—</span>
     )
   }
+  const entry = usageEntryOf(account)
+  const failureStatus = usageFailureStatusOf(account)
+  const lastUsage = failureStatus && entry && typeof entry === 'object' ? entry.lastUsage : null
+  // 保留历史读数；查询中或失败时不清空旧值，也不在下方新增第二行，避免行高跳动
+  const reading = lastUsage && typeof lastUsage === 'object' && !Array.isArray(lastUsage)
+    ? lastUsage as Record<string, unknown>
+    : entry
+  return <UsageReadingCell account={account} entry={reading} feedback={feedback} />
+}
+
+function UsageReadingCell({ account, entry, feedback }: {
+  account: AccountRecord
+  entry: UsageEntry
+  feedback: UsageFeedbackState
+}) {
+  const now = feedback.now
+  const entryFailure = usageFailureOf(entry)
   const rawSummary = usageSummary(entry)
-  const creditRows = supportsCreditDetail(account) && !usageFailureOf(entry) ? creditRowsOf(entry, now) : []
+  const hasReading = !entryFailure && (rawSummary.kind === 'ok' || rawSummary.kind === 'warn' || rawSummary.noQuota === true)
+  const creditRows = supportsCreditDetail(account) && !entryFailure ? creditRowsOf(entry, now) : []
   const expiring = creditExpirySummaryOf(creditRows.flatMap(row => row.expiry ? [row.expiry] : []), now)
   const expiryText = creditExpiryText(expiring, t, numberText, creditExpiryUnitOf(entry))
   const summary = expiryText.detail ? { ...rawSummary, title: [rawSummary.title, expiryText.detail].filter(Boolean).join(' · ') } : rawSummary
-  // 限制器的跳过徽章：与后端选路过滤同一判据（balanceBlockedOf / tokenBlockedOf），
-  // 让「为什么这个账号不接请求」在界面上有处可看。禁用档不标 —— 那一档
-  // 状态列的「已禁用」开关就是答案；跳过档账号仍是启用的，不标就看不出。
   const blockedBadge = Array.isArray(account.limiterGroups) ? (
     <LimiterStatus account={account} onOpen={() => openSettingsDialog(account.id)} />
   ) : balanceBlockedOf(account, entry) ? (
@@ -1337,34 +1186,65 @@ function UsageReadingCell({ account, entry }: { account: AccountRecord; entry: U
     </Badge>
   ) : null
   const tokenSub = prominentTokenLimit(account)
-  // 「待生效 N 份」徽章：注意力只在读数可用（ok / warn）时才有意义 —— 查询失败 /
-  // 未配置那几档连读数都没有，挂一条「领到了几份」反而更让人糊涂。usageDetail 那一支
-  // （CodeArts）没有套餐清单，不画。
-  const pending = summary.kind === 'ok' || summary.kind === 'warn' ? pendingPlans(entry) : []
+  const pending = hasReading ? pendingPlans(entry) : []
   const pendingBadge = pending.length ? (
     <Badge variant='warning' shape='tag' title={pendingPlansTitle(pending)}>
       {t('待生效 {n} 份', { n: pending.length })}
     </Badge>
   ) : null
-  // 明细可能有到期时间但没有总余额；保留这类入口，失败和未配置时不挂空明细。
   const creditDetail = creditRows.length
     ? {
       rows: creditRows,
       now,
       expiryUnit: creditExpiryUnitOf(entry),
+      creditExpirySupported: supportsCreditExpiry(providerOf(account)),
       subscriptionLine: creditSubscriptionOf(entry),
       aggregate: usageAggregateOf(entry, t),
       kind: summary.kind,
       title: summary.title,
+      feedback,
     }
     : null
-  const windows = summary.kind === 'ok' || summary.kind === 'warn' ? usageWindows(entry) : []
-  if (windows.length) {
+  const isRemoteMode = Boolean(window.wbServerConnection)
+  const serverActiveClients = Array.isArray(account.localActiveClients)
+    ? account.localActiveClients.map(item => String(item || '').trim()).filter(Boolean)
+    : []
+  const remoteLocalClients = useRemoteLocalActiveClients(account)
+  const activeBadgeText = isRemoteMode
+    ? (remoteLocalClients.length && serverActiveClients.length
+        ? t('本机/远程当前')
+        : serverActiveClients.length
+          ? t('远程当前')
+          : remoteLocalClients.length
+            ? t('本机当前')
+            : '')
+    : (serverActiveClients.length ? t('当前账号') : '')
+  const activeBadgeTitle = isRemoteMode
+    ? (remoteLocalClients.length && serverActiveClients.length
+        ? t('本机：{local}；远程服务器：{remote}', { local: remoteLocalClients.join(' / '), remote: serverActiveClients.join(' / ') })
+        : serverActiveClients.length
+          ? t('远程服务器当前登录账号：{clients}', { clients: serverActiveClients.join(' / ') })
+          : remoteLocalClients.length
+            ? t('本机当前登录账号：{clients}', { clients: remoteLocalClients.join(' / ') })
+            : '')
+    : (serverActiveClients.length ? t('本机当前登录账号：{clients}', { clients: serverActiveClients.join(' / ') }) : '')
+  const localActiveBadge = activeBadgeText ? (
+    <Badge
+      variant='success'
+      shape='tag'
+      className='usage-window-current'
+      title={activeBadgeTitle}
+    >
+      {activeBadgeText}
+    </Badge>
+  ) : null
+  const windows = hasReading ? usageWindows(entry, now) : []
+  if (windows.length && !isSingleScalarBalanceWindows(entry, windows)) {
     const detail = creditDetail ? (
-      <CreditDetailButton variant='sum' {...creditDetail}>{t('积分明细')}</CreditDetailButton>
+      <CreditDetailButton variant='sum' {...creditDetail} feedback={undefined}>{t('积分明细')}</CreditDetailButton>
     ) : null
     return (
-      <UsageWindowsCell entry={entry} rows={windows} updatedAt={usageUpdatedAtOf(account)} creditDetail={detail}>
+      <UsageWindowsCell entry={entry} rows={windows} updatedAt={usageUpdatedAtOf(account)} now={now} creditDetail={detail} topBadge={localActiveBadge} feedback={feedback}>
         {blockedBadge}
         {pendingBadge}
         {tokenSub}
@@ -1372,44 +1252,52 @@ function UsageReadingCell({ account, entry }: { account: AccountRecord; entry: U
     )
   }
   if (supportsUsageDetail(account)) {
-    const usable = summary.kind === 'ok' || summary.kind === 'warn'
-    const detail = usable ? usageDetailOf(entry) : null
+    const detail = hasReading ? usageDetailOf(entry) : null
     if (detail) {
-      return <UsageDetailCell summary={summary} detail={detail} blockedBadge={blockedBadge} tokenSub={tokenSub} />
+      return <UsageDetailCell summary={summary} detail={detail} feedback={feedback} blockedBadge={blockedBadge} tokenSub={tokenSub} />
     }
-    // 还没查到 / 查询失败 / 没拼出明细：维持单行读数的老样子
     return (
-      <span className='usage-sum-wrap'>
-        <span className={`usage-sum ${summary.kind}`} title={summary.title}>{summary.text}</span>
+      <span className='usage-sum-wrap flex min-h-8 flex-col items-center justify-center gap-1'>
+        <UsagePlainInlinePill
+          text={summary.text}
+          kind={summary.kind}
+          title={summary.title}
+          empty={!hasReading}
+          noQuota={Boolean(summary.noQuota)}
+          notice={Boolean(entryFailure?.notice)}
+          feedback={feedback}
+        />
+        {localActiveBadge}
         {blockedBadge}
         {pendingBadge}
         {tokenSub}
       </span>
     )
   }
-  // 失败 / 未配置那些档不画进度条：读数本身就不是「还剩多少」，
-  // 给它配个进度条会把一句错误装饰成一条可信的读数
-  const pool = summary.kind === 'ok' || summary.kind === 'warn' ? usagePool(entry) : null
+  const pool = hasReading ? usagePool(entry) : null
   if (!pool) {
-    // 有明细时读数整行就是按钮（`.usage-toggle`，与 CodeArts 那格同款）；
-    // 没有时仍是那条不可点的纯读数
     return (
-      <span className='usage-sum-wrap'>
+      <span className='usage-sum-wrap flex min-h-8 flex-col items-center justify-center gap-1'>
         {creditDetail ? (
           <CreditDetailButton variant='sum' {...creditDetail}>{summary.text}</CreditDetailButton>
         ) : (
-          <span className={`usage-sum ${summary.kind}`} title={summary.title}>{summary.text}</span>
+          <UsagePlainInlinePill
+            text={summary.text}
+            kind={summary.kind}
+            title={summary.title}
+            empty={!hasReading}
+            noQuota={Boolean(summary.noQuota)}
+            notice={Boolean(entryFailure?.notice)}
+            feedback={feedback}
+          />
         )}
+        {localActiveBadge}
         {blockedBadge}
         {pendingBadge}
         {tokenSub}
       </span>
     )
   }
-  // ── 主额度桶：与逐窗口读数同一形态（标签 …… 读数 + 细线）──────────
-  // 原来是组件库 Progress（6px 主色条）挤在一行里，与旁边那些窗口读数的
-  // 3px 语义色细线不是一套；现在统一：套餐名单独一行（用户问得最多的那句
-  // 「这 1 亿是哪个活动给的」），下面一行读数 + 细线。
   const poolRow: UsageFlatRow = {
     name: pool.planName || '',
     view: pool.text,
@@ -1418,17 +1306,36 @@ function UsageReadingCell({ account, entry }: { account: AccountRecord; entry: U
     over: false,
     title: summary.title,
   }
+  const isRunning = feedback.phase === 'running' || feedback.phase === 'starting'
   return (
     <span className='usage-cell' title={summary.title}>
-      {/* 读数与细线一起住在按钮里：点哪都开明细（只让读数可点的话，
-          这一格里最显眼的那条又变成了难点中的东西） */}
       {creditDetail ? (
         <CreditDetailButton variant='pool' {...creditDetail}>
           <UsageFlatRowView row={poolRow} />
           {expiryText.badge ? <span className='usage-pool-soon'>{expiryText.badge}</span> : null}
         </CreditDetailButton>
       ) : (
-        <UsageFlatRowView row={poolRow} />
+        <div
+          className={cn(
+            'uq-pool-shell',
+            isRunning && 'is-running',
+            feedback.hasFailure && 'is-failed',
+            feedback.flashOk && 'is-flash-ok',
+            feedback.flashErr && 'is-flash-err',
+          )}
+        >
+          <div className='uq-pool-main'>
+            <UsageFlatRowView row={poolRow} />
+          </div>
+          {feedback.hasFailure ? (
+            <UsageFailurePopover feedback={feedback} variant='segment' hasReading />
+          ) : null}
+          {isRunning ? (
+            <div className='uq-shimmer-track' aria-hidden='true'>
+              <div className='uq-shimmer-bar' />
+            </div>
+          ) : null}
+        </div>
       )}
       {blockedBadge}
       {pendingBadge}
@@ -1437,23 +1344,18 @@ function UsageReadingCell({ account, entry }: { account: AccountRecord; entry: U
   )
 }
 
-/**
- * 余额格的明细形态（`usageDetail` 能力位）。
- *
- * hooks 只住在这个子组件里：`UsageCell` 对失败 / 未查询档有早退分支，
- * 把 useState 留在这里才不会踩「条件渲染后调 hook」的规则。
- *
- * 积分构成放进弹层，余额格保留套餐和总积分；锚点使用整行读数按钮。
- */
-function UsageDetailCell({ summary, detail, blockedBadge, tokenSub }: {
+function UsageDetailCell({ summary, detail, feedback, blockedBadge, tokenSub }: {
   summary: { text: string; kind: string; title: string }
   detail: UsageDetail
+  feedback: UsageFeedbackState
   blockedBadge: React.ReactNode
   /** Token 限制器的周期读数（余额格第二行；配了规则才有） */
   tokenSub: React.ReactNode
 }) {
   const [open, setOpen] = React.useState(false)
   const usable = summary.kind === 'ok' || summary.kind === 'warn'
+  const isRunning = feedback.phase === 'running' || feedback.phase === 'starting'
+  const isQueued = feedback.phase === 'queued'
   return (
     <span className={open ? 'usage-cell open' : 'usage-cell'}>
       <span className='usage-plan'>
@@ -1464,37 +1366,72 @@ function UsageDetailCell({ summary, detail, blockedBadge, tokenSub }: {
           ? <span className='plan-sub' title={t('套餐积分的重置日期')}>{t('重置 {date}', { date: detail.resetDate })}</span>
           : null}
       </span>
-      <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger
-          render={<Button size='default' variant='ghost' type='button' className={`usage-toggle ${summary.kind}`}
-            title={summary.title} aria-label={t('积分明细')} />}
-        >
-          <span className='val'>{summary.text}</span>
-          <span className='caret' aria-hidden>▾</span>
-        </PopoverTrigger>
-        {/* `align='center'`：与 accounts-credit-detail / accounts-limit-detail
-            同一处置 —— 余额格的按钮靠右，'end' 会把弹层甩到表格右外侧。 */}
-        <PopoverContent align='center' sideOffset={6} className='usage-pop w-[288px]'>
-          {detail.total !== null ? (
-            <div className='usage-pop-total'>
-              <span className='k'>{t('总积分')}</span>
-              <span className='v'>{numberText(detail.total)} <small>{detail.unit}</small></span>
-            </div>
-          ) : null}
-          {usable && detail.missing.length
-            ? detail.missing.map(line => <div key={line} className='usage-pop-missing' title={line}>{line}</div>)
-            : null}
-          {detail.credit.length ? (
-            <>
-              <div className='usage-pop-group'>{t('积分')}</div>
-              {detail.credit.map(row => <UsageDetailRowView key={row.name} row={row} />)}
-            </>
-          ) : null}
-          {!detail.credit.length && detail.total === null ? (
-            <Empty className='usage-pop-empty'>{t('未返回可识别的余额数据')}</Empty>
-          ) : null}
-        </PopoverContent>
-      </Popover>
+      <div
+        className={cn(
+          'uq-pill-shell',
+          isRunning && 'is-running',
+          isQueued && 'is-queued',
+          feedback.hasFailure && 'is-failed',
+          feedback.flashOk && 'is-flash-ok',
+          feedback.flashErr && 'is-flash-err',
+        )}
+      >
+        <Popover open={open} onOpenChange={setOpen}>
+          <PopoverTrigger
+            render={
+              <button
+                type='button'
+                className='uq-pill-main'
+                title={feedback.lastSuccessAt
+                  ? [summary.title, t('上次成功查询：{time}', { time: formatTime(feedback.lastSuccessAt) })].filter(Boolean).join('\n')
+                  : summary.title}
+                aria-label={t('积分明细')}
+              />
+            }
+          >
+            <span className='uq-pill-left'>
+              <span className={cn('uq-pill-val', summary.kind)}>{summary.text}</span>
+              <UsageDeltaChip feedback={feedback} />
+            </span>
+            <span className='uq-pill-right'>
+              <UsageInlineRightStatus feedback={feedback} showCaret separator={false} />
+            </span>
+          </PopoverTrigger>
+          <PopoverContent align='center' sideOffset={6} className='usage-pop w-[288px]'>
+            {detail.total !== null ? (
+              <div className='usage-pop-total'>
+                <span className='k'>{t('总积分')}</span>
+                <span className='v'>{numberText(detail.total)} <small>{detail.unit}</small></span>
+              </div>
+            ) : null}
+            {usable && detail.missing.length
+              ? detail.missing.map(line => <div key={line} className='usage-pop-missing' title={line}>{line}</div>)
+              : null}
+            {detail.credit.length ? (
+              <>
+                <div className='usage-pop-group'>{t('积分')}</div>
+                {detail.credit.map(row => <UsageDetailRowView key={row.name} row={row} />)}
+              </>
+            ) : null}
+            {!detail.credit.length && detail.total === null ? (
+              <Empty className='usage-pop-empty'>{t('未返回可识别的余额数据')}</Empty>
+            ) : null}
+            {feedback.lastSuccessAt ? (
+              <div className='mt-2 border-t border-hairline pt-2 text-[10.5px] text-subtle'>
+                {t('上次成功查询：{time}', { time: formatTime(feedback.lastSuccessAt) })}
+              </div>
+            ) : null}
+          </PopoverContent>
+        </Popover>
+        {feedback.hasFailure ? (
+          <UsageFailurePopover feedback={feedback} variant='segment' hasReading />
+        ) : null}
+        {isRunning ? (
+          <div className='uq-shimmer-track' aria-hidden='true'>
+            <div className='uq-shimmer-bar' />
+          </div>
+        ) : null}
+      </div>
       {blockedBadge}
       {tokenSub}
     </span>
@@ -1600,6 +1537,7 @@ export function AccountCell({ account, namesHidden }: { account: AccountRecord; 
 
 
 export function ProxyCell({ account }: { account: AccountRecord }) {
+  React.useSyncExternalStore(subscribeProxyPool, () => JSON.stringify([proxyPoolSnapshot(), poolError()]))
   const proxy = account.proxy
   const source = proxy?.config?.source || proxy?.source
   const label = proxy?.label || (source === 'custom' ? t('自定义代理') : t('已设置'))
@@ -1619,8 +1557,8 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
     // 地址是后端解析出来的实时值（见 poolItemLabel）。同一格里多条目同名时
     // 地址是唯一能分辨它们的读数，不能只写名字。
     //
-    // 禁用项**置灰不可选**：选它只会「保存成功 → 解析失败 → 回退直连」，
-    // 用户看到的是「代理已禁用」这种事后解释。要改就去「网络代理」页启用它。
+    // 禁用项置灰不可选，避免保存后才因代理解析失败中断请求。
+    // 要启用请去「网络代理」页。
     // （当前值恰好是禁用项时照常显示 —— 触发器读的是这一项的 label，含「已禁用」）
     items.push({
       value: `${POOL_VALUE_PREFIX}${item.id}`,
@@ -1645,20 +1583,20 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
     // 补位项：不带动任何写操作（PROXY_CUSTOM_CURRENT 在 applyProxyPick 里被忽略），
     // 只是把当前值原样显示出来。轮询档不加前缀 —— 后端给的 label 本身就是
     // 「轮询全部代理（N 个出口）」这种完整一句话（见 describe_account_proxy）
-    const prefix = source === 'clash' ? t('Clash 出口：') : source === 'custom' ? t('自定义：') : ''
+    const prefix = source === 'clash' ? t('EasyClash 出口：') : source === 'custom' ? t('自定义：') : ''
     items.push({ value: PROXY_CUSTOM_CURRENT, label: `${prefix}${label}${broken ? t('（不可用）') : ''}` })
   } else if (source === 'pool' && !poolItems.some(item => `${POOL_VALUE_PREFIX}${item.id}` === current)) {
-    // 池引用但条目已不在池里（被删 / Clash 侧删了出口）：补位显示当前值
+    // 池引用但条目已不在池里（被删 / EasyClash 侧删了出口）：补位显示当前值
     items.push({ value: current, label: `${label}${broken ? t('（不可用）') : ''}` })
   }
   items.push({ value: PROXY_CUSTOM_EDIT, label: t('自定义代理…') })
 
   const title = broken
-    ? t('代理不可用：{error}（转发时会回退直连）；选「自定义代理…」去修改', { error: broken })
+    ? t('代理不可用：{error}（不会自动改为直连）；选「自定义代理…」去修改', { error: broken })
     : source === 'rotate'
       ? t('当前：{label}（每条请求换一个出口）；「自定义代理…」打开完整设置', { label })
       : source === 'clash'
-        ? t('当前：{label}（Clash Verge 直接引用）；可在「网络代理」页同步端点后改选', { label })
+        ? t('当前：{label}（EasyClash 直接引用）；可在「网络代理」页同步端点后改选', { label })
         : source === 'custom'
           ? t('当前：{label}（未经过代理池 —— 可在「网络代理」页添加相同地址后来这里改选）', { label })
           : t('当前：{label}；选项来自「网络代理」页；「自定义代理…」打开完整设置', {
@@ -1667,7 +1605,7 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   const selected = items.find(item => item.value === current)
 
   return (
-    <Select value={current} onValueChange={value => void applyProxyPick(account.id, String(value), current)}>
+    <Select value={current} onValueChange={value => void applyProxyPick(account.id, value, current)}>
       {/* 代理解析失败时整格标红：旧实现靠 `.cell-proxy.err .select-trigger` 那条 CSS，
           换成组件库的 Select 之后触发器没有 .select-trigger 这个类名（它走 data-slot），
           所以把描边色直接写在工具类上（见最终报告里变死的 CSS） */}
@@ -1701,18 +1639,109 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
  * 也是入口（点开同一个套餐明细弹窗），账号页这颗是重复的。）
  */
 export function ActionsCell({ account, atFront }: { account: AccountRecord; atFront: boolean }) {
-  const [usageBusy, setUsageBusy] = React.useState(false)
+  const store = getStore()
+  const task = store.usageTasks.get(account.id)
+  const usageStarting = store.usageStarting.has(account.id)
+  const isRunning = usageStarting || task?.status === 'running'
+  const isQueued = !isRunning && task?.status === 'queued'
   const canUsage = supportsUsage(account)
+  const hasFailure = canUsage && !isRunning && !isQueued && (
+    task?.status === 'timeout'
+    || task?.status === 'failed'
+    || task?.status === 'config_changed'
+    || Boolean(usageFailureStatusOf(account))
+  )
+  const settlement = canUsage ? usageSettlementOf(account.id) : undefined
+  const isSuccessSettlement = Boolean(
+    settlement && (settlement.outcome === 'updated' || settlement.outcome === 'unchanged'),
+  )
+  const needsButtonClock = canUsage && !isRunning && !isQueued && !hasFailure && isSuccessSettlement
+    && Boolean(settlement && Date.now() - settlement.settledAt < USAGE_BUTTON_FLASH_MS + 350)
+  const flashNow = useUsageLiveClock(needsButtonClock)
+  const justDoneOk = canUsage && !isRunning && !isQueued && !hasFailure && isSuccessSettlement
+    && Boolean(settlement && flashNow - settlement.settledAt < USAGE_BUTTON_FLASH_MS)
+
+  const handleUsageClick = () => {
+    if (isRunning || isQueued) {
+      if (!usageStarting) void cancelUsageQuery(account.id)
+      return
+    }
+    void queryUsageOnce(account.id)
+  }
 
   return (
     <div className='acct-actions'>
+      <DesktopLaunchButton account={account} />
       {canUsage ? (
-        <Button variant='outline' size='xs' disabled={usageBusy}
-          title={t('查询该账号剩余余额（读数显示在余额列）')}
-          onClick={() => {
-            setUsageBusy(true)
-            void queryUsageOnce(account.id).finally(() => setUsageBusy(false))
-          }}>{t('余额')}</Button>
+        <Button
+          variant='outline'
+          size='xs'
+          disabled={usageStarting}
+          className={cn(
+            'uq-act-usage',
+            usageStarting && 'is-starting',
+            !usageStarting && isRunning && 'is-running is-cancellable',
+            isQueued && 'is-queued is-cancellable',
+            justDoneOk && 'is-done-ok',
+            hasFailure && 'is-retry',
+          )}
+          title={
+            usageStarting
+              ? t('正在启动余额查询…')
+              : isRunning
+                ? t('正在查询余额，点击可取消本次查询')
+                : isQueued
+                  ? t('排队等待查询，点击可移出队列')
+                  : justDoneOk
+                    ? t('已更新')
+                    : hasFailure
+                      ? t('上次查询未成功，点击重新查询余额')
+                      : t('查询该账号剩余余额（读数显示在余额列）')
+          }
+          onClick={handleUsageClick}
+        >
+          <span className='uq-btn-sizer' aria-hidden='true'>{t('余额')}</span>
+          {isRunning ? (
+            <span className='uq-btn-track' aria-hidden='true'>
+              <span className='uq-btn-shimmer' />
+            </span>
+          ) : null}
+          {usageStarting ? (
+            <span className='uq-btn-face'>
+              <Spinner className='size-3' />
+            </span>
+          ) : isRunning ? (
+            <>
+              <span className='uq-btn-face uq-btn-idle'>
+                <Spinner className='size-3' />
+              </span>
+              <span className='uq-btn-face uq-btn-hover'>
+                <span>{t('取消')}</span>
+              </span>
+            </>
+          ) : isQueued ? (
+            <>
+              <span className='uq-btn-face uq-btn-idle'>
+                <ClockSmallIcon size={12} />
+              </span>
+              <span className='uq-btn-face uq-btn-hover'>
+                <span>{t('取消')}</span>
+              </span>
+            </>
+          ) : justDoneOk ? (
+            <span className='uq-btn-face'>
+              <CheckMarkSmallIcon size={12.5} />
+            </span>
+          ) : hasFailure ? (
+            <span className='uq-btn-face'>
+              <span>{t('重查')}</span>
+            </span>
+          ) : (
+            <span className='uq-btn-face'>
+              <span>{t('余额')}</span>
+            </span>
+          )}
+        </Button>
       ) : null}
       <Button variant='outline' size='xs' title={t('备注名 / 启用 / 代理')}
         onClick={() => openSettingsDialog(account.id)}>{t('设置')}</Button>
@@ -1732,14 +1761,13 @@ export function ActionsCell({ account, atFront }: { account: AccountRecord; atFr
  * 顺序（不改启用状态），排在它之后；「并发上限」是账号属性（标签里带当前值）；
  * 「删除账号」同样最重，排在最后并加一条分隔线。首尾两项都标 danger：它们会立刻改变
  * 转发可用性。
- * 「刷新 Token」按 `hasRefreshToken` 决定（桌面端账号的记录里不落 refreshToken，
- * 所以这一项对它不出现 —— 手动刷新走的是「不过期就原样返回」的路径）。
  */
 export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront: boolean }) {
   const [open, setOpen] = React.useState(false)
   const enabled = isEnabled(account)
-  const sortActive = groupSortRules(providerOf(account)).some(rule => rule.on)
+  const sortActive = activeGroupSortRules(providerOf(account), groupSortRules(providerOf(account))).length > 0
   const maxConcurrent = Number(account.maxConcurrent) || 0
+  const maxRpm = Number(account.maxRpm) || 0
   const itemClass = 'w-full justify-start px-2 font-normal'
   const dangerClass = `${itemClass} text-destructive hover:text-destructive`
 
@@ -1748,6 +1776,15 @@ export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront
       <PopoverTrigger render={<Button variant='outline' size='xs' title={t('更多操作')} />}>⋯</PopoverTrigger>
       <PopoverContent align='end' sideOffset={4} className='w-[172px] p-1.5'>
         <div className='flex flex-col gap-0.5'>
+          {usageTaskPending(getStore().usageTasks.get(account.id)) ? (
+            <>
+              <Button variant='ghost' size='sm' className={itemClass}
+                onClick={() => { setOpen(false); void cancelUsageQuery(account.id) }}>{t('取消余额查询')}</Button>
+              <Button variant='ghost' size='sm' className={itemClass}
+                title={t('停止旧查询，按当前配置重新查询余额')}
+                onClick={() => { setOpen(false); void queryUsageOnce(account.id) }}>{t('中断并重新查询')}</Button>
+            </>
+          ) : null}
           <Button variant='ghost' size='sm' className={dangerClass}
             onClick={() => { setOpen(false); void setAccountEnabled(account.id, !enabled) }}>
             {enabled ? t('禁用') : t('启用')}
@@ -1762,13 +1799,23 @@ export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront
             onClick={() => { setOpen(false); openSettingsDialog(account.id) }}>
             {t('并发上限：{value}', { value: maxConcurrent > 0 ? maxConcurrent : t('不限') })}
           </Button>
-          {account.desktop !== true && (account.canRefresh === true || account.hasRefreshToken === true) ? (
-            <Button variant='ghost' size='sm' className={itemClass} disabled={account.needsRelogin === true}
-              title={account.needsRelogin ? accountReloginText(account) : undefined}
-              onClick={() => { setOpen(false); shared().wbApp?.runAccountAction?.('refresh', account.id) }}>
-              {t('刷新 Token')}
-            </Button>
-          ) : null}
+          <Button variant='ghost' size='sm' className={itemClass}
+            title={t('在账号设置的「基本」分组里设置该账号每分钟最大请求数（RPM）与排队等待时长')}
+            onClick={() => { setOpen(false); openSettingsDialog(account.id) }}>
+            {t('请求速率：{value}', { value: maxRpm > 0 ? t('{n} 次/分', { n: maxRpm }) : t('不限') })}
+          </Button>
+          <Button variant='ghost' size='sm' className={itemClass} disabled={!enabled}
+            title={enabled ? t('发送一次极简对话以启动该账号的重置倒计时') : t('已禁用的账号无法预热')}
+            onClick={() => {
+              setOpen(false)
+              openManualWarmupDialog(t('预热账号 · {name}', { name: displayNameOf(account) || account.id }), [account.id])
+            }}>
+            {t('立即预热')}
+          </Button>
+          <Button variant='ghost' size='sm' className={itemClass}
+            onClick={() => { setOpen(false); shared().wbApp?.runAccountAction?.('refresh', account.id) }}>
+            {t('刷新 Token')}
+          </Button>
           <Button variant='ghost' size='sm' className={itemClass}
             title={t('将这个账号及其登录凭证保存为单独的 JSON 文件')}
             onClick={() => { setOpen(false); void exportAccountFiles({ id: account.id }) }}>
@@ -1800,12 +1847,15 @@ export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront
  * 各列的对齐类（ta-*）由 syncStaticHead 统一贴（它按用户配置给），所以这里不写 ——
  * 写了反而会与它的结果打架。数据行相反：完全按 visibleColumns() 逐列渲染。
  */
-export function TableHead({ namesHidden, allPicked, somePicked, disabled, onToggleAll }: {
+export function TableHead({ namesHidden, allPicked, somePicked, disabled, onToggleAll, selectionLabel, burnSortDesc, onToggleBurnSort }: {
   namesHidden: boolean
   allPicked: boolean
   somePicked: boolean
   disabled: boolean
   onToggleAll: (picked: boolean) => void
+  selectionLabel?: string
+  burnSortDesc?: boolean
+  onToggleBurnSort?: () => void
 }) {
   const grip = <span className='col-grip' title={t('拖动调整列宽（双击还原）')} />
   return (
@@ -1814,8 +1864,8 @@ export function TableHead({ namesHidden, allPicked, somePicked, disabled, onTogg
         <UiTableHead className='cell-pick' data-col='pick'>
           {/* 表头这颗「全选」与批量栏那颗是**同一个选择**（表头入口是表格化之后补的） */}
           <Checkbox id='acct-select-all' checked={allPicked} indeterminate={!allPicked && somePicked}
-            disabled={disabled} aria-label={t('全选当前筛选结果')}
-            title={t('全选 / 取消全选当前筛选结果（与批量栏同一个选择）')}
+            disabled={disabled} aria-label={selectionLabel || t('选择本页账号')}
+            title={selectionLabel || t('选择本页账号')}
             onCheckedChange={next => onToggleAll(next)} />
         </UiTableHead>
         <UiTableHead className='cell-order' data-col='order'>
@@ -1853,6 +1903,21 @@ export function TableHead({ namesHidden, allPicked, somePicked, disabled, onTogg
         </UiTableHead>
         <UiTableHead className='cell-usage' data-col='usage'>
           <span className='th-label'>{t('余额')}</span>{grip}
+        </UiTableHead>
+        <UiTableHead className='cell-dailyburn' data-col='dailyburn'>
+          <button
+            type='button'
+            className={cn('dcb-th-sort', burnSortDesc && 'is-active')}
+            title={burnSortDesc
+              ? t('当前按今日消耗从高到低查看（不改转发顺位），点击恢复默认顺序')
+              : t('点击按今日消耗从高到低查看（仅调整当前视图展示，不改转发顺位）')}
+            aria-pressed={burnSortDesc}
+            onClick={() => onToggleBurnSort?.()}
+          >
+            <span>{t('今日消耗')}</span>
+            <span aria-hidden='true'>{burnSortDesc ? '↓' : '⇅'}</span>
+          </button>
+          {grip}
         </UiTableHead>
         {/* 最后一列不给把手：它绝对定位在右缘，钉在表格右缘会顶出一条横向滚动条 */}
         <UiTableHead className='cell-actions' data-col='actions'><span className='th-label'>{t('操作')}</span></UiTableHead>

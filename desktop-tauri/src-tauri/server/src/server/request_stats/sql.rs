@@ -58,9 +58,11 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection};
 use serde_json::Value;
 
-use super::record::{AttemptDetail, RequestEntry, RequestQuery, RunningProgress, SensitiveHit};
-use super::report::{normalize_status_filter, SummaryRow};
+use super::record::{AttemptDetail, RequestEntry, RequestListRow, RequestQuery, RunningProgress, SensitiveHit};
+use super::report::normalize_status_filter;
+pub(super) use super::cache_report::{select_heatmap_buckets, select_summary_rows, sum_cache_windows};
 
+mod query_fast;
 mod raw;
 pub(super) use raw::{
     count_raw, count_raw_matching, count_upstream_raw, delete_raw_matching, select_raw, trim_raw_rows,
@@ -79,24 +81,45 @@ pub(super) const REQUEST_COLUMNS: &str = "id, ts, model, account_id, account_nam
      first_response_ms, attempts, error, prompt_tokens, completion_tokens, total_tokens, \
      cache_read_tokens, provider, client_model, upstream_model, attempt_details, sensitive_hits, \
      client_reasoning, upstream_reasoning, phase, phase_started_at, is_test, route, client, \
-     api_key_id, api_key_name, api_key_source, credit, client_evidence";
+     api_key_id, api_key_name, api_key_source, credit, client_evidence, \
+     cache_creation_tokens, cache_creation_1h_tokens, cost_usd, privacy_hits, origin, \
+     client_protocol, upstream_protocol, is_stream, reasoning_tokens, decode_tokens, decode_ms, decode_status, \
+     downstream_request_id, upstream_request_id";
 
-/// 报表窄列查询的列顺序 —— **与 `db::schema` 的 `idx_requests_summary` 列序一致**
-/// （索引是 `ts, is_test` 前缀 + 这里的后 5 列），改任一侧都要回来对一眼。
-///
-/// 报表侧的明细只服务两件事：近 24 小时逐小时趋势（本文件的
-/// [`select_summary_rows`]）与四档命中率（已由 [`sum_cache_windows`] 在 SQL 侧
-/// 算完，不再搬行）。两件事合起来只碰这 6 列，而 `requests` 一行里另外那些列
-/// （`route` 在实测库里平均 1.5 KB、`attempt_details` / `sensitive_hits` 各是
-/// JSON 数组文本…）报表一个都用不上 —— 按 [`REQUEST_COLUMNS`] 全列读，等于把
-/// 「读 24 小时的统计口径」变成「读 24 小时里躺在行内的十几 MB 无关字节」，
-/// 这正是本次改造要消掉的主要开销（同一份数据实测：全列读 273 ms、窄列读
-/// 98 ms，Rust 侧比例相同）。
-///
-/// `is_test` 只在 WHERE 里出现（报表恒排除测试流量），不进结构体，所以不在这
-/// 份列清单里 —— 它在索引中排在 `ts` 之后、这 5 列之前。
-const SUMMARY_COLUMNS: &str =
-    "ts, model, upstream_model, total_tokens, cache_read_tokens, prompt_tokens";
+/// 列表页轻量查询列：跳过四个大 JSON 文本列，仅在 SQL 里判定极轻量布尔/字符串提示，
+/// 彻底省掉整页行上的 JSON 解析与超大对象序列化开销。
+pub(super) const REQUEST_LIST_SELECT: &str = "row_id, id, ts, model, account_id, account_name, status, \
+     duration_ms, first_response_ms, attempts, error, prompt_tokens, completion_tokens, total_tokens, \
+     cache_read_tokens, provider, client_model, upstream_model, client_reasoning, upstream_reasoning, \
+     phase, phase_started_at, is_test, client, api_key_id, api_key_name, api_key_source, credit, \
+     CASE WHEN route IS NOT NULL THEN 1 ELSE 0 END AS has_route, \
+     CASE WHEN route IS NOT NULL AND instr(route, 'visionCompatibility') > 0 AND json_valid(route) \
+          THEN COALESCE(json_extract(route, '$.visionCompatibility.mode'), '') ELSE '' END AS vision_mode, \
+     CASE WHEN sensitive_hits <> '' AND sensitive_hits <> '[]' THEN 1 ELSE 0 END AS has_sensitive_hits, \
+     CASE WHEN attempts > 1 OR (attempt_details <> '' AND attempt_details <> '[]' \
+          AND (instr(attempt_details, '\"retries\":[{') > 0 OR instr(attempt_details, '\"notice\":\"') > 0)) \
+          THEN 1 ELSE 0 END AS has_process_facts, \
+     CASE WHEN attempts <= 1 AND attempt_details <> '' AND attempt_details <> '[]' \
+          AND instr(attempt_details, '\"retries\":[{') > 0 AND json_valid(attempt_details) \
+          THEN COALESCE(json_array_length(json_extract(attempt_details, '$[0].retries')), 0) ELSE 0 END AS internal_retries, \
+     CASE WHEN client_evidence <> '' AND client_evidence <> '{}' AND json_valid(client_evidence) \
+          AND COALESCE(json_extract(client_evidence, '$.method'), '') <> '' THEN 1 ELSE 0 END AS has_client_evidence, \
+     CASE WHEN client_evidence <> '' AND client_evidence <> '{}' AND json_valid(client_evidence) \
+          THEN COALESCE(json_extract(client_evidence, '$.clientName'), '') ELSE '' END AS recorded_client_name, \
+     CASE WHEN client_evidence <> '' AND client_evidence <> '{}' AND json_valid(client_evidence) \
+          THEN COALESCE(json_extract(client_evidence, '$.userAgent'), '') ELSE '' END AS client_user_agent, \
+     cache_creation_tokens, cache_creation_1h_tokens, cost_usd, \
+     CASE WHEN privacy_hits <> '' AND privacy_hits <> '[]' THEN 1 ELSE 0 END AS has_privacy_hits, \
+     CASE WHEN privacy_hits <> '' AND privacy_hits <> '[]' AND instr(privacy_hits, '\"block\"') > 0 THEN 'block' \
+          WHEN privacy_hits <> '' AND privacy_hits <> '[]' AND instr(privacy_hits, '\"mask\"') > 0 THEN 'mask' \
+          WHEN privacy_hits <> '' AND privacy_hits <> '[]' AND instr(privacy_hits, '\"warn\"') > 0 THEN 'warn' \
+          ELSE '' END AS privacy_action, origin, client_protocol, upstream_protocol, \
+     is_stream, reasoning_tokens, decode_tokens, decode_ms, \
+     CASE WHEN sensitive_hits <> '' AND sensitive_hits <> '[]' AND json_valid(sensitive_hits) \
+          THEN COALESCE(json_array_length(sensitive_hits), 0) ELSE 0 END AS sensitive_hit_count, \
+     CASE WHEN privacy_hits <> '' AND privacy_hits <> '[]' AND json_valid(privacy_hits) \
+          THEN COALESCE(json_array_length(privacy_hits), 0) ELSE 0 END AS privacy_hit_count, decode_status, \
+     downstream_request_id, upstream_request_id";
 
 // `request_daily`（按天聚合）那一支的列常量、编解码与读-改-写语句在
 // `daily.rs` —— 两张表的语句分文件后各自独立演化。
@@ -172,6 +195,78 @@ pub(super) fn decode_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         // 末列是 schema v23 加的（积分消耗）；旧行 / 没上报的行是 NULL ——
         // 读成 None，与「上报了 0」分开（前端前者显示「—」）。
         credit: row.get(29)?,
+        cache_creation_tokens: row.get::<_, Option<i64>>(31)?.unwrap_or(0),
+        cache_creation_1h_tokens: row.get::<_, Option<i64>>(32)?.unwrap_or(0),
+        cost_usd: row.get(33)?,
+        privacy_hits: decode_json_list(&row.get::<_, String>(34)?),
+        origin: row.get(35)?,
+        client_protocol: row.get(36)?,
+        upstream_protocol: row.get(37)?,
+        is_stream: row.get::<_, Option<i64>>(38)?.map(|value| value != 0),
+        reasoning_tokens: row.get::<_, Option<i64>>(39)?.unwrap_or(0),
+        decode_tokens: row.get(40)?,
+        decode_ms: row.get(41)?,
+        decode_status: row.get::<_, Option<String>>(42)?.unwrap_or_default(),
+        downstream_request_id: row.get::<_, Option<String>>(43)?.unwrap_or_default(),
+        upstream_request_id: row.get::<_, Option<String>>(44)?.unwrap_or_default(),
+    })
+}
+
+pub(super) fn decode_request_list(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestListRow> {
+    Ok(RequestListRow {
+        row_id: row.get(0)?,
+        id: row.get(1)?,
+        ts: row.get(2)?,
+        model: row.get(3)?,
+        account_id: row.get(4)?,
+        account_name: row.get(5)?,
+        status: row.get(6)?,
+        duration_ms: row.get(7)?,
+        first_response_ms: row.get(8)?,
+        attempts: row.get(9)?,
+        error: row.get(10)?,
+        prompt_tokens: row.get(11)?,
+        completion_tokens: row.get(12)?,
+        total_tokens: row.get(13)?,
+        cache_read_tokens: row.get(14)?,
+        provider: row.get(15)?,
+        client_model: row.get(16)?,
+        upstream_model: row.get(17)?,
+        client_reasoning: row.get(18)?,
+        upstream_reasoning: row.get(19)?,
+        phase: row.get(20)?,
+        phase_started_at: row.get(21)?,
+        is_test: row.get::<_, i64>(22)? != 0,
+        client: row.get(23)?,
+        api_key_id: row.get(24)?,
+        api_key_name: row.get(25)?,
+        api_key_source: row.get(26)?,
+        credit: row.get(27)?,
+        has_route: row.get::<_, i64>(28)? != 0,
+        vision_mode: row.get(29)?,
+        has_sensitive_hits: row.get::<_, i64>(30)? != 0,
+        has_process_facts: row.get::<_, i64>(31)? != 0,
+        internal_retries: row.get(32)?,
+        has_client_evidence: row.get::<_, i64>(33)? != 0,
+        recorded_client_name: row.get(34)?,
+        client_user_agent: row.get(35)?,
+        cache_creation_tokens: row.get::<_, Option<i64>>(36)?.unwrap_or(0),
+        cache_creation_1h_tokens: row.get::<_, Option<i64>>(37)?.unwrap_or(0),
+        cost_usd: row.get(38)?,
+        has_privacy_hits: row.get::<_, i64>(39)? != 0,
+        privacy_action: row.get(40)?,
+        origin: row.get(41)?,
+        client_protocol: row.get(42)?,
+        upstream_protocol: row.get(43)?,
+        is_stream: row.get::<_, Option<i64>>(44)?.map(|value| value != 0),
+        reasoning_tokens: row.get::<_, Option<i64>>(45)?.unwrap_or(0),
+        decode_tokens: row.get(46)?,
+        decode_ms: row.get(47)?,
+        sensitive_hit_count: row.get(48)?,
+        privacy_hit_count: row.get(49)?,
+        decode_status: row.get::<_, Option<String>>(50)?.unwrap_or_default(),
+        downstream_request_id: row.get::<_, Option<String>>(51)?.unwrap_or_default(),
+        upstream_request_id: row.get::<_, Option<String>>(52)?.unwrap_or_default(),
     })
 }
 
@@ -204,17 +299,77 @@ fn encode_optional_json(value: &serde_json::Value) -> SqlValue {
 
 // ─── 过滤条件 → SQL ─────────────────────────────────────────
 
+pub(super) const SQL_SUCCESS: &str = "status >= 200 AND status < 300 AND error IS NULL";
+pub(super) const SQL_FAILED: &str = "(status <> 0 AND (status < 200 OR status >= 300 OR error IS NOT NULL))";
+const SQL_STREAM: &str = "(is_stream = 1 OR (is_stream IS NULL AND first_response_ms IS NOT NULL AND first_response_ms > 0 AND duration_ms > first_response_ms))";
+pub(super) const SQL_NON_STREAM: &str = "(is_stream = 0)";
+pub(super) const SQL_EVENT_RETRY: &str = "(attempts > 1 OR (attempt_details <> '' AND attempt_details <> '[]' AND (instr(attempt_details, '\"retries\":[{') > 0 OR instr(attempt_details, '\"notice\":\"') > 0)))";
+pub(super) const SQL_EVENT_SENSITIVE: &str = "(sensitive_hits <> '' AND sensitive_hits <> '[]')";
+pub(super) const SQL_EVENT_PRIVACY: &str = "(privacy_hits <> '' AND privacy_hits <> '[]')";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFilter {
+    Stream,
+    NonStream,
+}
+
+fn normalize_stream_filter(value: Option<&str>) -> Option<StreamFilter> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "stream" => Some(StreamFilter::Stream),
+        "non_stream" => Some(StreamFilter::NonStream),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventFilter {
+    Retry,
+    Sensitive,
+    Privacy,
+}
+
+fn normalize_event_filter(value: Option<&str>) -> Option<EventFilter> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "retry" => Some(EventFilter::Retry),
+        "sensitive" => Some(EventFilter::Sensitive),
+        "privacy" => Some(EventFilter::Privacy),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FilteredSummary {
+    pub total: usize,
+    pub completed: usize,
+    pub ok: usize,
+    pub failed: usize,
+    pub running: usize,
+    pub stream: usize,
+    pub non_stream: usize,
+    pub retried: usize,
+    pub sensitive: usize,
+    pub privacy: usize,
+    pub cost_usd: Option<f64>,
+}
+
 /// 一次查询的**筛选计划**：WHERE 片段 + 绑定值。
 ///
 /// 查询、清理和预览共用一份筛选计划。
 /// 旧实现是两处共用同一个 `matches_filter` 函数，现在共用的层次更靠下：连 SQL 的
 /// WHERE 片段都是同一份，两处不可能漂移。
 /// `offset` / `limit` 是分页参数、不是筛选条件，所以不在这里。
+#[derive(Clone, PartialEq)]
 pub(super) struct FilterPlan {
     /// `WHERE ...` 片段；无条件时为空串（直接拼在 FROM 后面）
-    where_sql: String,
+    pub(super) where_sql: String,
     /// 与 `where_sql` 里的 `?` 一一对应的绑定值
-    binds: Vec<SqlValue>,
+    pub(super) binds: Vec<SqlValue>,
+    pub(super) start: Option<i64>,
+    pub(super) end: Option<i64>,
+    pub(super) only_ts_or_empty: bool,
+    running_only: bool,
+    implies_non_running: bool,
+    model_union: Option<(String, String, Vec<SqlValue>)>,
 }
 
 impl FilterPlan {
@@ -222,46 +377,48 @@ impl FilterPlan {
     pub(super) fn of(filter: &RequestQuery) -> Self {
         let mut fragments: Vec<String> = Vec::new();
         let mut binds: Vec<SqlValue> = Vec::new();
+        let mut rest_fragments: Vec<String> = Vec::new();
+        let mut rest_binds: Vec<SqlValue> = Vec::new();
 
-        // ① 模型名精确匹配；空串（输入框清空）当没筛。
-        //    匹配**两个**名字列：`model`（请求侧解析名）与 `upstream_model`
-        //    （实际发给上游的名字）。报表的模型维度按上游真名聚合（见
-        //    `fold_into_daily` 的 `model_stat_key`），而明细的 `model` 列存的是
-        //    请求侧解析名 —— 只匹配一列时，映射请求在报表里显示的真名
-        //    （只落在 upstream_model 列）会筛出 0 条。两个名字都该能筛到，
-        //    条件因此取并集；与下拉候选（`select_model_options`）同一口径。
-        if let Some(want) = filter.model.as_deref().filter(|text| !text.is_empty()) {
+        let model_want = filter.model.as_deref().filter(|text| !text.is_empty());
+        if let Some(want) = model_want {
             fragments.push("(model = ? OR upstream_model = ?)".to_string());
             binds.push(SqlValue::Text(want.to_string()));
             binds.push(SqlValue::Text(want.to_string()));
         }
 
-        // ①′ provider id 精确匹配（同一口径：空串当没筛）。
-        //
-        // 按 `provider` 列而不是「账号属于哪一家」判：那一列记的是**实际承载本次
-        // 请求的那一家**（备援换号后是最后扛下来的那家），与列表里显示的提供商
-        // 是同一个值 —— 筛选结果与肉眼看到的行必然一致。
-        // 空 id 的行（一次都没发出去就失败）不会被任何非空 id 命中，这是有意的：
-        // 它们不属于任何一家，用 status=error 看更直接（见 RequestQuery::provider）。
+        let mut push_rest = |fragment: String, extra_binds: Vec<SqlValue>| {
+            fragments.push(fragment.clone());
+            rest_fragments.push(fragment);
+            binds.extend(extra_binds.iter().cloned());
+            rest_binds.extend(extra_binds);
+        };
+
+        let mut has_non_ts_filter = model_want.is_some();
+
         if let Some(want) = filter.provider.as_deref().filter(|text| !text.is_empty()) {
-            fragments.push("provider = ?".to_string());
-            binds.push(SqlValue::Text(want.to_string()));
+            has_non_ts_filter = true;
+            push_rest("provider = ?".to_string(), vec![SqlValue::Text(want.to_string())]);
         }
 
         if let Some(want) = filter.client.as_deref() {
-            fragments.push("client = ?".to_string());
-            binds.push(SqlValue::Text(want.to_string()));
+            has_non_ts_filter = true;
+            push_rest("client = ?".to_string(), vec![SqlValue::Text(want.to_string())]);
         }
         if let Some(identity) = filter.api_key.as_deref().and_then(super::ApiKeyIdentity::from_filter) {
-            fragments.push("api_key_source = ? AND api_key_id = ?".to_string());
-            binds.push(SqlValue::Text(identity.source));
-            binds.push(SqlValue::Text(identity.id));
+            has_non_ts_filter = true;
+            push_rest(
+                "api_key_source = ? AND api_key_id = ?".to_string(),
+                vec![SqlValue::Text(identity.source), SqlValue::Text(identity.id)],
+            );
         }
         if filter.production_only {
-            fragments.push("is_test = 0".to_string());
+            has_non_ts_filter = true;
+            push_rest("is_test = 0".to_string(), Vec::new());
         }
         if filter.completed_only {
-            fragments.push("status <> 0".to_string());
+            has_non_ts_filter = true;
+            push_rest("status <> 0".to_string(), Vec::new());
         }
 
         // ② 成功 / 失败 / 进行中：与 `RequestEntry::is_success` **逐字等价**的
@@ -288,25 +445,46 @@ impl FilterPlan {
         //     `"error": ""` 的行会落成空串。此时 SQL 判它是「有错误」（`IS NULL`
         //     为假）、Rust 的 `is_success()` 也判它有错误（`Some("")` 不是 `None`）
         //     —— 两边仍然一致。所以这个条件不需要额外的 `error <> ''` 分支。
-        if let Some(want) = normalize_status_filter(filter.status.as_deref()) {
-            let success = "status >= 200 AND status < 300 AND error IS NULL";
+        let status_filter = normalize_status_filter(filter.status.as_deref());
+        if let Some(want) = status_filter {
+            has_non_ts_filter = true;
             let fragment = match want {
-                super::report::StatusFilter::Ok => format!("({success})"),
-                super::report::StatusFilter::Error => format!("(NOT ({success}) AND status <> 0)"),
+                super::report::StatusFilter::Ok => format!("({SQL_SUCCESS})"),
+                super::report::StatusFilter::Error => SQL_FAILED.to_string(),
                 super::report::StatusFilter::Running => "status = 0".to_string(),
             };
-            fragments.push(fragment);
+            push_rest(fragment, Vec::new());
         }
 
-        // ③ / ④ 时间区间：闭开 [start, end)。`end` 是开区间，与分页口径一致
-        //（上一页最后一条的 ts 可以直接当下一页的 end，不会重复取到同一条）。
+        // ③ / ④ 时间区间：闭开 [start, end)。
         if let Some(from) = filter.start {
-            fragments.push("ts >= ?".to_string());
-            binds.push(SqlValue::Integer(from));
+            push_rest("ts >= ?".to_string(), vec![SqlValue::Integer(from)]);
         }
         if let Some(to) = filter.end {
-            fragments.push("ts < ?".to_string());
-            binds.push(SqlValue::Integer(to));
+            push_rest("ts < ?".to_string(), vec![SqlValue::Integer(to)]);
+        }
+        if let Some(want) = super::aggregate::normalize_origin_filter(filter.origin.as_deref()) {
+            has_non_ts_filter = true;
+            push_rest("origin = ?".to_string(), vec![SqlValue::Text(want.to_string())]);
+        }
+        let stream_filter = normalize_stream_filter(filter.stream.as_deref());
+        if let Some(want) = stream_filter {
+            has_non_ts_filter = true;
+            let fragment = match want {
+                StreamFilter::Stream => SQL_STREAM,
+                StreamFilter::NonStream => SQL_NON_STREAM,
+            };
+            push_rest(fragment.to_string(), Vec::new());
+        }
+        let event_filter = normalize_event_filter(filter.event.as_deref());
+        if let Some(want) = event_filter {
+            has_non_ts_filter = true;
+            let fragment = match want {
+                EventFilter::Retry => SQL_EVENT_RETRY,
+                EventFilter::Sensitive => SQL_EVENT_SENSITIVE,
+                EventFilter::Privacy => SQL_EVENT_PRIVACY,
+            };
+            push_rest(fragment.to_string(), Vec::new());
         }
 
         let where_sql = if fragments.is_empty() {
@@ -314,11 +492,48 @@ impl FilterPlan {
         } else {
             format!(" WHERE {}", fragments.join(" AND "))
         };
-        Self { where_sql, binds }
+        let running_only = matches!(status_filter, Some(super::report::StatusFilter::Running));
+        let implies_non_running = filter.completed_only
+            || matches!(
+                status_filter,
+                Some(super::report::StatusFilter::Ok | super::report::StatusFilter::Error)
+            );
+        let model_union = model_want
+            .filter(|_| {
+                !running_only
+                    && event_filter.is_none()
+                    && !matches!(stream_filter, Some(StreamFilter::NonStream))
+            })
+            .map(|want| (want.to_string(), rest_fragments.join(" AND "), rest_binds));
+
+        Self {
+            where_sql,
+            binds,
+            start: filter.start,
+            end: filter.end,
+            only_ts_or_empty: !has_non_ts_filter,
+            running_only,
+            implies_non_running,
+            model_union,
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.where_sql.is_empty()
+    }
+
+    pub(super) fn is_running_only(&self) -> bool {
+        self.running_only
+    }
+
+    pub(super) fn implies_non_running(&self) -> bool {
+        self.implies_non_running
+    }
+
+    pub(super) fn model_union_plan(&self) -> Option<(&str, &str, &[SqlValue])> {
+        self.model_union.as_ref().map(|(model, rest_where, rest_binds)| {
+            (model.as_str(), rest_where.as_str(), rest_binds.as_slice())
+        })
     }
 }
 
@@ -341,41 +556,63 @@ pub(super) fn count_matching(
     Ok(count.max(0) as usize)
 }
 
-/// 列表页一次要的三个计数（总条数 / 命中条数 / 其中进行中）—— **一次扫描**。
-///
-/// 原先三条独立 `COUNT(*)`：每条都在自己的 WHERE 上扫一遍表，而列表页每秒
-/// 轮询一次，明细上百万行时等于每秒三遍全表。这里把三个计数写成同一个
-/// `SELECT` 里的 `COUNT(*)` 与两个 `SUM(CASE ...)`，扫描次数从三降到一。
-///
-/// 每个 `CASE` 都要各自一组绑定参数（SQLite 不保证跨表达式复用），所以绑定
-/// 值按「命中」与「命中且 status=0」各复制一份。
-pub(super) fn counts(
+pub(super) fn filtered_counts(
     conn: &Connection,
     plan: &FilterPlan,
-) -> rusqlite::Result<(usize, usize, usize)> {
-    let filter = plan
-        .where_sql
-        .strip_prefix(" WHERE ")
-        .unwrap_or("1");
+    total: usize,
+) -> rusqlite::Result<(usize, usize)> {
+    query_fast::filtered_counts(conn, plan, Some(total))
+}
+
+pub(super) fn filtered_matching_counts(
+    conn: &Connection,
+    plan: &FilterPlan,
+) -> rusqlite::Result<(usize, usize)> {
+    query_fast::filtered_counts(conn, plan, None)
+}
+
+pub(super) fn filtered_facets_summary(
+    conn: &Connection,
+    plan: &FilterPlan,
+) -> rusqlite::Result<FilteredSummary> {
+    query_fast::filtered_facets_summary(conn, plan)
+}
+
+pub(super) fn filtered_summary(
+    conn: &Connection,
+    plan: &FilterPlan,
+) -> rusqlite::Result<FilteredSummary> {
     let sql = format!(
-        "SELECT COUNT(*), \
-         COALESCE(SUM(CASE WHEN ({filter}) THEN 1 ELSE 0 END), 0), \
-         COALESCE(SUM(CASE WHEN ({filter}) AND status = 0 THEN 1 ELSE 0 END), 0) \
-         FROM requests"
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN status <> 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_SUCCESS} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_FAILED} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_STREAM} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_NON_STREAM} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_EVENT_RETRY} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_EVENT_SENSITIVE} THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN {SQL_EVENT_PRIVACY} THEN 1 ELSE 0 END), 0),
+            SUM(CASE WHEN ({SQL_SUCCESS}) AND cost_usd >= 0 THEN cost_usd ELSE NULL END)
+         FROM requests{}",
+        plan.where_sql,
     );
-    let mut binds = Vec::with_capacity(plan.binds.len() * 2);
-    binds.extend(plan.binds.iter().cloned());
-    binds.extend(plan.binds.iter().cloned());
-    let (total, matched, running): (i64, i64, i64) = conn.query_row(
-        &sql,
-        params_from_iter(binds.iter()),
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    Ok((
-        total.max(0) as usize,
-        matched.max(0) as usize,
-        running.max(0) as usize,
-    ))
+    conn.query_row(&sql, params_from_iter(plan.binds.iter()), |row| {
+        Ok(FilteredSummary {
+            total: row.get::<_, i64>(0)?.max(0) as usize,
+            completed: row.get::<_, i64>(1)?.max(0) as usize,
+            ok: row.get::<_, i64>(2)?.max(0) as usize,
+            failed: row.get::<_, i64>(3)?.max(0) as usize,
+            running: row.get::<_, i64>(4)?.max(0) as usize,
+            stream: row.get::<_, i64>(5)?.max(0) as usize,
+            non_stream: row.get::<_, i64>(6)?.max(0) as usize,
+            retried: row.get::<_, i64>(7)?.max(0) as usize,
+            sensitive: row.get::<_, i64>(8)?.max(0) as usize,
+            privacy: row.get::<_, i64>(9)?.max(0) as usize,
+            cost_usd: row.get::<_, Option<f64>>(10)?.filter(|value| value.is_finite() && *value >= 0.0),
+        })
+    })
 }
 
 /// 筛选下拉的候选清单：明细里出现过的模型名与 provider id（各按出现次数降序）。
@@ -506,27 +743,49 @@ pub(super) fn select_page_desc(
     offset: usize,
     limit: usize,
 ) -> rusqlite::Result<Vec<RequestEntry>> {
-    let sql = format!(
-        "SELECT {REQUEST_COLUMNS} FROM requests{} ORDER BY ts DESC, row_id DESC LIMIT ? OFFSET ?",
-        plan.where_sql
-    );
-    let mut binds = plan.binds.clone();
-    binds.push(SqlValue::Integer(limit as i64));
-    binds.push(SqlValue::Integer(offset as i64));
+    query_fast::select_page_desc(conn, plan, offset, limit)
+}
+
+pub(super) fn select_page_list_desc(
+    conn: &Connection,
+    plan: &FilterPlan,
+    offset: usize,
+    limit: usize,
+) -> rusqlite::Result<Vec<RequestListRow>> {
+    query_fast::select_page_list_desc(conn, plan, offset, limit)
+}
+
+pub(super) fn select_detail_by_row_id(
+    conn: &Connection,
+    row_id: i64,
+) -> rusqlite::Result<Option<(i64, RequestEntry)>> {
+    let sql = format!("SELECT {REQUEST_COLUMNS}, row_id FROM requests WHERE row_id = ?1 LIMIT 1");
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(binds.iter()))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(decode_request(row)?);
-    }
-    Ok(out)
+    let mut rows = stmt.query(params![row_id])?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    Ok(Some((row.get(45)?, decode_request(row)?)))
+}
+
+pub(super) fn select_detail_by_id(
+    conn: &Connection,
+    id: &str,
+    ts: Option<i64>,
+) -> rusqlite::Result<Option<(i64, RequestEntry)>> {
+    let sql = format!(
+        "SELECT {REQUEST_COLUMNS}, row_id FROM requests WHERE id = ?1 AND (?2 IS NULL OR ts = ?2) \
+         ORDER BY (status = 0) DESC, ts DESC, row_id DESC LIMIT 1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![id, ts])?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    Ok(Some((row.get(45)?, decode_request(row)?)))
 }
 
 /// 取区间 `[from_ms, to_ms]` 内的**完整明细**，按写入顺序（ts 升序、同 ts 按 row_id）。
 ///
 /// 现在只剩一个用途：`aggregate::rebuild_day` 重算某天聚合时取那一天的明细
 /// （报表读明细的两条路都已改窄 —— 命中率走 [`sum_cache_windows`] 的 SQL 聚合、
-/// 趋势走 [`select_summary_rows`] 的 6 列，见各自的说明；它们正是拿掉了这里
+/// 趋势走 [`select_summary_rows`] 的用量与结果窄列；它们正是拿掉了这里
 /// 那 25 列里「报表一个字段都用不到」的大字段）。
 /// 顺序取升序是为了让重算与 `record` 的累加次序一致 —— 三个维度数组里条目的
 /// 先后只影响视觉，但没必要制造差异。
@@ -557,115 +816,49 @@ pub(super) fn select_between(
     Ok(out)
 }
 
-/// 取区间内的**报表窄列**（[`SUMMARY_COLUMNS`] 那 6 列），给近 24 小时趋势用。
-///
-/// 与 [`select_between`] 的分工：那个返回完整 `RequestEntry`（按天重算与别处
-/// 需要逐条看的场景都要），本函数只服务报表 —— 列集就是索引
-/// `idx_requests_summary` 覆盖的那几列，于是这条查询是**纯索引扫描**，一行明细
-/// 里的大字段（`route` 等）根本不会被读出来（列集与索引列序的对应关系见
-/// [`SUMMARY_COLUMNS`]）。
-///
-/// 恒排除测试流量（`is_test = 0`）：报表回答的是「真实流量长什么样」，模型测试
-/// 是人工反复发起的样本（与 `select_between` 的 `exclude_tests` 同一口径）。
-/// 因此调用方不必再传那个开关 —— 报表是这里唯一的用途。
-///
-/// 不写 `ORDER BY`：调用方按整点归桶，跨桶与桶内都不依赖行序
-/// （`report::cache_trend_24h` 的桶序由 24 个整点键决定，模型明细由
-/// `model_breakdown_json` 显式排序）。省掉排序也让 SQLite 能自由选扫描方向。
-pub(super) fn select_summary_rows(
+/// 供按日重算费用与折叠日报使用的窄列集合：与 [`REQUEST_COLUMNS`] 保持完全一致的 35 列序号
+/// （复用 [`decode_request`]），但跳过 `attempt_details`、`sensitive_hits`、`privacy_hits` 及完整 `route` 大 JSON 文本解析。
+pub(super) const REQUEST_REPRICE_COLUMNS: &str = "id, ts, model, account_id, account_name, status, duration_ms, \
+     first_response_ms, attempts, error, prompt_tokens, completion_tokens, total_tokens, \
+     cache_read_tokens, provider, client_model, upstream_model, '[]' AS attempt_details, '[]' AS sensitive_hits, \
+     client_reasoning, upstream_reasoning, phase, phase_started_at, is_test, \
+     CASE WHEN route IS NOT NULL AND instr(route, 'visionCompatibility') > 0 AND json_valid(route) \
+          THEN json_object('visionCompatibility', json_object('mode', json_extract(route, '$.visionCompatibility.mode'))) \
+          ELSE NULL END AS route, \
+     client, api_key_id, api_key_name, api_key_source, credit, client_evidence, \
+     cache_creation_tokens, cache_creation_1h_tokens, cost_usd, '[]' AS privacy_hits, origin, \
+     client_protocol, upstream_protocol, is_stream, reasoning_tokens, decode_tokens, decode_ms, decode_status, \
+     downstream_request_id, upstream_request_id";
+
+pub(super) fn select_between_with_row_id(
     conn: &Connection,
     from_ms: i64,
     to_ms: i64,
-) -> rusqlite::Result<Vec<SummaryRow>> {
+    exclude_tests: bool,
+) -> rusqlite::Result<Vec<(i64, RequestEntry)>> {
+    let filter = if exclude_tests { " AND is_test = 0" } else { "" };
     let sql = format!(
-        "SELECT {SUMMARY_COLUMNS} FROM requests \
-         WHERE ts >= ?1 AND ts <= ?2 AND is_test = 0"
+        "SELECT {REQUEST_REPRICE_COLUMNS}, row_id FROM requests WHERE ts >= ?1 AND ts <= ?2{filter} \
+         ORDER BY ts ASC, row_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![from_ms, to_ms])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        out.push(SummaryRow {
-            ts: row.get(0)?,
-            model: row.get(1)?,
-            upstream_model: row.get(2)?,
-            total_tokens: row.get(3)?,
-            cache_read_tokens: row.get(4)?,
-            prompt_tokens: row.get(5)?,
-        });
+        let row_id: i64 = row.get(45)?;
+        out.push((row_id, decode_request(row)?));
     }
     Ok(out)
 }
 
-/// 各命中率窗口的 `(hitTokens, inputTokens)` 合计，**一次索引扫描算完**。
-///
-/// ── 为什么下推给 SQL ────────────────────────────────────────
-/// 改造前四档窗口是「把 7 天明细全读回 Rust，再对同一个数组遍历四遍」——
-/// 搬那次（含 `route` 等无关列）比算这次贵两个数量级。而报表页默认每秒轮询
-/// 一次（`config::DEFAULT_REPORT_AUTO_REFRESH_SECONDS`），这笔开销是**持续**的。
-/// 一次范围扫描就能同时算出四组 `CASE WHEN` 合计。
-///
-/// ── 扫描下界必须是**最长**的那个窗口（踩过一次的坑）──────────
-/// 初版写成「取最短窗口当下界」，看着像省了扫描量，实则**算错**：`WHERE`
-/// 已经把结果集限制在最近 10 分钟内了，后面 `CASE WHEN ts >= (now-24h)` 的
-/// 条件对这批行**恒为真**，于是四档算出同一个数（全等于 10 分钟窗口）。
-/// 这个错不会报错、不会抛异常，只会让报表上四档命中率长得一模一样 ——
-/// 实测数据里前三个窗口刚好同值时尤其难发现。正确形态是「扫描范围覆盖最长
-/// 窗口，各档在 `CASE WHEN` 里自己收窄」。
-///
-/// 代价上这也划算：`WHERE ts >= ?1`（最长窗口）配 `idx_requests_summary`
-/// 是**纯索引扫描**（命中的列全在索引里，不回表），实测同一份数据上
-/// 3 万行库、7 天窗口 68 ms → 3.4 ms。
-///
-/// `windows_ms` 由调用方给出（`report::CACHE_WINDOWS`，窗口值与 JSON 键名在
-/// 那里一处定义），返回顺序与入参一一对应 —— 本函数只做「按窗口求和」，不含
-/// 任何口径判断（`safe_rate` 的零除与越界处理仍在 `report` 层）。
-///
-/// 每个窗口给 `SUM(CASE WHEN ... END)` 而不是 `SUM(...) FILTER`：SQLite 到
-/// 3.30 才支持 `FILTER` 子句，而 `CASE WHEN` 在所有版本上语义相同。`COALESCE`
-/// 兜住「一个窗口都没有行」时的 NULL —— 返回 0 与「没有数据」在展示层是同一
-/// 种读数（命中率 0%），不必让调用方区分。
-pub(super) fn sum_cache_windows(
+pub(super) fn update_request_cost(
     conn: &Connection,
-    now_ms: i64,
-    windows_ms: &[i64],
-) -> rusqlite::Result<Vec<(i64, i64)>> {
-    let Some(longest) = windows_ms.iter().copied().max() else {
-        return Ok(Vec::new());
-    };
-    // 参数位：?1 = 扫描下界（**最长**窗口，见上面那段）、?2..?n = 各窗口下界、
-    // 最后一位 = now（闭区间上界，与原来的 `ts <= now` 判定一致）
-    let mut sql = String::from("SELECT ");
-    for index in 0..windows_ms.len() {
-        if index > 0 {
-            sql.push_str(", ");
-        }
-        let slot = index + 2;
-        sql.push_str(&format!(
-            "COALESCE(SUM(CASE WHEN ts >= ?{slot} THEN cache_read_tokens END), 0), \
-             COALESCE(SUM(CASE WHEN ts >= ?{slot} THEN prompt_tokens END), 0)"
-        ));
-    }
-    let last = windows_ms.len() + 2;
-    sql.push_str(&format!(
-        " FROM requests WHERE ts >= ?1 AND ts <= ?{last} AND is_test = 0"
-    ));
-    let mut binds: Vec<i64> = Vec::with_capacity(windows_ms.len() + 2);
-    binds.push(now_ms - longest);
-    binds.extend(windows_ms.iter().map(|window| now_ms - window));
-    binds.push(now_ms);
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(binds.iter()))?;
-    // 无 GROUP BY 的聚合查询恒返回一行；真出现空结果（不该发生）时按「各窗口
-    // 都没有数据」降级 —— 与 `safe_rate` 的零除口径一致，比 panic 合适
-    let Some(row) = rows.next()? else {
-        return Ok(vec![(0, 0); windows_ms.len()]);
-    };
-    let mut out = Vec::with_capacity(windows_ms.len());
-    for index in 0..windows_ms.len() {
-        out.push((row.get::<_, i64>(index * 2)?, row.get::<_, i64>(index * 2 + 1)?));
-    }
-    Ok(out)
+    row_id: i64,
+    cost_usd: Option<f64>,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached("UPDATE requests SET cost_usd = ?1 WHERE row_id = ?2")?;
+    stmt.execute(params![cost_usd, row_id])?;
+    Ok(())
 }
 
 /// 插一条**进行中**的明细（status=0，转发开始前调用；见 `RequestStats::record_started`）。
@@ -695,6 +888,7 @@ pub(super) fn insert_started_request(
     model: &str,
     client_model: &str,
     client_reasoning: &str,
+    client_protocol: &str,
     source: &super::RequestSource,
     is_test: bool,
 ) -> rusqlite::Result<bool> {
@@ -706,6 +900,10 @@ pub(super) fn insert_started_request(
     if existing > 0 {
         return Ok(false);
     }
+    let client_protocol = crate::server::core::upstream::usage::normalize_protocol(client_protocol);
+    let downstream_request_id = crate::server::core::upstream::usage::clamp_request_id(
+        &crate::server::core::upstream::usage::current_downstream_request_id(),
+    );
     // client_reasoning 随首发写入：下游等级在请求开始时就定稿了（与 client_model
     // 同一时刻、同一来源），进行中行就能显示「请求的什么(等级)」
     // is_test 同样随首发写入：来源是入口就知道的事实，等收尾再补会让「进行中」
@@ -714,10 +912,12 @@ pub(super) fn insert_started_request(
     // 进行中行也应带上 —— 等收尾再补会让列表里「客户端」列在转发期间空一格
     conn.execute(
         "INSERT INTO requests (id, ts, model, client_model, client_reasoning, status, \
-         phase, phase_started_at, is_test, client, api_key_id, api_key_name, api_key_source, client_evidence) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'connecting', ?2, ?6, ?7, ?8, ?9, ?10, ?11)",
+         phase, phase_started_at, is_test, client, api_key_id, api_key_name, api_key_source, \
+         client_evidence, client_protocol, downstream_request_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'connecting', ?2, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![id, ts, model, client_model, client_reasoning, is_test as i64,
-            source.client, source.api_key.id, source.api_key.name, source.api_key.source, source.evidence_json()],
+            source.client, source.api_key.id, source.api_key.name, source.api_key.source,
+            source.evidence_json(), client_protocol, downstream_request_id],
     )?;
     Ok(true)
 }
@@ -737,7 +937,7 @@ pub(super) fn finish_stale_running(
     conn.execute(
         "UPDATE requests SET status = 408, error = '网关重启或流中断，请求未能完成', \
          duration_ms = MAX(?2 - ts, 0), attempts = 1, \
-         attempt_details = '[]', sensitive_hits = '[]', phase = '', phase_started_at = NULL \
+         attempt_details = '[]', sensitive_hits = '[]', privacy_hits = '[]', phase = '', phase_started_at = NULL \
          WHERE status = 0 AND ts < ?1",
         params![cutoff, now],
     )
@@ -798,11 +998,18 @@ pub(super) fn update_running_progress(
     id: &str,
     progress: &RunningProgress,
 ) -> rusqlite::Result<usize> {
+    let downstream_request_id =
+        crate::server::core::upstream::usage::clamp_request_id(&progress.downstream_request_id);
+    let upstream_request_id =
+        crate::server::core::upstream::usage::clamp_request_id(&progress.upstream_request_id);
     conn.execute(
         "UPDATE requests SET provider = ?2, account_id = ?3, account_name = ?4, \
          upstream_model = ?5, upstream_reasoning = ?6, attempts = ?7, first_response_ms = ?8, \
          attempt_details = ?9, sensitive_hits = ?10, phase = ?11, phase_started_at = ?12, \
-         route = COALESCE(?13, route) WHERE id = ?1 AND status = 0",
+         route = COALESCE(?13, route), privacy_hits = ?14, upstream_protocol = ?15, \
+         downstream_request_id = CASE WHEN ?16 <> '' THEN ?16 ELSE downstream_request_id END, \
+         upstream_request_id = ?17 \
+         WHERE id = ?1 AND status = 0",
         params![
             id,
             progress.provider,
@@ -817,6 +1024,10 @@ pub(super) fn update_running_progress(
             progress.phase,
             progress.phase_started_at,
             progress.route.as_ref().map(Value::to_string),
+            encode_json_list(&progress.privacy_hits),
+            crate::server::core::upstream::usage::normalize_protocol(&progress.upstream_protocol),
+            downstream_request_id,
+            upstream_request_id,
         ],
     )
 }
@@ -850,7 +1061,11 @@ pub(super) fn update_running_request(
          client_model = ?16, upstream_model = ?17, attempt_details = ?18, sensitive_hits = ?19, \
          client_reasoning = ?20, upstream_reasoning = ?21, phase = '', phase_started_at = NULL, \
          is_test = ?22, route = ?23, client = ?24, \
-         api_key_id = ?25, api_key_name = ?26, api_key_source = ?27, credit = ?28, client_evidence = ?29 \
+         api_key_id = ?25, api_key_name = ?26, api_key_source = ?27, credit = ?28, client_evidence = ?29, \
+         cache_creation_tokens = ?30, cache_creation_1h_tokens = ?31, cost_usd = ?32, privacy_hits = ?33, \
+         origin = ?34, client_protocol = ?35, upstream_protocol = ?36, \
+         is_stream = ?37, reasoning_tokens = ?38, decode_tokens = ?39, decode_ms = ?40, decode_status = ?41, \
+         downstream_request_id = ?42, upstream_request_id = ?43 \
          WHERE id = ?1 AND status = 0",
         params![
             entry.id,
@@ -886,6 +1101,20 @@ pub(super) fn update_running_request(
             entry.source.api_key.source,
             entry.credit,
             entry.source.evidence_json(),
+            entry.cache_creation_tokens,
+            entry.cache_creation_1h_tokens,
+            entry.cost_usd,
+            encode_json_list(&entry.privacy_hits),
+            entry.origin,
+            entry.client_protocol,
+            entry.upstream_protocol,
+            entry.is_stream.map(|value| value as i64),
+            entry.reasoning_tokens,
+            entry.decode_tokens,
+            entry.decode_ms,
+            entry.decode_status,
+            entry.downstream_request_id,
+            entry.upstream_request_id,
         ],
     )
 }
@@ -912,9 +1141,13 @@ pub(super) fn insert_request(conn: &Connection, entry: &RequestEntry) -> rusqlit
          first_response_ms, attempts, error, prompt_tokens, completion_tokens, total_tokens, \
          cache_read_tokens, provider, client_model, upstream_model, attempt_details, \
          sensitive_hits, client_reasoning, upstream_reasoning, is_test, route, client, \
-         api_key_id, api_key_name, api_key_source, credit, client_evidence) \
+         api_key_id, api_key_name, api_key_source, credit, client_evidence, \
+         cache_creation_tokens, cache_creation_1h_tokens, cost_usd, privacy_hits, origin, \
+         client_protocol, upstream_protocol, is_stream, reasoning_tokens, decode_tokens, decode_ms, decode_status, \
+         downstream_request_id, upstream_request_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+         ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, \
+         ?37, ?38, ?39, ?40, ?41, ?42, ?43)",
         params![
             entry.id,
             entry.ts,
@@ -945,6 +1178,20 @@ pub(super) fn insert_request(conn: &Connection, entry: &RequestEntry) -> rusqlit
             entry.source.api_key.source,
             entry.credit,
             entry.source.evidence_json(),
+            entry.cache_creation_tokens,
+            entry.cache_creation_1h_tokens,
+            entry.cost_usd,
+            encode_json_list(&entry.privacy_hits),
+            entry.origin,
+            entry.client_protocol,
+            entry.upstream_protocol,
+            entry.is_stream.map(|value| value as i64),
+            entry.reasoning_tokens,
+            entry.decode_tokens,
+            entry.decode_ms,
+            entry.decode_status,
+            entry.downstream_request_id,
+            entry.upstream_request_id,
         ],
     )?;
     Ok(())
@@ -959,12 +1206,23 @@ pub(super) fn delete_matching(
     conn: &Connection,
     plan: &FilterPlan,
 ) -> rusqlite::Result<usize> {
+    if plan.is_empty() {
+        conn.execute("DELETE FROM local_direct_refs", [])?;
+    } else {
+        let ref_sql = format!(
+            "DELETE FROM local_direct_refs WHERE request_id IN (SELECT id FROM requests{})",
+            plan.where_sql
+        );
+        conn.execute(&ref_sql, params_from_iter(plan.binds.iter()))?;
+    }
     let sql = format!("DELETE FROM requests{}", plan.where_sql);
     conn.execute(&sql, params_from_iter(plan.binds.iter()))
 }
 
 /// 清空全部明细。调用方必须先在同一事务中清理两侧报文。
 pub(super) fn delete_all_requests(conn: &Connection) -> rusqlite::Result<usize> {
+    crate::server::db::invalidate_query_caches();
+    conn.execute("DELETE FROM local_direct_refs", [])?;
     conn.execute("DELETE FROM requests", [])
 }
 
@@ -977,6 +1235,11 @@ pub(super) fn delete_all_requests(conn: &Connection) -> rusqlite::Result<usize> 
 pub(super) fn delete_expired_requests(conn: &Connection, cutoff: i64) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM request_raw WHERE id IN \
+         (SELECT id FROM requests WHERE ts < ?1 AND id <> '')",
+        params![cutoff],
+    )?;
+    conn.execute(
+        "DELETE FROM local_direct_refs WHERE request_id IN \
          (SELECT id FROM requests WHERE ts < ?1 AND id <> '')",
         params![cutoff],
     )?;

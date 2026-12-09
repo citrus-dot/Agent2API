@@ -24,7 +24,9 @@ impl LogView {
 
     pub fn matches(self, entry: &LogEntry) -> bool {
         match self {
-            Self::Important => entry.level != "debug",
+            Self::Important => matches!(entry.level.as_str(), "warn" | "error")
+                || entry.level != "debug" && entry.data.as_ref()
+                    .and_then(|data| data.get("routine")).and_then(Value::as_bool) != Some(true),
             Self::Debug => entry.level == "debug",
             Self::All => true,
         }
@@ -84,6 +86,22 @@ fn string_field<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a str> 
         .filter(|value| !value.is_empty())
 }
 
+/// 历史库里已写入的账号配置变更曾因文案含「失败重试 / 失败后换号」被误判为 error，
+/// 读出时按 info 还原（真正带有失败数量的批量修改除外）。
+fn is_legacy_false_error_account_event(text: &str) -> bool {
+    if let Some(rest) = text.strip_prefix("✏️").map(str::trim_start) {
+        if rest.starts_with("账号已更新:") || rest.starts_with("CatPaw 账号已更新:") {
+            return true;
+        }
+    }
+    if text.starts_with("🔀 批量修改 ") {
+        if let Some((_, tail)) = text.rsplit_once("）: 成功 ") {
+            return !tail.contains("失败");
+        }
+    }
+    false
+}
+
 // 旧插件把 verbose 写成了 info；只识别已知的过程消息，不降低警告和错误。
 pub fn prepare(mut entry: LogEntry) -> LogEntry {
     // `entry.data` 已经在本条记录里独占，直接取走 map 即可；原先用
@@ -105,6 +123,7 @@ pub fn prepare(mut entry: LogEntry) -> LogEntry {
     }
     if plugin {
         data.entry("source").or_insert_with(|| json!("plugin"));
+        super::plugin_events::prepare(text, &mut data);
     }
     if let Some(tag) = tags.iter().rev().find(|tag| **tag != "Plugin") {
         data.entry("component").or_insert_with(|| json!(tag));
@@ -116,14 +135,35 @@ pub fn prepare(mut entry: LogEntry) -> LogEntry {
             "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
         ) && (url.starts_with("https://") || url.starts_with("http://"))
     });
-    let legacy_detail = plugin
+    // 历史库里已写入的正常 Wasm 沙盒资源统计按调试详情还原，避免继续留在重要事件里。
+    let wasm_compute_usage = entry.category == "plugin"
+        && text == "Wasm 插件计算用量"
+        && data.contains_key("compute")
+        && data.get("reason").is_none_or(Value::is_null);
+    // 历史库里每轮定期扫描写入的正常 `[LocalDirect] 已导入 N 条本机直连请求` 按常规后台事件还原，避免刷屏重要事件。
+    let local_direct_import = tags.contains(&"LocalDirect")
+        && entry.level == "info"
+        && text.starts_with("已导入 ")
+        && text.contains("本机直连请求");
+    if local_direct_import {
+        data.entry("routine").or_insert(Value::Bool(true));
+    }
+    let legacy_detail = (plugin
         && (http_request.is_some()
             || text.contains("出站归一：")
-            || text.starts_with("首条消息非 system，已注入系统消息："));
+            || text.starts_with("首条消息非 system，已注入系统消息：")))
+        || wasm_compute_usage;
     if legacy_detail && entry.level == "info" {
         data.entry("originalLevel")
             .or_insert_with(|| json!(entry.level));
         entry.level = "debug".to_string();
+    } else if entry.category == "account"
+        && entry.level == "error"
+        && is_legacy_false_error_account_event(text)
+    {
+        data.entry("originalLevel")
+            .or_insert_with(|| json!(entry.level));
+        entry.level = "info".to_string();
     }
     let summary = if http_request.is_some() {
         if tags.contains(&"Billing") {
@@ -135,12 +175,18 @@ pub fn prepare(mut entry: LogEntry) -> LogEntry {
         "出站参数归一"
     } else if text.starts_with("首条消息非 system，已注入系统消息：") {
         "补充系统消息"
+    } else if wasm_compute_usage {
+        "Wasm 插件沙盒资源统计"
     } else {
         text
     };
-    data.entry("summary").or_insert_with(|| json!(summary));
-    if summary != text {
-        data.entry("detail").or_insert_with(|| json!(text));
+    if wasm_compute_usage {
+        data.insert("summary".into(), json!(summary));
+    } else {
+        data.entry("summary").or_insert_with(|| json!(summary));
+        if summary != text {
+            data.entry("detail").or_insert_with(|| json!(text));
+        }
     }
     if let Some((method, _)) = http_request {
         data.entry("httpMethod").or_insert_with(|| json!(method));
@@ -150,7 +196,11 @@ pub fn prepare(mut entry: LogEntry) -> LogEntry {
 }
 
 // 未携带账号上下文的记录不能确认属于同一操作，保守地逐条保留。
-fn group_key(entry: &LogEntry) -> Option<String> {
+pub(super) const MAX_FOLD_WINDOW_MS: i64 = 86_400_000;
+pub(super) const DEFAULT_FOLD_WINDOW_MS: i64 = 30_000;
+
+pub(super) fn group_key(entry: &LogEntry) -> Option<String> {
+    if let Some(key) = super::plugin_events::group_key(entry) { return Some(key); }
     let data = entry.data.as_ref()?.as_object()?;
     let account = string_field(data, "account")
         .or_else(|| string_field(data, "accountId"))
@@ -196,6 +246,37 @@ impl serde::Serialize for ContextField<'_> {
     }
 }
 
+pub(super) fn group_window(entry: &LogEntry) -> i64 {
+    let credential_failure = entry.level == "error" && entry.data.as_ref().is_some_and(|data| {
+        data.get("action").and_then(Value::as_str) == Some("credential.refresh")
+            && data.get("outcome").and_then(Value::as_str) == Some("failed")
+            && data.get("credentialStamp").and_then(Value::as_array)
+                .is_some_and(|stamp| stamp.len() == 2 && stamp.iter().all(Value::is_number))
+    });
+    // 凭证指纹属于分组键，更新凭证后的新故障不会并入旧组。
+    if credential_failure { MAX_FOLD_WINDOW_MS } else { DEFAULT_FOLD_WINDOW_MS }
+}
+
+/// 快速前置判断一条原始日志 JSON 文本在流式聚合时**有没有可能**产生折叠键。
+///
+/// 凡是返回 `false` 的行（非 debug 且没有账号 / 来源 / 插件启动字段）在页外统计阶段
+/// 可直接跳过 JSON 解析与 `group_key` 序列化，数学上等价于 `group_key(entry).is_none()`。
+pub(super) fn may_fold_raw(level: &str, message: &str, data_raw: Option<&str>) -> bool {
+    if message.starts_with('[') {
+        return true;
+    }
+    let Some(raw) = data_raw.map(str::trim).filter(|s| !s.is_empty() && *s != "null") else {
+        return false;
+    };
+    if level == "debug" {
+        return raw.starts_with('{');
+    }
+    raw.contains("\"account\"")
+        || raw.contains("\"accountId\"")
+        || raw.contains("\"from\"")
+        || (matches!(level, "warn" | "error") && raw.contains("\"plugin.startup\""))
+}
+
 /// 按页折叠并返回 `(分组总数, 当前页分组)`。
 ///
 /// 与「先构造全部分组、再 skip/take」的区别在**只为当前页保留完整条目**：
@@ -209,8 +290,6 @@ pub fn groups_paged(
     offset: usize,
     limit: usize,
 ) -> (usize, Vec<LogGroup>) {
-    const WINDOW_MS: i64 = 30_000;
-
     if !aggregate {
         let grouped = entries.len();
         let groups = entries
@@ -247,7 +326,7 @@ pub fn groups_paged(
         let key = group_key(&entry);
         if let Some(index) = key.as_ref().and_then(|key| recent.get(key)).copied() {
             let state = &mut states[index];
-            if entry.ts <= state.last_ts && state.last_ts.saturating_sub(entry.ts) <= WINDOW_MS {
+            if entry.ts <= state.last_ts && state.last_ts.saturating_sub(entry.ts) <= group_window(&entry) {
                 state.first_ts = state.first_ts.min(entry.ts);
                 state.count += 1;
                 if let Some(page_index) = state.page_index {
@@ -287,4 +366,41 @@ pub fn groups_paged(
         });
     }
     (states.len(), page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_direct_import_info_is_marked_routine_and_hidden_from_important_view() {
+        let legacy = prepare(LogEntry {
+            id: 1,
+            ts: 1_760_000_000_000,
+            level: "info".to_string(),
+            category: "server".to_string(),
+            message: "[LocalDirect] 已导入 5 条本机直连请求（去重网关同源 0 条）".to_string(),
+            data: None,
+        });
+        assert_eq!(
+            legacy.data.as_ref().and_then(|d| d.get("routine")).and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            legacy.data.as_ref().and_then(|d| d.get("component")).and_then(Value::as_str),
+            Some("LocalDirect")
+        );
+        assert!(!LogView::Important.matches(&legacy));
+        assert!(LogView::All.matches(&legacy));
+
+        let err = prepare(LogEntry {
+            id: 2,
+            ts: 1_760_000_001_000,
+            level: "error".to_string(),
+            category: "server".to_string(),
+            message: "[LocalDirect] 本机直连扫描任务异常: test".to_string(),
+            data: None,
+        });
+        assert!(LogView::Important.matches(&err));
+    }
 }

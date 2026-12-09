@@ -8,14 +8,23 @@ pub fn raw_body_text(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn capture_raw_body(bytes: &[u8]) -> Option<String> {
-    if !crate::server::core::debug_traffic::enabled() {
+    if !crate::server::core::debug_traffic::enabled()
+        || !crate::server::config::retention_settings().request_log_enabled
+    {
         return None;
+    }
+    let privacy = crate::server::config::current().privacy_settings();
+    if privacy.settings.enabled {
+        let safe = crate::server::core::privacy::redact_debug_body(bytes, "", &privacy);
+        return raw_body_text(&safe);
     }
     raw_body_text(bytes)
 }
 
 pub fn capture_raw_json<T: serde::Serialize>(value: &T) -> Option<String> {
-    if !crate::server::core::debug_traffic::enabled() {
+    if !crate::server::core::debug_traffic::enabled()
+        || !crate::server::config::retention_settings().request_log_enabled
+    {
         return None;
     }
     serde_json::to_string(value).ok()

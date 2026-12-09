@@ -1,5 +1,5 @@
 @source './provider-docs-view.tsx';
-@source './docs-api-reference.tsx';
+@source './docs-markdown.tsx';
 @source './docs-api-browser.tsx';
 
 .page.active[data-page='docs'] {
@@ -25,7 +25,7 @@
 .docs-layout {
   display: grid;
   width: 100%;
-  grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-columns: 244px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-width: 0;
@@ -62,7 +62,12 @@
   line-height: 1.6;
 }
 
-.docs-search { margin-top: 14px; }
+.docs-section-switcher {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.docs-search { margin-top: 10px; }
 .docs-search input::-webkit-search-cancel-button { display: none; }
 .docs-menu-toggle { display: none; }
 
@@ -136,6 +141,229 @@
 
 .docs-search-empty { padding: 16px 8px; }
 .docs-search-empty [data-slot='empty-title'] { font-size: 12.5px; }
+
+.docs-search-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.docs-search-item {
+  padding: 7px 8px;
+}
+
+.docs-search-item-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.docs-search-item-title {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.docs-search-tag {
+  flex: none;
+  font-size: 10.5px;
+}
+
+.docs-sidebar-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--ui-border);
+  background: var(--ui-rail-bg);
+}
+
+.docs-sync-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-muted-foreground);
+  font-size: 11px;
+}
+
+.docs-sync-btn {
+  flex: none;
+  gap: 4px;
+}
+
+.docs-fallback-note {
+  margin-bottom: 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: calc(var(--ui-radius) * .5);
+  background: var(--ui-surface-inset);
+  color: var(--ui-muted-foreground);
+  font-size: 12px;
+}
+
+.docs-article-head-top {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.docs-copy-md-btn {
+  flex: none;
+}
+
+.docs-md-body { gap: 16px; }
+.docs-md-h2 {
+  margin: 12px 0 0;
+  padding-top: 6px;
+  color: var(--ui-foreground);
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+.docs-md-h3 {
+  margin: 6px 0 0;
+  color: var(--ui-foreground);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+.docs-md-h4 {
+  margin: 4px 0 0;
+  color: var(--ui-foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+.docs-md-p {
+  margin: 0;
+  color: var(--ui-text-2);
+  font-size: 13px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+}
+.docs-md-hr {
+  border: 0;
+  border-top: 1px solid var(--ui-border);
+  margin: 6px 0;
+}
+.docs-points-ordered {
+  list-style: decimal;
+}
+.docs-inline-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ui-surface-inset);
+  color: var(--ui-foreground);
+  font-family: var(--ui-font-mono);
+  font-size: 11.5px;
+}
+.docs-inline-link {
+  color: var(--ui-primary-fg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.docs-md-figure {
+  margin: 4px 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.docs-md-figure-trigger {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--ui-border);
+  border-radius: calc(var(--ui-radius) * 0.85);
+  overflow: hidden;
+  background: var(--ui-surface-inset);
+  cursor: zoom-in;
+  text-align: left;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.docs-md-figure-trigger:hover {
+  border-color: var(--ui-primary);
+  box-shadow: 0 10px 26px -12px oklch(0 0 0 / 35%);
+}
+.docs-md-figure-trigger:focus-visible {
+  outline: 2px solid var(--ui-ring);
+  outline-offset: 2px;
+}
+.docs-md-figure-trigger img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.docs-md-figure-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: oklch(0.14 0.01 260 / 80%);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 150ms ease, transform 150ms ease;
+  pointer-events: none;
+}
+.docs-md-figure-trigger:hover .docs-md-figure-zoom,
+.docs-md-figure-trigger:focus-visible .docs-md-figure-zoom {
+  opacity: 1;
+  transform: translateY(0);
+}
+.docs-md-figcaption {
+  margin: 0;
+  color: var(--ui-muted-foreground);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+.docs-lightbox-dialog {
+  width: min(1420px, calc(100vw - 36px)) !important;
+  max-width: none !important;
+  max-height: calc(100dvh - 36px) !important;
+}
+.docs-lightbox-header {
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 16px 52px 14px 20px;
+}
+.docs-lightbox-body {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ui-background);
+}
+.docs-lightbox-body img {
+  display: block;
+  width: auto;
+  max-width: min(100%, 1360px);
+  max-height: calc(100dvh - 148px);
+  height: auto;
+  border-radius: calc(var(--ui-radius) * 0.65);
+}
 
 .docs-article {
   min-width: 0;
@@ -286,7 +514,9 @@
   .docs-sidebar { grid-column: 1 / -1; border-right: 0; border-bottom: 1px solid var(--ui-border); }
   .docs-sidebar-head { padding: 10px 12px; border-bottom: 0; }
   .docs-sidebar-title, .docs-sidebar-caption { display: none; }
-  .docs-search { margin-top: 0; }
+  .docs-section-switcher { margin-top: 0; }
+  .docs-search { margin-top: 8px; }
+  .docs-sidebar-foot { padding: 8px 12px; }
   .docs-menu-toggle { display: flex; width: 100%; height: auto; min-height: 36px; justify-content: flex-start; margin-top: 6px; padding: 5px 2px; }
   .docs-menu-current { min-width: 0; flex: 1; overflow: hidden; text-align: left; text-overflow: ellipsis; }
   .docs-menu-action { flex: none; color: var(--ui-muted-foreground); font-size: 11px; }

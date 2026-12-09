@@ -76,6 +76,11 @@ pub(super) async fn session_for(
             if service.store.account_provider_of(&id).as_deref() != Some(provider.as_str()) {
                 return Err(unavailable());
             }
+            if crate::server::core::providers::subscriptions::contains(&provider) {
+                return service.store.plugin_account(&id)
+                    .filter(|account| account.get("provider").and_then(Value::as_str) == Some(provider.as_str()))
+                    .ok_or_else(unavailable);
+            }
             let mut entry = service.store.get_session_by_id(&id)
                 .filter(|_| service.store.account_provider_of(&id).as_deref() == Some(provider.as_str()))
                 .ok_or_else(unavailable)?;
@@ -132,6 +137,14 @@ pub(super) async fn session_for(
 /// 返回的 `RouteTarget::decision` 是本次选路的**决策快照**（排序 + 每位原因 +
 /// 被跳过者），由调用方挂进 telemetry 落请求日志 ——「上一个请求为什么走它」
 /// 的数据源。
+pub(super) enum SelectOutcome {
+    Target(RouteTarget),
+    Busy {
+        summary: super::account_admission::BusySummary,
+        snapshot: Value,
+    },
+}
+
 pub(super) async fn select_target_account(
     service: &UpstreamService,
     providers: &[&str],
@@ -140,7 +153,7 @@ pub(super) async fn select_target_account(
     pinned: Option<&str>,
     conv_key: &str,
     request_routing: &super::route_context::RequestRouting,
-) -> Result<RouteTarget, GatewayError> {
+) -> Result<SelectOutcome, GatewayError> {
     let service = service.clone();
     let providers: Vec<String> = providers.iter().map(|id| id.to_string()).collect();
     let model = keys.request_model().to_string();
@@ -163,8 +176,17 @@ fn select_target_account_sync(
     pinned: Option<&str>,
     conv_key: &str,
     request_routing: &super::route_context::RequestRouting,
-) -> Result<RouteTarget, GatewayError> {
+) -> Result<SelectOutcome, GatewayError> {
     let accounts = scoped_accounts(service, providers, keys.request_model(), pinned, Some(request_routing));
+    if accounts.is_empty() && request_routing.strict_vision {
+        return Err(GatewayError::with_status(503, "当前权限和路由范围内没有可用的图片处理账号；未回退默认登录态")
+            .with_code("vision_target_unavailable"));
+    }
+    if accounts.is_empty() && request_routing.requires_account() {
+        return Err(GatewayError::with_status(503,
+            "指定生图账号不可用、处于冷却或已退出当前路由；未切换其他账号")
+            .with_code("image_account_unavailable"));
+    }
     if accounts.is_empty() && request_routing.group.is_some() {
         let reasons: Vec<_> = request_routing.group_projection.blocked.iter().take(3)
             .filter_map(|entry| entry.get("reason").and_then(Value::as_str)).collect();
@@ -183,6 +205,13 @@ fn select_target_account_sync(
             "指定账号不存在或不属于当前提供商；未回退到队首或默认登录态")
             .with_code("account_scope_mismatch"));
     }
+    if accounts.is_empty() && pinned.is_none() && request_routing.restricts_accounts() {
+        return Err(GatewayError::with_status(
+            403,
+            "当前提供商下没有在这把网关 Key 指定账号范围内的可用账号；未回退其他账号或默认登录态",
+        )
+        .with_code("account_scope_mismatch"));
+    }
     if accounts.is_empty() && pinned.is_none()
         && request_routing.profile.is_some()
     {
@@ -192,7 +221,7 @@ fn select_target_account_sync(
     }
     // 这些家都没有账号记录 → 用第一家的默认登录态（环境变量旁路等）
     if accounts.is_empty() {
-        return Ok(RouteTarget {
+        return Ok(SelectOutcome::Target(RouteTarget {
             provider: providers.first().copied().unwrap_or_default().to_string(),
             account_id: None,
             account: None,
@@ -200,7 +229,7 @@ fn select_target_account_sync(
             priority: None,
             proxy_notice: None,
             decision: None,
-        });
+        }));
     }
 
     // 限制器软跳过的候选先剔除（余额不足 / Token 限额，见 `filter_limiter_blocked`），
@@ -210,13 +239,19 @@ fn select_target_account_sync(
     // 在途计数快照取一次（锁是纳秒级的内存操作，见 connections.rs）：
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
+    let rpm_snapshot = service.rate_limiter().snapshot_with_expiry();
+    let rpm_used: HashMap<String, usize> = rpm_snapshot
+        .iter()
+        .map(|(id, (used, _))| (id.clone(), *used))
+        .collect();
     let now = logging::now_ms();
     // ── 策略与运行期状态快照（route_state.rs 的那份内存，读不改写）────
     // 粘性查找在这里顺手续了最近使用时刻 —— 「auto 档 5 分钟没往来就放手」
     // 的计时由它维持。
     let settings = request_routing.settings;
     let ttl = routing::sticky_ttl_ms(settings.sticky);
-    let snap = service.route.snapshot_for_model(conv_key, keys.request_model(), now, ttl);
+    let mut snap = service.route.snapshot_for_model(conv_key, keys.request_model(), now, ttl);
+    service.route.merge_scoped_sunk(&accounts, keys, now, &mut snap.sunk);
     // 轮转游标只在「本请求的第一次选路」前进：429 顺延的后续选路沿用同一
     // 起点往后走，否则一条请求会连跳好几位。
     //
@@ -282,6 +317,8 @@ fn select_target_account_sync(
             provider_cursors: provider_cursors.as_ref(),
             sticky_account: snap.sticky_hit.as_deref(),
             expiring: expiring_facts.as_ref(),
+            sticky_beats_order: settings.priority.sticky_beats_order(),
+            rpm_used: Some(&rpm_used),
         },
     );
     // 粘性命中项没有排到第 1 位：这一次请求用不上它，照常消耗一格环位重排。
@@ -303,6 +340,8 @@ fn select_target_account_sync(
                 provider_cursors: provider_cursors.as_ref(),
                 sticky_account: snap.sticky_hit.as_deref(),
                 expiring: expiring_facts.as_ref(),
+                sticky_beats_order: settings.priority.sticky_beats_order(),
+                rpm_used: Some(&rpm_used),
             },
         );
     }
@@ -312,18 +351,35 @@ fn select_target_account_sync(
     if let Some(blocked) = decision.get_mut("blocked").and_then(Value::as_array_mut) {
         blocked.extend(request_routing.group_projection.blocked.iter().take(12usize.saturating_sub(blocked.len())).cloned());
     }
+    if let Some(map) = decision.get_mut("blockedByReason").and_then(Value::as_object_mut) {
+        for entry in &request_routing.group_projection.blocked {
+            let Some(state) = entry.get("state").and_then(Value::as_str) else { continue; };
+            let count = map.get(state).and_then(Value::as_u64).unwrap_or(0) + 1;
+            map.insert(state.to_string(), Value::from(count));
+        }
+    }
+    decision["blockedTotal"] = (plan.blocked.len() + request_routing.group_projection.blocked.len()).into();
+    if !conv_key.is_empty() {
+        decision["sessionId"] = Value::String(super::route_sticky::entry_id(conv_key, keys.request_model()));
+        if ttl > 0 { decision["stickyId"] = decision["sessionId"].clone(); }
+    }
+
     let mut excluded: Vec<String> = tried_ids.to_vec();
     for entry in &plan.ordered {
+        // 队尾 state == "concurrency" / "rate-limit" 的账号当前并发或速率已满，直接跳过，避免返回后被准入层重排空转。
+        if entry.state == "concurrency" || entry.state == "rate-limit" {
+            continue;
+        }
         if let Some(picked_session) = service.store.get_session_by_id(&entry.id) {
-            return Ok(with_proxy_notice(
+            return Ok(SelectOutcome::Target(with_proxy_notice(
                 entry.account.clone(),
                 picked_session.proxy,
                 picked_session.proxy_error,
                 entry.id.clone(),
                 Some(decision),
-            ));
+            )));
         }
-        excluded.push(entry.id.clone());
+        excluded.push(crate::server::core::routing_groups::attempt_key(&entry.account));
     }
 
     let enabled: Vec<Value> = candidates
@@ -345,29 +401,48 @@ fn select_target_account_sync(
                     "所有启用中的账号都被限制器拦下（已跳过 {} 个账号），无账号可转发：请检查余额读数与 Token 周期用量，或到账号设置的「限制器」里调整规则",
                     balance_blocked_ids.len()
                 ),
-            ));
+            ).with_route_snapshot(decision.clone()));
         }
         return Err(GatewayError::with_status(
             503,
             "所有账号均已禁用，无账号可转发：请在账号页启用至少一个账号",
-        ));
+        ).with_route_snapshot(decision.clone()));
     }
 
-    // ── 第二级兜底（并发感知）──────────────────────────────────
-    // 启用中的账号都在限额冷却期内 / 已达并发上限时，仍挑一个试一次：
-    //   ① 先在「启用 + 未尝试 + 未达并发上限」的账号里挑**恢复最早**的
-    //      —— 上游若已实际解除限额可直接成功，否则把真实 429 与恢复时间
-    //      返回给客户端（与改造前同一条路，只多了并发这一道闸）；
-    //   ② 一个都没有（未尝试的账号**全部**达到并发上限）→ 挑**余量最大**
-    //      的账号强塞。
-    //
-    // ── 为什么 ② 强塞而不是报 503（本级的取舍）──────────────────
-    // 限流是「等得起」的：冷却有明确恢复时间，到点账号自然回来；并发挤占
-    // 则是**即刻自愈**的 —— 在途请求一轮对话结束后计数立刻回落（见
-    // connections.rs 的 Drop）。全部账号都忙时拒绝请求（503）只会把本可
-    // 服务的请求直接挡在门外，而强塞只意味着短暂超载 1-2 个（软上限口径见
-    // `routing::max_concurrent_of`）。所以：能等就等（①），等不了就挤（②），
-    // 永不因并发上限直接 503。
+    let busy = super::account_admission::inspect_busy(
+        &candidates,
+        &counts,
+        &rpm_snapshot,
+        &excluded,
+        keys,
+        now,
+        &snap.open,
+    );
+    if busy.all_busy {
+        return Ok(SelectOutcome::Busy {
+            summary: busy,
+            snapshot: decision,
+        });
+    }
+
+    if request_routing.strict_vision {
+        return Err(GatewayError::with_status(503, "图片处理候选账号受冷却、并发或额度限制；未强行发送或扩大路由范围")
+            .with_code("vision_target_unavailable").with_route_snapshot(decision.clone()));
+    }
+    if request_routing.account_id().is_some() {
+        return Err(GatewayError::with_status(429,
+            "固定生图账号受冷却、并发或额度限制，或已无可用凭证；未自动换号")
+            .with_code("image_account_unavailable").with_route_snapshot(decision.clone()));
+    }
+    if pinned.is_none() {
+        let earliest = enabled.iter().map(|account| routing::rate_limit_reset_at(account, keys, now)).filter(|at| *at > now).min();
+        if let Some(at) = earliest {
+            return Err(GatewayError::with_status(429, format!("当前路由对象处于冷却期，最早 {} 恢复；未提前重发", errors::format_reset_at_text(at)))
+                .with_code("routing_cooldown").with_retry_after_seconds(at.saturating_sub(now).max(0) as u64 / 1000 + 1)
+                .with_route_snapshot(decision.clone()));
+        }
+    }
+    // 冷却兜底仍需有账号并发余量；所有账号满额时交由准入队列等待。
     let mut best_effort: Option<Value> = None;
     let mut best_reset = f64::INFINITY;
     for account in &enabled {
@@ -377,9 +452,12 @@ fn select_target_account_sync(
         if tried_ids.iter().any(|tried| tried == &crate::server::core::routing_groups::attempt_key(account)) {
             continue;
         }
-        // 已达并发上限的账号不进「正常兜底」候选 —— 它们是 ② 的原料
+        // 已达并发上限或速率上限的账号不进「正常兜底」候选 —— 它们交由准入队列等待
         let limit = routing::max_concurrent_of(account);
         if limit > 0 && counts.get(id).copied().unwrap_or(0) >= limit as usize {
+            continue;
+        }
+        if routing::at_rpm_limit(account, id, &rpm_used) {
             continue;
         }
         let reset = routing::rate_limit_reset_at(account, keys, now);
@@ -389,48 +467,50 @@ fn select_target_account_sync(
             best_effort = Some(account.clone());
         }
     }
-    if best_effort.is_none() {
-        // ① 无果：在「全部达到并发上限」（或没有未尝试账号）时按余量挤占。
-        // 挑出的账号走与 ① 同一条收尾（取会话 → 组装选路结果）。
-        if let Some(account) = squeeze_by_headroom(&enabled, &counts, tried_ids, keys, now) {
-            if let Some(id) = routing::account_id(&account).map(str::to_string) {
-                if let Some(entry) = service.store.get_session_by_id(&id) {
-                    return Ok(with_proxy_notice(
-                        account,
-                        entry.proxy,
-                        entry.proxy_error,
-                        id,
-                        Some(decision),
-                    ));
-                }
-            }
-        }
-    }
+    let mut no_session: Vec<String> = Vec::new();
     if let Some(account) = best_effort {
         if let Some(id) = routing::account_id(&account).map(str::to_string) {
             if let Some(entry) = service.store.get_session_by_id(&id) {
-                return Ok(with_proxy_notice(
+                return Ok(SelectOutcome::Target(with_proxy_notice(
                     account,
                     entry.proxy,
                     entry.proxy_error,
                     id,
                     Some(decision),
-                ));
+                )));
             }
+            no_session.push(account_display(&account));
         }
+    }
+    if request_routing.requires_account() {
+        return Err(GatewayError::with_status(503,
+            "当前生图账号均无可用凭证；未使用默认登录态或其他账号")
+            .with_code("image_account_unavailable").with_route_snapshot(decision.clone()));
     }
     if pinned.is_some() {
         return Err(GatewayError::with_status(401,
             "指定账号没有可用凭证；未回退到队首或默认登录态")
-            .with_code("account_scope_mismatch"));
+            .with_code("account_scope_mismatch").with_route_snapshot(decision.clone()));
     }
     if request_routing.profile.is_some() {
+        let reasons = summarize_blocked(&plan);
+        let reason_text = if reasons.is_empty() {
+            "候选账号已被本轮尝试排除、无可用凭证或并发占满".to_string()
+        } else {
+            reasons.join("；")
+        };
+        let session_note = if no_session.is_empty() {
+            String::new()
+        } else {
+            format!("；{} 缺少可用登录凭证", no_session.join("、"))
+        };
         return Err(GatewayError::with_status(
-            503, "当前模型路由中的账号都没有可用凭证，请在路由页检查账号状态",
-        ));
+            503,
+            format!("当前路由内没有可转发的账号：{reason_text}{session_note}，请在路由页检查账号状态"),
+        ).with_code("route_empty").with_route_snapshot(decision.clone()));
     }
     decision["picked"] = Value::String(String::new());
-    Ok(RouteTarget {
+    Ok(SelectOutcome::Target(RouteTarget {
         provider: providers.first().copied().unwrap_or_default().to_string(),
         account_id: None,
         account: None,
@@ -438,7 +518,198 @@ fn select_target_account_sync(
         priority: None,
         proxy_notice: None,
         decision: Some(decision),
+    }))
+}
+
+/// 并发请求的一轮实时选路快照。
+pub(super) struct ParallelCandidatesPlan {
+    /// 按当前路由排序（临期积分/余额/轮询/粘滞/冷却/熔断）排好的可用候选列表。
+    pub candidates: Vec<RouteTarget>,
+    /// 排在第 1 位的候选是否命中当前会话的健康粘滞绑定。
+    pub sticky_first: bool,
+    /// 完整路由决策快照（写入请求日志供回放查看）。
+    pub decision: Value,
+}
+
+/// 为并发请求规划当前可用候选清单（只读、可反复在补位前实时刷新）。
+/// `advance_rotation` 仅在本次请求的第一次规划时传 `true`，避免一次请求消耗多格轮换游标。
+pub(super) async fn plan_parallel_candidates(
+    service: &UpstreamService,
+    providers: &[&str],
+    keys: &routing::CooldownKeys<'_>,
+    excluded_ids: &[String],
+    conv_key: &str,
+    request_routing: &super::route_context::RequestRouting,
+    advance_rotation: bool,
+) -> ParallelCandidatesPlan {
+    let service = service.clone();
+    let providers: Vec<String> = providers.iter().map(|id| id.to_string()).collect();
+    let model = keys.request_model().to_string();
+    let excluded_ids = excluded_ids.to_vec();
+    let conv_key = conv_key.to_string();
+    let request_routing = request_routing.clone();
+    crate::server::core::blocking::run(move || {
+        let providers: Vec<&str> = providers.iter().map(String::as_str).collect();
+        plan_parallel_candidates_sync(
+            &service,
+            &providers,
+            &routing::CooldownKeys::new(&model),
+            &excluded_ids,
+            &conv_key,
+            &request_routing,
+            advance_rotation,
+        )
     })
+    .await
+    .unwrap_or_else(|_| ParallelCandidatesPlan {
+        candidates: Vec::new(),
+        sticky_first: false,
+        decision: json!({}),
+    })
+}
+
+fn plan_parallel_candidates_sync(
+    service: &UpstreamService,
+    providers: &[&str],
+    keys: &routing::CooldownKeys<'_>,
+    excluded_ids: &[String],
+    conv_key: &str,
+    request_routing: &super::route_context::RequestRouting,
+    advance_rotation: bool,
+) -> ParallelCandidatesPlan {
+    let accounts = scoped_accounts(service, providers, keys.request_model(), None, Some(request_routing));
+    if accounts.is_empty() {
+        return ParallelCandidatesPlan {
+            candidates: Vec::new(),
+            sticky_first: false,
+            decision: json!({}),
+        };
+    }
+    let (candidates_pool, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, None);
+    // 并行预演同样参与 FEFO（自建 fork）：开关开才取快照
+    let expiring_facts = if config::routing_settings().prefer_expiring {
+        Some(crate::server::core::usage_records::expiring_facts())
+    } else {
+        None
+    };
+    let counts = request_connection_counts(service, excluded_ids, request_routing.group.is_some());
+    let rpm_used = service.rate_limiter().used_snapshot();
+    let now = logging::now_ms();
+    let settings = request_routing.settings;
+    let ttl = routing::sticky_ttl_ms(settings.sticky);
+    let mut snap = service.route.snapshot_for_model(conv_key, keys.request_model(), now, ttl);
+    service.route.merge_scoped_sunk(&accounts, keys, now, &mut snap.sunk);
+
+    let wants_rotation = advance_rotation && settings.strategy != config::RouteStrategy::Order;
+    let take_rotation = || match settings.strategy {
+        config::RouteStrategy::Rotate => (Some(service.route.rotate_take(keys.request_model())), None),
+        config::RouteStrategy::Provider => (
+            None,
+            Some(service.route.rotate_take_per_provider(
+                keys.request_model(),
+                &routing::provider_sizes(&candidates_pool),
+            )),
+        ),
+        config::RouteStrategy::Order => (None, None),
+    };
+    let (mut cursor, mut provider_cursors) = if wants_rotation && snap.sticky_hit.is_none() {
+        take_rotation()
+    } else {
+        (None, None)
+    };
+    let mut plan = routing::plan_route(
+        &accounts,
+        keys,
+        &counts,
+        excluded_ids,
+        now,
+        &routing::PlanMeta {
+            strategy: settings.strategy,
+            sunk: &snap.sunk,
+            resting: &snap.resting,
+            open: &snap.open,
+            limiter_blocked: &balance_blocked_ids,
+            cursor,
+            provider_cursors: provider_cursors.as_ref(),
+            sticky_account: snap.sticky_hit.as_deref(),
+            sticky_beats_order: settings.priority.sticky_beats_order(),
+            rpm_used: Some(&rpm_used),
+            expiring: expiring_facts.as_ref(),
+        },
+    );
+    let sticky_first = snap.sticky_hit.as_deref().is_some_and(|hit| {
+        plan.ordered
+            .first()
+            .is_some_and(|entry| crate::server::core::routing_groups::attempt_key(&entry.account) == hit)
+    });
+    if wants_rotation && snap.sticky_hit.is_some() && !sticky_first {
+        (cursor, provider_cursors) = take_rotation();
+        plan = routing::plan_route(
+            &accounts,
+            keys,
+            &counts,
+            excluded_ids,
+            now,
+            &routing::PlanMeta {
+                strategy: settings.strategy,
+                sunk: &snap.sunk,
+                resting: &snap.resting,
+                open: &snap.open,
+                limiter_blocked: &balance_blocked_ids,
+                cursor,
+                provider_cursors: provider_cursors.as_ref(),
+                sticky_account: snap.sticky_hit.as_deref(),
+                sticky_beats_order: settings.priority.sticky_beats_order(),
+                rpm_used: Some(&rpm_used),
+                expiring: expiring_facts.as_ref(),
+            },
+        );
+    }
+    let mut decision = decision_json(&plan, &settings, now);
+    decision["scope"] = Value::String(request_routing.scope.clone());
+    decision["configSnapshot"] = request_routing.json();
+    if let Some(blocked) = decision.get_mut("blocked").and_then(Value::as_array_mut) {
+        blocked.extend(
+            request_routing
+                .group_projection
+                .blocked
+                .iter()
+                .take(12usize.saturating_sub(blocked.len()))
+                .cloned(),
+        );
+    }
+    decision["blockedTotal"] = (plan.blocked.len() + request_routing.group_projection.blocked.len()).into();
+    if !conv_key.is_empty() {
+        decision["sessionId"] = Value::String(super::route_sticky::entry_id(conv_key, keys.request_model()));
+        if ttl > 0 {
+            decision["stickyId"] = decision["sessionId"].clone();
+        }
+    }
+
+    let mut targets = Vec::new();
+    for entry in &plan.ordered {
+        if entry.state == "concurrency" || entry.state == "rate-limit" {
+            continue;
+        }
+        if let Some(picked_session) = service.store.get_session_by_id(&entry.id) {
+            let mut single_decision = decision.clone();
+            single_decision["picked"] = Value::String(entry.id.clone());
+            single_decision["pickedCandidate"] =
+                Value::String(crate::server::core::routing_groups::attempt_key(&entry.account));
+            targets.push(with_proxy_notice(
+                entry.account.clone(),
+                picked_session.proxy,
+                picked_session.proxy_error,
+                entry.id.clone(),
+                Some(single_decision),
+            ));
+        }
+    }
+    ParallelCandidatesPlan {
+        candidates: targets,
+        sticky_first,
+        decision,
+    }
 }
 
 /// 账号记录上的 provider id（缺失按默认 provider）。
@@ -481,18 +752,17 @@ pub(super) fn accounts_in_providers(
     pinned: Option<&str>,
 ) -> Vec<Value> {
     let snapshot = service.store.routing_snapshot();
-    snapshot.accounts.iter()
+    if let Some(id) = pinned {
+        return snapshot.by_id.get(id).filter(|account| providers.contains(&provider_of(account)))
+            .filter(|account| crate::server::core::account_store::store_view::account_visible(provider_of(account)))
+            .map(|account| vec![account.as_ref().clone()]).unwrap_or_default();
+    }
+    providers.iter().flat_map(|provider| snapshot.by_provider.get(*provider).into_iter().flatten())
         .filter(|account| crate::server::core::account_store::store_view::account_visible(provider_of(account)))
-        .filter(|account| providers.contains(&provider_of(account)))
-        .filter(|account| match pinned {
-            Some(id) => routing::account_id(account) == Some(id),
-            None => true,
-        })
-        .map(|account| account.as_ref().clone())
-        .collect()
+        .map(|account| account.as_ref().clone()).collect()
 }
 
-fn scoped_accounts(
+pub(super) fn scoped_accounts(
     service: &UpstreamService,
     providers: &[&str],
     model: &str,
@@ -500,19 +770,27 @@ fn scoped_accounts(
     request_routing: Option<&super::route_context::RequestRouting>,
 ) -> Vec<Value> {
     let accounts = accounts_in_providers(service, providers, pinned);
-    let accounts = if pinned.is_some() { accounts } else if let Some(request_routing) = request_routing {
+    let accounts = if pinned.is_some() && !request_routing.is_some_and(|routing| routing.strict_vision) { accounts } else if let Some(request_routing) = request_routing {
         request_routing.accounts(accounts)
     } else {
         crate::server::core::routing_scope::apply_accounts(&accounts, model)
     };
-    let accounts: Vec<Value> = accounts.into_iter().filter(|account| {
+    let keys = routing::CooldownKeys::new(model);
+    let mut accounts: Vec<Value> = accounts.into_iter().map(|mut account| {
+        let provider = provider_of(&account).to_string();
+        if let Some(entry) = service.store.policy_cooldown_for(&provider, &keys.for_account(&account)) {
+            account["providerCooldown"] = entry;
+        }
+        account
+    }).filter(|account| {
         pinned.is_some() || !account.get("upstreamCooldownUntil").and_then(Value::as_i64)
             .is_some_and(|until| until > logging::now_ms())
     }).collect();
-    let routable: Vec<Value> = accounts.iter()
-        .filter(|account| !readiness::gated(provider_of(account)))
-        .cloned().collect();
-    if routable.is_empty() { accounts } else { routable }
+    // 原地过滤 readiness 拦截的提供商，避免整份账号列表二次深拷贝。
+    if accounts.iter().any(|account| !readiness::gated(provider_of(account))) {
+        accounts.retain(|account| !readiness::gated(provider_of(account)));
+    }
+    accounts
 }
 
 /// 组装选路结果；代理解析失败时把提示**带进选路结果**（本次回退直连）。
@@ -679,59 +957,6 @@ fn earliest_limit_reset_at_in(
         .unwrap_or(0)
 }
 
-/// 全部账号达到并发上限时的**挤占**挑选：余量（`limit - count`）最大者优先。
-///
-/// ── 排序口径（任务约定，改动前先读）──────────────────────────
-///   · **不限（maxConcurrent == 0）= 无穷大余量**，永远排在有限上限之前 ——
-///     用 `i64::MAX` 近似：任何真实的 `limit - count` 都比它小；
-///   · 同余量挑**恢复最早**的（与 ① 的「恢复最早试一次」同一偏好：优先选
-///     「最可能马上恢复额度」的账号多打一个）；
-///   · `>` 严格比较保持候选顺序稳定（同余量同恢复时间时先见者优先）。
-///
-/// 挑中即打一行 verbose（verbose 级别不进运行日志页，只在终端/调试时可见
-/// —— 这是逐请求的事件，info 级会刷屏，但排障时必须找得到「为什么明明
-/// 设了上限还打到这个账号」的答案）。没有可挤的账号（全部已尝试过）时
-/// 返回 None，由调用方落到尾部的「无账号」兜底。
-fn squeeze_by_headroom(
-    enabled: &[Value],
-    counts: &HashMap<String, usize>,
-    tried_ids: &[String],
-    keys: &routing::CooldownKeys<'_>,
-    now: i64,
-) -> Option<Value> {
-    let mut squeezed: Option<Value> = None;
-    let mut best_headroom = i64::MIN;
-    let mut best_reset = f64::INFINITY;
-    for account in enabled {
-        let Some(id) = routing::account_id(account) else {
-            continue;
-        };
-        if tried_ids.iter().any(|tried| tried == &crate::server::core::routing_groups::attempt_key(account)) {
-            continue;
-        }
-        let count = counts.get(id).copied().unwrap_or(0) as i64;
-        let limit = routing::max_concurrent_of(account) as i64;
-        let headroom = if limit > 0 { limit - count } else { i64::MAX };
-        let reset = routing::rate_limit_reset_at(account, keys, now);
-        let reset = if reset > 0 { reset as f64 } else { f64::INFINITY };
-        if headroom > best_headroom || (headroom == best_headroom && reset < best_reset) {
-            best_headroom = headroom;
-            best_reset = reset;
-            squeezed = Some(account.clone());
-        }
-    }
-    if let Some(account) = &squeezed {
-        logging::verbose(
-            "[Upstream]",
-            &format!(
-                "全部账号达到并发上限，按余量挤占账号「{}」",
-                account_display(account)
-            ),
-        );
-    }
-    squeezed
-}
-
 /// 当前在途请求计数的快照（账号 id → 请求数），选路的并发过滤用。
 ///
 /// 从 `Connections` 的表里一次读出（`snapshot` 锁内克隆，纳秒级）。
@@ -785,12 +1010,14 @@ pub(super) fn pick_next_account(
     // 被当作「下一个」重新塞进来
     let (candidates, balance_blocked_ids) = filter_limiter_blocked(&accounts, keys, pinned);
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
+    let rpm_used = service.rate_limiter().used_snapshot();
     let now = logging::now_ms();
     let settings = request_routing.settings;
     // 顺延不走粘性（粘住的是「答对了的账号」，刚失败的那个不该被粘回来）；
     // 空会话键使 sticky_lookup 直接返回 None，其余快照（垫底 / 休息 / 熔断）
     // 照常参与排序
-    let snap = service.route.snapshot("", now, 0);
+    let mut snap = service.route.snapshot("", now, 0);
+    service.route.merge_scoped_sunk(&candidates, keys, now, &mut snap.sunk);
     // 顺延路径同样参与 FEFO：失败换号时临期账号仍优先（开关关 / 无读数给 None）
     let expiring_facts = if settings.prefer_expiring {
         Some(crate::server::core::usage_records::expiring_facts())
@@ -807,6 +1034,8 @@ pub(super) fn pick_next_account(
         provider_cursors: None,
         sticky_account: None,
         expiring: expiring_facts.as_ref(),
+        sticky_beats_order: settings.priority.sticky_beats_order(),
+        rpm_used: Some(&rpm_used),
     };
     let plan = routing::plan_route(&candidates, keys, &counts, tried_ids, now, &meta);
     plan.ordered.into_iter().next().map(|entry| entry.account)
@@ -834,16 +1063,37 @@ fn decision_json(
             "reason": entry.reason,
         })
     };
+    let mut by_reason: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for entry in &plan.blocked {
+        *by_reason.entry(entry.state).or_insert(0) += 1;
+    }
     json!({
         "strategy": settings.strategy.as_str(),
         "sticky": settings.sticky.as_str(),
+        "priority": settings.priority.as_str(),
         "stickyHit": plan.sticky_hit,
-        "picked": plan.ordered.first().map(|entry| entry.id.clone()).unwrap_or_default(),
+        "picked": plan.ordered.iter().find(|entry| entry.state == "usable").map(|entry| entry.id.clone()).unwrap_or_default(),
         "ordered": plan.ordered.iter().take(12).map(entry_json).collect::<Vec<_>>(),
         "blocked": plan.blocked.iter().take(12).map(entry_json).collect::<Vec<_>>(),
+        "blockedByReason": by_reason,
+        "queuedTotal": plan.ordered.iter().filter(|entry| entry.state == "concurrency").count(),
         "orderedTotal": plan.ordered.len(),
         "blockedTotal": plan.blocked.len(),
     })
+}
+
+/// 把被拦截和并发排队的候选聚成可读摘要，供路由收尾文案明确指出真实原因。
+fn summarize_blocked(plan: &routing::RoutePlan) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<&'static str, (usize, String)> = Default::default();
+    let queued = plan.ordered.iter().filter(|entry| entry.state != "usable");
+    for entry in plan.blocked.iter().chain(queued) {
+        let slot = counts.entry(entry.state).or_insert_with(|| (0, entry.reason.clone()));
+        slot.0 += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(_, (count, reason))| format!("{reason}（{count} 个）"))
+        .collect()
 }
 
 /// 限制器软跳过的候选剔除：**余额不足**（限制器余额 skip 规则命中：最近读数
@@ -872,11 +1122,12 @@ fn filter_limiter_blocked(
     }
     let facts = crate::server::core::limiter::sources::facts();
     let counts = crate::server::core::limiter::counter::facts();
+    let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
     let now = logging::now_ms();
     let blocked_ids: std::collections::HashSet<String> = accounts
         .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked(
-            account, &keys.for_account(account), &facts, &counts, now,
+        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
+            account, &keys.for_account(account), &facts, &counts, now, &mut free_cache,
         ))
         .map(crate::server::core::routing_groups::attempt_key)
         .collect();

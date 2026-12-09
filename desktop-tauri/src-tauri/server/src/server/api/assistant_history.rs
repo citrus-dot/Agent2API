@@ -22,7 +22,7 @@ pub async fn fork(State(_state): State<ServerState>, Path(id): Path<String>, bod
 }
 
 pub async fn title(State(state): State<ServerState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let access = match model_access::authenticate(&headers, model_access::ASSISTANT_TITLE) {
+    let access = match model_access::authenticate_call(&headers, model_access::ASSISTANT_TITLE) {
         Ok(access) => access,
         Err(error) => return error.into_response(),
     };
@@ -33,6 +33,8 @@ pub async fn title(State(state): State<ServerState>, Path(id): Path<String>, hea
 }
 
 async fn summarize(state: &ServerState, id: &str, access: ModelAccess) -> Result<Value, errors::GatewayError> {
+    let summary = assistant_sessions::get_summary(id).ok_or_else(|| errors::GatewayError::with_status(404, "会话不存在"))?;
+    if summary["titleGenerated"] == true { return Ok(summary); }
     let session = assistant_sessions::get(id).ok_or_else(|| errors::GatewayError::with_status(404, "会话不存在"))?;
     if session["titleGenerated"] == true {
         let mut session = session;
@@ -59,27 +61,28 @@ async fn summarize(state: &ServerState, id: &str, access: ModelAccess) -> Result
     let requested = match super::request_prepare::resolve_model(state, &mut body, access.scope.as_ref()).await {
         Ok(requested) => requested,
         Err(error) => {
-            pipeline::record_early_failure(state, started, &model, "", &access.source, &error);
+            pipeline::record_early_failure(state, started, &model, "", "chat_completions", &access.source, &error);
             return Err(error);
         }
     };
-    let telemetry = Arc::new(RequestTelemetry::with_id());
+    let telemetry = Arc::new(RequestTelemetry::with_model_key(access.key_source));
     let request_id = telemetry.id();
-    super::request_prepare::record_started(state.request_stats(), &request_id, started, &requested, &model, "", &access.source, true).await;
+    super::request_prepare::record_started(state.request_stats(), &request_id, started, &requested, &model, "", "chat_completions", &access.source, true).await;
     if let Some(token) = crate::server::core::upstream::cancellation::register(&request_id) {
         telemetry.set_cancel_token(token);
     }
-    let mut guard = DisconnectGuard::new(state.request_stats(), request_id);
+    let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started);
     let outcome = state.upstream().forward_assistant(ForwardRequest {
         body, stream: false, dedupe_key: String::new(), client_headers: HeaderMap::new(), telemetry: telemetry.clone(),
         allowed_providers: access.scope, pinned_account: None, ignore_model_gate: false, proxy_override: None,
     }).await;
     let mut context = RecordContext { stats: state.request_stats(), telemetry, started_at: started, model: requested,
-        client_model: model, client_reasoning: String::new(), status: 200, raw_request: None, raw_response: None, is_test: true, source: access.source };
+        client_model: model, client_reasoning: String::new(), client_protocol: "chat_completions".to_string(),
+        status: 200, raw_request: None, raw_response: None, is_test: true, is_stream: false, source: access.source };
     guard.complete();
     let body = match outcome {
         Ok(ForwardOutcome::Completion { body }) => { pipeline::record_entry(&context, None); body }
-        Ok(ForwardOutcome::Stream { .. }) => {
+        Ok(ForwardOutcome::Stream { .. } | ForwardOutcome::Native(_)) => {
             context.status = 502;
             pipeline::record_entry(&context, Some("标题总结返回了意外的流式响应".into()));
             return Err(errors::GatewayError::with_status(502, "标题总结响应无效"));

@@ -1,20 +1,14 @@
-//! 插件索引、发行版与下载。网络出口和 GitHub 令牌复用软件更新链路。
+//! 插件目录、发行版与下载统一读取官网，官方包保持可信签名校验。
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-mod required;
-pub(super) use required::required_release;
 pub(crate) use super::packages::MAX_PACK_BYTES;
 
-use crate::server::core::update::client::{
-    fetch_candidate, fetch_json, fetch_public, github_headers,
-};
-use crate::server::core::update::{compare_versions, is_prerelease_version, source};
+use crate::server::core::update::{compare_versions, is_prerelease_version, website, UpdateError};
 
-pub const INDEX_REPO: &str = "Agent2plugin/Agent2plugin";
+pub const INDEX_SOURCE: &str = website::PLUGIN_BASE;
 pub const FALLBACK_REPO: &str = "Agent2Builder/agent2api-providers-releases";
-const GITHUB_API: &str = "https://api.github.com";
 const QUERY_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -25,6 +19,8 @@ pub struct PackAsset {
     pub size: u64,
     pub page: String,
     pub require_signed: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 pub fn asset_name(pack_id: &str, version: &str, target: &str) -> String {
@@ -36,7 +32,6 @@ pub struct IndexEntry {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub official: bool,
     pub require_signed: bool,
     pub manifest: String,
     pub icon: String,
@@ -61,22 +56,24 @@ pub struct ReleaseAssets {
     pub published_at: String,
     pub prerelease: bool,
     pub platforms: Vec<(String, String, u64)>,
+    pub digests: std::collections::HashMap<String, String>,
     pub require_signed: bool,
 }
 
 impl ReleaseAssets {
     pub fn asset(&self, id: &str, target: &str) -> Option<PackAsset> {
-        let (_, url, size) = self
+        let (platform, url, size) = self
             .platforms
             .iter()
-            .find(|(platform, _, _)| platform == target)?;
+            .find(|(platform, _, _)| platform == target || platform == super::wasm::manifest::TARGET)?;
         Some(PackAsset {
             version: self.version.clone(),
-            name: asset_name(id, &self.version, target),
+            name: asset_name(id, &self.version, platform),
             url: url.clone(),
             size: *size,
             page: self.page.clone(),
             require_signed: self.require_signed,
+            sha256: self.digests.get(url).cloned(),
         })
     }
 }
@@ -89,79 +86,31 @@ fn text(value: &Value, key: &str) -> String {
         .to_string()
 }
 
-pub(super) fn retry_key() -> String {
-    format!("pluginGithub:{INDEX_REPO}")
-}
-
 pub(super) fn waiting_message(state: &crate::server::core::task_state::TaskState) -> String {
-    source::GithubSettings::Plugin.waiting_message(state)
-}
-
-pub(super) fn describe_error(message: &str, retry_at: i64) -> String {
-    source::GithubSettings::Plugin.describe_error(message, retry_at)
+    state.waiting_message()
 }
 
 pub fn clear_cooldown() {
-    super::compatibility::clear_cooldown();
     super::catalog::clear_cooldown();
-    if let Err(error) = crate::server::core::task_state::clear_cooldown(&retry_key()) {
-        crate::server::logging::verbose("[Plugin]", &error);
-    }
 }
 
-async fn fetch(url: &str) -> Result<reqwest::Response, String> {
-    let state = crate::server::core::task_state::read(&retry_key())?;
-    if source::is_official_api(url) && state.retry_at > crate::server::logging::now_ms() {
-        return Err(waiting_message(&state));
-    }
-    let response = fetch_public(url, &github_headers(), Some(QUERY_TIMEOUT_MS))
-        .await
-        .map_err(|error| describe_error(&error, 0))?;
-    let status = response.status().as_u16();
-    if source::is_official_api(url) && (status == 403 || status == 429) {
-        let retry_at = source::retry_deadline(response.headers(), status);
-        let message = source::GithubSettings::Plugin.rate_limit_message(retry_at);
-        if let Ok(crate::server::core::task_state::Claim::Acquired(guard)) =
-            crate::server::core::task_state::claim(
-                &retry_key(),
-                60_000,
-                true,
-                crate::server::core::task_state::ManualBackoff::Respect,
-                0,
-            )
-        {
-            let _ = guard.finish(
-                false,
-                message.clone(),
-                None,
-                retry_at,
-                60_000,
-            );
-        }
-        return Err(message);
-    }
-    Ok(response)
-}
-
-pub async fn read_index_result() -> Result<Vec<IndexEntry>, String> {
-    let url = format!("https://raw.githubusercontent.com/{INDEX_REPO}/main/index.json");
-    let response = fetch_json(&url, &github_headers(), QUERY_TIMEOUT_MS, |value| {
-        value.get("plugins").and_then(Value::as_array).is_some()
-    })
-    .await
-    .map_err(|error| describe_error(&error.message, 0))?;
+pub async fn read_index_result() -> Result<Vec<IndexEntry>, UpdateError> {
+    let fallback_url = format!("{INDEX_SOURCE}/index.json");
+    let response = website::fetch_json_with_fallback(website::CDN_PLUGIN_CATALOG_URL, &fallback_url, QUERY_TIMEOUT_MS).await?;
     if !response.status.is_success() {
-        return Err(format!(
+        return Err(UpdateError::new(format!(
             "读取插件索引失败：HTTP {}",
             response.status.as_u16()
-        ));
+        )));
     }
-    let require_signed = !response.official;
+    let require_signed = true;
     let document = response.value;
+    if document["schema"] != 1 { return Err(UpdateError::new("官网插件目录版本不受支持")); }
     let items = document
         .get("plugins")
         .and_then(Value::as_array)
-        .ok_or_else(|| "插件索引缺少 plugins 数组".to_string())?;
+        .ok_or_else(|| UpdateError::new("插件索引缺少 plugins 数组"))?;
+    if items.len() > 200 { return Err(UpdateError::new("官网插件目录过大")); }
     Ok(items
         .iter()
         .filter_map(|item| {
@@ -174,17 +123,20 @@ pub async fn read_index_result() -> Result<Vec<IndexEntry>, String> {
                 return None;
             }
             let name = text(item, "name");
+            let manifest = text(item, "manifest");
             Some(IndexEntry {
                 name: if name.is_empty() { id.clone() } else { name },
+                manifest: if manifest.is_empty() { format!("{id}/manifest.json") } else { manifest },
                 id,
                 description: text(item, "description"),
-                official: item.get("official").and_then(Value::as_bool) == Some(true),
                 require_signed,
-                manifest: text(item, "manifest"),
                 icon: text(item, "icon"),
                 repo: item
-                    .get("source")
-                    .map(|source| text(source, "repo"))
+                    .get("detail")
+                    .and_then(|detail| detail.get("release"))
+                    .map(|release| text(release, "repo"))
+                    .filter(|repo| !repo.is_empty())
+                    .or_else(|| item.get("source").map(|source| text(source, "repo")))
                     .unwrap_or_default(),
             })
         })
@@ -204,20 +156,12 @@ fn index_path(path: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "https://raw.githubusercontent.com/{INDEX_REPO}/main/{path}"
-    ))
+    Some(format!("{INDEX_SOURCE}/{path}"))
 }
 
 pub async fn read_detail(path: &str) -> Option<PluginDetail> {
-    let response = fetch_json(
-        &index_path(path)?,
-        &github_headers(),
-        QUERY_TIMEOUT_MS,
-        |value| value.is_object() && value.get("release").is_some_and(Value::is_object),
-    )
-    .await
-    .ok()?;
+    let response = website::fetch_json(&index_path(path)?, QUERY_TIMEOUT_MS)
+        .await.ok()?;
     if !response.status.is_success() {
         return None;
     }
@@ -238,25 +182,27 @@ pub async fn read_detail(path: &str) -> Option<PluginDetail> {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "{id}-{version}-{target}.zip".to_string()),
         homepage: text(&document, "homepage"),
-        require_signed: !response.official,
+        require_signed: true,
     })
 }
 
 pub async fn read_store_icon(path: &str) -> Option<String> {
-    let response = fetch(&index_path(path)?).await.ok()?;
-    if !response.status().is_success() || response.content_length().unwrap_or(0) > 2 * 1024 * 1024 {
-        return None;
-    }
+    let is_cdn = path.starts_with("https://cdn.agent2api.dev/advertisements/");
+    if !is_cdn && !path.starts_with("/plugin-assets/") && !path.starts_with("/api/media/") { return None; }
+    if path.contains("..") || path.contains(['?', '#', '\\']) { return None; }
     let mime = match path.rsplit('.').next()?.to_ascii_lowercase().as_str() {
         "png" => "image/png",
         "webp" => "image/webp",
         "jpg" | "jpeg" => "image/jpeg",
+        "svg" if path.starts_with("/plugin-assets/") => "image/svg+xml",
         _ => return None,
     };
-    let bytes = response.bytes().await.ok()?;
+    let target = if is_cdn { path.to_string() } else { format!("{}{path}", website::ORIGIN) };
+    let bytes = website::fetch_bytes(&target, 2 * 1024 * 1024).await.ok()?;
     if bytes.len() > 2 * 1024 * 1024 {
         return None;
     }
+    let (mime, bytes) = super::icon_store::shrink_raster_icon(mime, bytes);
     use base64::Engine;
     Some(format!(
         "data:{mime};base64,{}",
@@ -283,7 +229,7 @@ fn release_version(release: &Value, template: &str) -> Option<String> {
     Some(version.to_string())
 }
 
-fn pick_release_assets(
+pub(super) fn pick_release_assets(
     release: &Value,
     id: &str,
     detail: Option<&PluginDetail>,
@@ -305,10 +251,8 @@ fn pick_release_assets(
         .filter_map(|item| {
             let name = item.get("name")?.as_str()?;
             let target = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            if target.is_empty()
-                || !target
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            if target != super::wasm::manifest::TARGET
+                && target != crate::server::core::task_plugins::types::TASK_SCRIPT_TARGET
             {
                 return None;
             }
@@ -327,16 +271,33 @@ fn pick_release_assets(
     if platforms.is_empty() {
         return None;
     }
+    let digests = release.get("assets").and_then(Value::as_array).into_iter().flatten().filter_map(|asset| {
+        let value = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+        (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| (text(asset, "browser_download_url"), value.to_ascii_lowercase()))
+    }).collect();
     Some(ReleaseAssets {
         prerelease: release.get("prerelease").and_then(Value::as_bool) == Some(true)
             || is_prerelease_version(&version),
         version,
-        page: text(release, "html_url"),
+        page: website::release_page(&text(release, "html_url")),
         notes: text(release, "body").chars().take(32_000).collect(),
         published_at: text(release, "published_at"),
         platforms,
+        digests,
         require_signed: false,
     })
+}
+
+pub(super) fn validate_release_urls(release: &Value, assets: &ReleaseAssets, id: &str) -> Result<(), UpdateError> {
+    let tag = text(release, "tag_name");
+    for (platform, url, _) in &assets.platforms {
+        let name = asset_name(id, &assets.version, platform);
+        if !website::plugin_url(url, id, &tag, &name) {
+            return Err(UpdateError::new("官网插件下载地址与包或版本不一致"));
+        }
+    }
+    Ok(())
 }
 
 pub async fn release_for(
@@ -344,7 +305,7 @@ pub async fn release_for(
     id: &str,
     detail: Option<&PluginDetail>,
     current: Option<&str>,
-) -> Result<Option<ReleaseAssets>, String> {
+) -> Result<Option<ReleaseAssets>, UpdateError> {
     release_for_channels(repo, id, detail, current, super::settings::current().channels()).await
 }
 
@@ -354,16 +315,58 @@ pub(super) async fn release_for_channels(
     detail: Option<&PluginDetail>,
     current: Option<&str>,
     channels: crate::server::config::UpdateChannels,
-) -> Result<Option<ReleaseAssets>, String> {
+) -> Result<Option<ReleaseAssets>, UpdateError> {
     if !valid_repo(repo) {
-        return Err("插件发布仓库必须是 owner/repo".to_string());
+        return Err(UpdateError::new("插件发布仓库必须是 owner/repo"));
+    }
+    if let Ok(feed) = website::fetch_json(website::CDN_PLUGIN_CATALOG_URL, QUERY_TIMEOUT_MS).await {
+        if feed.status.is_success() && feed.value["schema"] == 1 {
+            if let Some(entries) = feed.value["plugins"].as_array() {
+                let mut best: Option<ReleaseAssets> = None;
+                let mut matched_plugin = false;
+                for entry in entries.iter().filter(|item| item["id"].as_str() == Some(id)) {
+                    matched_plugin = true;
+                    let items: Vec<&Value> = entry["releases"]
+                        .as_array()
+                        .map(|list| list.iter().collect())
+                        .unwrap_or_else(|| vec![&entry["release"]]);
+                    for release in items {
+                        if release.is_null() || release.get("draft").and_then(Value::as_bool) == Some(true) {
+                            continue;
+                        }
+                        let Some(mut assets) = pick_release_assets(release, id, detail) else { continue; };
+                        validate_release_urls(release, &assets, id)?;
+                        assets.require_signed = true;
+                        if !channels.accepts(assets.prerelease) { continue; }
+                        if current.is_some()
+                            && !assets
+                                .platforms
+                                .iter()
+                                .any(|(target, _, _)| *target == super::host_target() || target == super::wasm::manifest::TARGET)
+                        {
+                            continue;
+                        }
+                        if best
+                            .as_ref()
+                            .map(|item| compare_versions(&assets.version, &item.version) == Some(1))
+                            .unwrap_or(true)
+                        {
+                            best = Some(assets);
+                        }
+                    }
+                }
+                if matched_plugin {
+                    return Ok(best);
+                }
+            }
+        }
     }
     let custom_tag = detail
         .map(|detail| detail.tag_template != "v{version}")
         .unwrap_or(false);
     let listed = channels.beta || custom_tag;
     let response = match query_releases(
-        repo,
+        id,
         if listed { "?per_page=100" } else { "/latest" },
         listed,
     )
@@ -376,7 +379,7 @@ pub(super) async fn release_for_channels(
     let list: Vec<&Value> = if listed {
         document
             .as_array()
-            .ok_or_else(|| "插件 Release 列表格式错误".to_string())?
+            .ok_or_else(|| UpdateError::new("插件 Release 列表格式错误"))?
             .iter()
             .collect()
     } else {
@@ -390,8 +393,8 @@ pub(super) async fn release_for_channels(
         let Some(mut assets) = pick_release_assets(release, id, detail) else {
             continue;
         };
-        assets.require_signed =
-            !response.official || detail.is_some_and(|detail| detail.require_signed);
+        validate_release_urls(release, &assets, id)?;
+        assets.require_signed = true;
         if !channels.accepts(assets.prerelease) {
             continue;
         }
@@ -399,7 +402,7 @@ pub(super) async fn release_for_channels(
             && !assets
                 .platforms
                 .iter()
-                .any(|(target, _, _)| *target == super::host_target())
+                .any(|(target, _, _)| *target == super::host_target() || target == super::wasm::manifest::TARGET)
         {
             continue;
         }
@@ -415,39 +418,26 @@ pub(super) async fn release_for_channels(
 }
 
 async fn query_releases(
-    repo: &str,
+    id: &str,
     suffix: &str,
     listed: bool,
-) -> Result<Option<crate::server::core::update::client::JsonResponse>, String> {
-    if !valid_repo(repo) {
-        return Err("插件发布仓库必须是 owner/repo".to_string());
+) -> Result<Option<website::JsonResponse>, UpdateError> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') {
+        return Err(UpdateError::new("插件标识无效"));
     }
-    let state = crate::server::core::task_state::read(&retry_key())?;
-    if state.retry_at > crate::server::logging::now_ms() {
-        return Err(waiting_message(&state));
-    }
-    let url = format!("{GITHUB_API}/repos/{repo}/releases{suffix}");
-    let response = fetch_json(&url, &github_headers(), QUERY_TIMEOUT_MS, |value| {
-        if listed {
-            value.is_array()
-        } else {
-            value.get("tag_name").and_then(Value::as_str).is_some()
-        }
-    })
-    .await
-    .map_err(|error| describe_error(&error.message, 0))?;
+    let url = format!("{INDEX_SOURCE}/{id}/releases{suffix}");
+    let response = website::fetch_json(&url, QUERY_TIMEOUT_MS).await?;
     if response.status.as_u16() == 404 {
         return Ok(None);
     }
-    if matches!(response.status.as_u16(), 403 | 429) {
-        let retry_at = source::retry_deadline(&response.headers, response.status.as_u16());
-        return Err(source::GithubSettings::Plugin.rate_limit_message(retry_at));
-    }
     if !response.status.is_success() {
-        return Err(format!(
-            "查询插件更新失败：GitHub 返回 HTTP {}",
+        return Err(UpdateError::new(format!(
+            "查询插件更新失败：官网返回 HTTP {}",
             response.status.as_u16()
-        ));
+        )));
+    }
+    if (listed && !response.value.is_array()) || (!listed && response.value.get("tag_name").and_then(Value::as_str).is_none()) {
+        return Err(UpdateError::new("官网插件版本信息格式无效"));
     }
     Ok(Some(response))
 }
@@ -462,11 +452,11 @@ pub async fn latest_in(
     target: &str,
 ) -> Result<Option<PackAsset>, String> {
     Ok(release_for(repo, pack_id, None, None)
-        .await?
+        .await.map_err(|error| error.message)?
         .and_then(|release| release.asset(pack_id, target)))
 }
 
-pub async fn release_assets_in(repo: &str, id: &str) -> Result<Option<ReleaseAssets>, String> {
+pub async fn release_assets_in(repo: &str, id: &str) -> Result<Option<ReleaseAssets>, UpdateError> {
     release_for(repo, id, None, None).await
 }
 
@@ -476,6 +466,9 @@ pub async fn download(
     asset: &PackAsset,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
+    if !website::plugin_download_url(&asset.url) {
+        return Err("官方插件只能从官网下载，请重新刷新插件列表".to_string());
+    }
     crate::server::core::update::assert_downloadable(&asset.url).map_err(|error| error.message)?;
     if asset.size > MAX_PACK_BYTES as u64 {
         return Err(format!("插件包超过 {} MiB 上限", MAX_PACK_BYTES / (1024 * 1024)));
@@ -489,66 +482,36 @@ pub async fn download(
         name.split_once(version_marker.as_str())
             .map(|(id, _)| id.to_string())
     });
-    let mut last_error = "没有可用的插件下载源".to_string();
-    for candidate in source::download_candidates(&asset.url, pack_id.is_some(), &headers).await? {
-        let started = std::time::Instant::now();
-        let response = match fetch_candidate(&candidate, &headers, None).await {
-            Ok(response) => response,
-            Err(error) => {
-                candidate.forget();
-                last_error = describe_error(&error, 0);
-                continue;
-            }
-        };
-        if candidate.is_rate_limited(&response) {
-            candidate.observe("rateLimited", started.elapsed().as_millis() as u64, false);
-            return Err(source::GithubSettings::Plugin.rate_limit_message(
-                source::retry_deadline(response.headers(), response.status().as_u16()),
-            ));
-        }
-        if response.status().as_u16() != 200 {
-            last_error = format!(
-                "下载插件包失败：{}返回 HTTP {}",
-                candidate.label(),
-                response.status().as_u16()
-            );
-            if source::should_switch(&candidate, response.status())
-                || candidate.source == source::Source::Mirror
-            {
-                candidate.forget();
-                continue;
-            }
-            return Err(last_error);
-        }
-        candidate.observe("ok", started.elapsed().as_millis() as u64, false);
-        match read_download(response, asset, &mut progress).await {
-            Ok(buffer) => {
-                if asset.require_signed || candidate.source == source::Source::Mirror {
-                    let verify = buffer.clone();
-                    let id = pack_id.clone();
-                    let version = asset.version.clone();
-                    let prepared = tokio::task::spawn_blocking(move || {
-                        super::packages::prepare(&verify, id.as_deref(), Some(&version), true)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
-                    if let Err(error) = prepared {
-                        candidate.forget();
-                        last_error = format!("加速下载的插件未通过官方签名校验：{error}");
-                        continue;
-                    }
-                }
-                candidate.remember();
-                return Ok(buffer);
-            }
-            Err(error) => {
-                candidate.forget();
-                last_error = describe_error(&error, 0);
-            }
+    let response = website::request(&asset.url, &headers, None).await.map_err(|error| error.message)?;
+    if response.status().as_u16() != 200 {
+        return Err(format!("下载插件包失败：官网返回 HTTP {}", response.status().as_u16()));
+    }
+    let buffer = read_download(response, asset, &mut progress).await?;
+    if let Some(expected) = asset.sha256.as_ref() {
+        if super::install::sha256_hex(&buffer) != *expected {
+            return Err("官网下载的插件包 SHA-256 不一致，已拒绝使用".to_string());
         }
     }
-    Err(last_error)
+    let verify = buffer.clone();
+    let version = asset.version.clone();
+    tokio::task::spawn_blocking(move || {
+        super::packages::prepare_detailed(&verify, pack_id.as_deref(), Some(&version), true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(format_download_prepare_error)?;
+    Ok(buffer)
+}
+
+fn format_download_prepare_error(error: super::packages::PrepareFailure) -> String {
+    match error {
+        super::packages::PrepareFailure::Signature(detail) => {
+            format!("官网下载的插件未通过可信签名校验：{detail}")
+        }
+        super::packages::PrepareFailure::Validation(detail) => {
+            format!("官网下载的插件未通过安全或兼容性校验：{detail}")
+        }
+    }
 }
 
 async fn read_download(
@@ -638,20 +601,20 @@ mod tests {
             "tag_name": "v0.2.0",
             "html_url": "https://github.com/x/y/releases/tag/v0.2.0",
             "assets": [
-                { "name": "agent2api-providers-0.2.0-x86_64-pc-windows-msvc.zip",
+                { "name": "agent2api-providers-0.2.0-wasm32-unknown-unknown.zip",
                   "browser_download_url": "https://example.com/a.zip", "size": 100 },
                 { "name": "agent2api-providers-0.2.0-aarch64-apple-darwin.zip",
                   "browser_download_url": "https://example.com/b.zip", "size": 200 }
             ]
         });
-        let asset = pick_asset(&release, "agent2api-providers", "x86_64-pc-windows-msvc")
-            .expect("应当挑到 Windows 包");
+        let asset = pick_asset(&release, "agent2api-providers", crate::server::core::plugin_host::wasm::manifest::TARGET)
+            .expect("应当挑到 Wasm 包");
         assert_eq!(asset.version, "0.2.0");
         assert_eq!(asset.size, 100);
         assert_eq!(asset.url, "https://example.com/a.zip");
     }
 
-    /// 找不到当前平台时返回 None（而不是错挑一个别的平台）。
+    /// 找不到 Wasm 包（例如只有旧平台二进制）时返回 None。
     #[test]
     fn skips_other_platforms() {
         let release = json!({
@@ -661,7 +624,7 @@ mod tests {
                   "browser_download_url": "https://example.com/b.zip" }
             ]
         });
-        assert!(pick_asset(&release, "agent2api-providers", "x86_64-pc-windows-msvc").is_none());
+        assert!(pick_asset(&release, "agent2api-providers", crate::server::core::plugin_host::wasm::manifest::TARGET).is_none());
     }
 
     /// tag 带 `v` 前缀也要认。
@@ -670,12 +633,156 @@ mod tests {
         let release = json!({
             "tag_name": "v1.2.3",
             "assets": [
-                { "name": "agent2api-providers-1.2.3-x86_64-unknown-linux-gnu.zip",
+                { "name": "agent2api-providers-1.2.3-wasm32-unknown-unknown.zip",
                   "browser_download_url": "https://example.com/a.zip" }
             ]
         });
-        let asset = pick_asset(&release, "agent2api-providers", "x86_64-unknown-linux-gnu")
-            .expect("应当挑到 Linux 包");
+        let asset = pick_asset(&release, "agent2api-providers", crate::server::core::plugin_host::wasm::manifest::TARGET)
+            .expect("应当挑到 Wasm 包");
         assert_eq!(asset.version, "1.2.3");
+    }
+
+    fn build_wasm_zip(pack_json: &Value, wasm_json: &Value) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("pack.json", options).expect("pack.json");
+        writer
+            .write_all(pack_json.to_string().as_bytes())
+            .expect("write pack.json");
+        writer.start_file("wasm.json", options).expect("wasm.json");
+        writer
+            .write_all(wasm_json.to_string().as_bytes())
+            .expect("write wasm.json");
+        writer.start_file("plugin.wasm", options).expect("plugin.wasm");
+        writer
+            .write_all(b"\0asm\x01\0\0\0")
+            .expect("write plugin.wasm");
+        writer.finish().expect("finish zip");
+        cursor.into_inner()
+    }
+
+    fn demo_pack_json(provider: &str, signature: Option<Value>) -> Value {
+        let mut pack = json!({
+            "id": format!("agent2api-wasm-{provider}"),
+            "name": provider,
+            "version": "0.1.0",
+            "protocol": 1,
+            "providers": [{ "id": provider, "label": provider, "order": 1, "default_enabled": true }],
+            "entry": { "wasm32-unknown-unknown": "plugin.wasm" }
+        });
+        if let Some(sig) = signature {
+            pack["signature"] = sig;
+        }
+        pack
+    }
+
+    #[test]
+    fn download_prepare_error_keeps_signature_prefix_for_unsigned_and_invalid_sig() {
+        let wasm = json!({ "abi": 1, "requires": ["http.v1"], "origins": ["https://example.com"] });
+
+        let unsigned_zip = build_wasm_zip(&demo_pack_json("demo", None), &wasm);
+        let unsigned_err = super::super::packages::prepare_detailed(
+            &unsigned_zip,
+            Some("agent2api-wasm-demo"),
+            Some("0.1.0"),
+            true,
+        )
+        .err()
+        .map(format_download_prepare_error)
+        .expect("未签名官方包应拒绝");
+        assert!(
+            unsigned_err.starts_with("官网下载的插件未通过可信签名校验："),
+            "unexpected error: {unsigned_err}"
+        );
+
+        let invalid_sig = json!({
+            "algorithm": "ed25519",
+            "keyId": "official-2026",
+            "target": "wasm32-unknown-unknown",
+            "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+        });
+        let tampered_zip = build_wasm_zip(&demo_pack_json("demo", Some(invalid_sig)), &wasm);
+        let tampered_err = super::super::packages::prepare_detailed(
+            &tampered_zip,
+            Some("agent2api-wasm-demo"),
+            Some("0.1.0"),
+            true,
+        )
+        .err()
+        .map(format_download_prepare_error)
+        .expect("验签失败包应拒绝");
+        assert!(
+            tampered_err.starts_with("官网下载的插件未通过可信签名校验："),
+            "unexpected error: {tampered_err}"
+        );
+    }
+
+    #[test]
+    fn download_prepare_error_uses_validation_prefix_for_non_signature_checks() {
+        // Issue #51 场景：托管授权页来源与主程序不匹配，不应误报为签名校验失败
+        let old_trae_wasm = json!({
+            "abi": 1,
+            "requires": [
+                "http.v1", "accounts.cas.v1", "accounts.identity.v1", "clock.v1", "random.v1",
+                "locks.v1", "state.v1", "login.forms.v1", "login.interaction.v1",
+                "login.managed.v1", "login.loopback.v1"
+            ],
+            "managed_login": {
+                "methods": [0],
+                "loopback_profiles": ["trae.pkce.v1"],
+                "authorization_origins": ["https://api.trae.cn"]
+            },
+            "origins": ["https://www.trae.cn"]
+        });
+        let trae_zip = build_wasm_zip(&demo_pack_json("trae", None), &old_trae_wasm);
+        let trae_err = super::super::packages::prepare_detailed(
+            &trae_zip,
+            Some("agent2api-wasm-trae"),
+            Some("0.1.0"),
+            true,
+        )
+        .err()
+        .map(format_download_prepare_error)
+        .expect("旧托管授权来源应拒绝");
+        assert!(
+            trae_err.starts_with("官网下载的插件未通过安全或兼容性校验："),
+            "unexpected error: {trae_err}"
+        );
+        assert!(
+            trae_err.contains("托管授权页必须使用主程序批准的精确 HTTPS 来源"),
+            "unexpected error: {trae_err}"
+        );
+        assert!(
+            !trae_err.contains("未通过可信签名校验"),
+            "非签名校验失败不应误报签名错误: {trae_err}"
+        );
+
+        // 下线能力不兼容同样走非签名校验前缀
+        let retired_wasm = json!({
+            "abi": 1,
+            "requires": ["http.v1", "credential.codearts-refresh.v1"],
+            "origins": ["https://example.com"]
+        });
+        let retired_zip = build_wasm_zip(&demo_pack_json("codearts", None), &retired_wasm);
+        let retired_err = super::super::packages::prepare_detailed(
+            &retired_zip,
+            Some("agent2api-wasm-codearts"),
+            Some("0.1.0"),
+            true,
+        )
+        .err()
+        .map(format_download_prepare_error)
+        .expect("下线能力包应拒绝");
+        assert!(
+            retired_err.starts_with("官网下载的插件未通过安全或兼容性校验："),
+            "unexpected error: {retired_err}"
+        );
+        assert!(
+            !retired_err.contains("未通过可信签名校验"),
+            "下线能力不兼容不应误报签名错误: {retired_err}"
+        );
     }
 }

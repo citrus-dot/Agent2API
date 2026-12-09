@@ -11,7 +11,9 @@ import {
 } from './settings-model'
 import { t } from '../i18n'
 import { openExternal } from './update-shared'
+import { clientVersion, displayName, target } from './desktop-connection'
 import { updateUnavailableReason } from '../../../ui-shared/updates'
+import { ThirdPartyLicensesButton } from '../../../ui-shared/settings-third-party-licenses'
 
 /**
  * 设置页「版本信息」面板（React 岛）。
@@ -78,9 +80,48 @@ function updateSupportLabel(deployment: NonNullable<SystemInfo['deployment']>): 
 
 /** 当前界面形态（前端补充，后端不知道用户在哪个窗口里） */
 function interfaceLabel(): string {
+  if (target()) return t('桌面客户端（远端模式）')
   const platform = shared().workbuddyDesktop?.platform
   if (platform === 'web') return t('浏览器面板')
   return t('应用窗口')
+}
+
+function compareSemverBasic(a: string, b: string): number | null {
+  const split = (raw: string) => {
+    const clean = raw.trim().replace(/^[vV]/, '').split('+')[0]
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(clean)
+    if (!match) return null
+    return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] || '' }
+  }
+  const left = split(a)
+  const right = split(b)
+  if (!left || !right) return null
+  for (let i = 0; i < 3; i += 1) {
+    if (left.core[i] !== right.core[i]) return left.core[i] > right.core[i] ? 1 : -1
+  }
+  if (left.pre === right.pre) return 0
+  if (!left.pre) return 1
+  if (!right.pre) return -1
+  const lp = left.pre.split('.')
+  const rp = right.pre.split('.')
+  const len = Math.max(lp.length, rp.length)
+  for (let i = 0; i < len; i += 1) {
+    const x = lp[i]
+    const y = rp[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const xn = /^\d+$/.test(x)
+    const yn = /^\d+$/.test(y)
+    if (xn && yn) {
+      const diff = Number(x) - Number(y)
+      if (diff !== 0) return diff > 0 ? 1 : -1
+    } else if (xn !== yn) {
+      return xn ? -1 : 1
+    } else if (x !== y) {
+      return x > y ? 1 : -1
+    }
+  }
+  return 0
 }
 
 /**
@@ -224,15 +265,27 @@ function toPlainText(info: SystemInfo): string {
     lines.push('')
   }
 
-  section(t('版本'), [
-    [t('软件版本'), text(app.version)],
+  const remote = target()
+  const localClient = clientVersion()
+
+  const versionRows: Array<[string, string]> = [
+    [remote ? t('服务端版本') : t('软件版本'), text(app.version)],
+  ]
+  if (remote && localClient) {
+    versionRows.push([t('桌面客户端版本'), localClient])
+  }
+  if (remote) {
+    versionRows.push([t('远端服务器'), displayName(remote)])
+  }
+  versionRows.push(
     [t('开源许可'), text(app.license)],
     [t('源代码'), text(app.sourceUrl)],
     [t('版权声明'), text(app.copyright)],
     [t('更新通道'), app.channel === 'both' ? t('正式版与 beta 版') : app.channel === 'beta' ? t('仅 beta 版') : t('仅正式版')],
     [t('数据库 schema'), text(app.schemaVersion)],
     [t('库中 schema'), text(app.dbSchemaVersion)],
-  ])
+  )
+  section(t('版本'), versionRows)
   section(t('环境'), [
     [t('运行形态'), DEPLOYMENT_LABEL[String(runtime.deployment)] || text(runtime.deployment)],
     [t('当前界面'), interfaceLabel()],
@@ -262,14 +315,15 @@ function toPlainText(info: SystemInfo): string {
     [t('/v1 拒绝无 Key 请求'), onOff(security.v1FailClosed)],
     [t('未注册闸门'), onOff(security.panelGate)],
     [t('允许无 Key 裸跑'), onOff(security.allowNoKey)],
-    [t('GitHub 令牌'), security.githubTokenFilled ? t('已填写') : t('未填写')],
     [t('更新出网线路'), security.updateProxy ? t('已指定出口') : t('直连')],
   ])
   section(t('开关'), [
     [t('调试模式'), onOff(features.debugMode)],
-    [t('指纹脱敏'), onOff(features.sanitizeFingerprints)],
+    [t('关键词替换'), onOff(features.sanitizeFingerprints)],
+    [t('隐私脱敏'), onOff(features.privacyRedaction)],
     [t('跨域访问'), onOff(features.cors)],
     [t('开发者角色兼容'), onOff(features.developerRoleCompat)],
+    [t('第三方模型回答完自动折叠过程'), onOff(features.thirdPartyReasoningCollapse)],
     [t('保活换行丢弃'), onOff(features.keepaliveStrip)],
     [t('自动续写'), onOff(features.autoContinue)],
     [t('models.dev 元数据'), onOff(features.modelsDev)],
@@ -370,27 +424,50 @@ function SystemInfoPanel() {
     && app.dbSchemaVersion != null
     && app.schemaVersion !== app.dbSchemaVersion
 
+  const remote = target()
+  const localClient = clientVersion()
+  const versionOrder = remote && localClient && app.version
+    ? compareSemverBasic(localClient, String(app.version))
+    : null
+
+  const versionRows: Array<[string, React.ReactNode]> = [
+    [remote ? t('服务端版本') : t('软件版本'), <span className='sysinfo-mono'>{text(app.version)}</span>],
+  ]
+  if (remote && localClient) {
+    versionRows.push([
+      t('桌面客户端版本'),
+      <span className='sysinfo-mono'>
+        {localClient}
+        {versionOrder === -1
+          ? <Badge variant='warning' shape='tag' className='ml-2'>{t('低于服务端')}</Badge>
+          : versionOrder === 1
+            ? <Badge variant='outline' shape='tag' className='ml-2'>{t('高于服务端')}</Badge>
+            : null}
+      </span>,
+    ])
+  }
+  versionRows.push(
+    [t('开源许可'), text(app.license || 'AGPL-3.0-only')],
+    [t('更新通道'), app.channel === 'both'
+      ? <Badge variant='warning' shape='tag'>{t('正式版与 beta 版')}</Badge>
+      : app.channel === 'beta'
+        ? <Badge variant='warning' shape='tag'>{t('仅 beta 版')}</Badge>
+        : <Badge variant='outline' shape='tag'>{t('仅正式版')}</Badge>],
+    [t('数据库 schema'), (
+      <span className='sysinfo-mono'>
+        {text(app.schemaVersion)}
+        {app.dbSchemaVersion != null ? ` / ${app.dbSchemaVersion}` : ''}
+        {schemaMismatch
+          ? <Badge variant='destructive' shape='tag' className='ml-2'>{t('不一致')}</Badge>
+          : null}
+      </span>
+    )],
+  )
+
   const groups: Group[] = [
     {
       title: t('版本'),
-      rows: [
-        [t('软件版本'), <span className='sysinfo-mono'>{text(app.version)}</span>],
-        [t('开源许可'), text(app.license || 'AGPL-3.0-only')],
-        [t('更新通道'), app.channel === 'both'
-          ? <Badge variant='warning' shape='tag'>{t('正式版与 beta 版')}</Badge>
-          : app.channel === 'beta'
-            ? <Badge variant='warning' shape='tag'>{t('仅 beta 版')}</Badge>
-            : <Badge variant='outline' shape='tag'>{t('仅正式版')}</Badge>],
-        [t('数据库 schema'), (
-          <span className='sysinfo-mono'>
-            {text(app.schemaVersion)}
-            {app.dbSchemaVersion != null ? ` / ${app.dbSchemaVersion}` : ''}
-            {schemaMismatch
-              ? <Badge variant='destructive' shape='tag' className='ml-2'>{t('不一致')}</Badge>
-              : null}
-          </span>
-        )],
-      ],
+      rows: versionRows,
     },
     {
       title: t('环境'),
@@ -438,7 +515,6 @@ function SystemInfoPanel() {
         [t('/v1 拒绝无 Key 请求'), onOff(security.v1FailClosed)],
         [t('未注册闸门'), onOff(security.panelGate)],
         [t('允许无 Key 裸跑'), onOff(security.allowNoKey)],
-        [t('GitHub 令牌'), security.githubTokenFilled ? t('已填写') : t('未填写')],
         [t('更新出网线路'), security.updateProxy ? t('已指定出口') : t('直连')],
       ],
     },
@@ -446,9 +522,11 @@ function SystemInfoPanel() {
       title: t('开关'),
       rows: [
         [t('调试模式'), onOff(features.debugMode)],
-        [t('指纹脱敏'), onOff(features.sanitizeFingerprints)],
+        [t('关键词替换'), onOff(features.sanitizeFingerprints)],
+        [t('隐私脱敏'), onOff(features.privacyRedaction)],
         [t('跨域访问'), onOff(features.cors)],
         [t('开发者角色兼容'), onOff(features.developerRoleCompat)],
+        [t('第三方模型回答完自动折叠过程'), onOff(features.thirdPartyReasoningCollapse)],
         [t('保活换行丢弃'), onOff(features.keepaliveStrip)],
         [t('自动续写'), features.autoContinue
           ? t('开（最多 {n} 轮）', { n: text(features.autoContinueMaxRounds) })
@@ -496,6 +574,11 @@ function SystemInfoPanel() {
             <span className='sysinfo-headline-os'>
               {OS_LABEL[String(runtime.os)] || text(runtime.os)} {text(runtime.arch)}
             </span>
+            {remote && localClient ? (
+              <Badge variant={versionOrder === -1 ? 'warning' : 'outline'} shape='tag'>
+                {t('桌面客户端 v{version}', { version: localClient })}
+              </Badge>
+            ) : null}
           </div>
           <div className='detail'>
             {t('出问题时把这一页截图，或点「复制全部信息」把文本贴进反馈，一般就能定位到大致原因。')}
@@ -509,6 +592,7 @@ function SystemInfoPanel() {
             <Button variant='outline' size='xs' onClick={() => void openExternal(
               app.sourceUrl || 'https://github.com/aimod-cc/Agent2API',
             )}>{t('源代码')}</Button>
+            <ThirdPartyLicensesButton t={t} openExternal={openExternal} />
           </div>
           <p className='mt-1.5 text-[12px] text-subtle'>
             {t('本软件不提供任何担保，可按 AGPL-3.0 修改与分发；通过网络提供修改版服务时须向用户提供对应源码。')}

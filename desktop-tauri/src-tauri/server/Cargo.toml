@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-server"
-version = "3.4.2"
+version = "3.6.6"
 description = "Agent2API 网关本体 — AI 路由网关与 Agent 客户端接管（桌面端与 headless 服务器共用）"
 authors = ["Agent2API"]
 edition = "2021"
@@ -48,6 +48,8 @@ path = "src/bin/agent2api-server.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 工具参数只在本机校验，不解析网络或文件引用。
+jsonschema = { version = "=0.61.2", default-features = false }
 # rt-multi-thread/macros 起运行时，net 监听端口，sync 传停机信号，
 # fs/io-util 读写配置与日志文件；signal 供 headless 二进制接 SIGTERM
 # （容器 stop 的优雅停机路径）；process 供 Qoder 国际版签到的 UMID 组件
@@ -68,12 +70,24 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # ```
 # 不要改这一行 —— 那会让干净 clone 的构建依赖某个人的磁盘布局。
 agent2api-provider-protocol = { git = "https://github.com/ProvidersPlugin/Agent2Providers", tag = "v3.4.0" }
+# LTS 安全补丁；不链接 WASI，不向插件暴露文件、进程或环境变量。
+# `pulley` 供 ARM64 Linux 在老内核或受限容器不支持 `membarrier` 时自动回退解释执行（Issue #767）。
+wasmtime = { version = "36.0.19", default-features = false, features = ["async", "cache", "cranelift", "pooling-allocator", "pulley", "runtime", "std"] }
+sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
 # Qoder 国际版签到的 UMID 组件安装（providers/qoder/risk.rs）：官方 qodercli
 # npm 包是 .tgz（gzip + tar），解出内嵌的 runtime-info 二进制。flate2 已在
 # 依赖树里（image 拉的），声明出来直接复用；tar 解析手写（几十行，见 risk.rs）
 flate2 = "1"
+# 模型指纹检测参考库（core/fingerprint/store.rs）：解压 lmfpd-data 的 .zst 分片。
+# zstd 0.13 已在 Cargo.lock 里（wasmtime 依赖链），此处直接复用不引入新传递依赖。
+zstd = { version = "0.13", default-features = false }
+# npm 插件包使用 tar.gz；不执行安装脚本。
+tar = "0.4"
 url = "2"
-axum = { version = "0.8", features = ["multipart"] }
+# `ws`：`/v1/responses` 的 WebSocket 入口（Responses API 的 WS 传输，
+# 见 api::responses_ws）。只是入站 upgrade 需要的 feature，
+# 出站 wss（MonkeyCode）仍走 tokio-tungstenite。
+axum = { version = "0.8", features = ["multipart", "ws"] }
 # 出站请求：rustls（纯 Rust，不依赖系统 openssl）+ socks5 出网代理。
 # `system-proxy` 打开 hyper-util 的系统代理匹配器（Windows / macOS 系统设置 +
 # 环境变量）：只有「跟随系统代理」那条出口（`egress::client_for_system_proxy`，
@@ -81,15 +95,20 @@ axum = { version = "0.8", features = ["multipart"] }
 # 指定代理）都显式关掉了自动探测（见 `egress::build_client`），转发链路的
 # 「直连就是直连」语义不受影响。
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "socks", "system-proxy"] }
+# 与 reqwest 共用系统代理解析器；仅在用户主动读取时导入 HTTPS 出口。
+hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-system"] }
 # MonkeyCode 会话转发的 WebSocket 任务流（providers/monkeycode/stream.rs）：
 # 上游是 `wss://…/api/v1/users/tasks/stream`，TLS 走 rustls —— 与 reqwest 的
 # `rustls-tls` 同一条栈（rustls + tokio-rustls 各一份；根证书同为 webpki-roots
 # 的 Mozilla 根集，只是两家依赖锁在 0.26 / 1.x 两个版本上，属同一套数据，
 # 不是第二套 TLS 栈；刻意不用 native-roots，免得再拉平台证书库那一串依赖）。
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-# 只读 Clash Verge 配置，不管理或运行代理内核。
+# 解析 DSH 等代理客户端的 YAML 配置。
 serde_yaml = "0.9"
+# DSH 的 Cordis 配置含序列、注释和 !!js 标签，编辑时保留未触及的语法树。
+yaml-edit = { version = "=0.3.6", default-features = false }
 sha2 = "0.10"
+ring = "0.17"
 # Loomy 账号（CAccount）请求签名的 HMAC-SHA1（复刻客户端指纹，不是安全边界，
 # 见 providers/loomy/sign.rs）。与 sha2/md-5/hmac 同属 RustCrypto digest 0.10
 # 那条链，不引入新的哈希依赖树。
@@ -103,6 +122,10 @@ jsonc-parser = { version = "=0.33.1", features = ["cst", "serde_json"] }
 # ALTCHA 机器人校验的 challenge 签名（HMAC-SHA256，见 server/altcha.rs）
 hmac = "0.12"
 chrono = "0.4"
+chrono-tz = "0.10"
+croner = "5.0"
+rquickjs = { version = "0.14", features = ["futures"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 futures = "0.3"
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
@@ -110,6 +133,10 @@ bytes = "1"
 # CatPaw 适配器的内联图片压缩（providers/catpaw/image_compress.rs）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 base64 = "0.22"
+# 本地隐私脱敏：离线校验钱包私钥格式与邮箱顶级域名，不联网、不导出密钥。
+bs58 = { version = "0.5", features = ["check"] }
+data-encoding = "2"
+psl = "2"
 # Qoder 网页登录的 PKCE verifier / nonce
 getrandom = "0.2"
 # P-256 密钥（两家共用一份依赖）：
@@ -161,7 +188,9 @@ ed25519-dalek = { version = "2", default-features = false, features = ["fast", "
 windows = { version = "0.61", features = [
     "Win32_Security_Cryptography",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
     # KukuAI 会话换发（providers/kuku/engine.rs）：LoadLibrary 引擎 DLL +
@@ -209,7 +238,8 @@ windows-service = "0.8"
 # 依赖会被链接器扔掉（仅多花几秒编译）。
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = "0.7"
-# systemd 升级通道的对端身份与进程级文件锁，不开放通用提权入口。
+# 子进程组回收，以及 Linux 服务升级的对端身份与进程级文件锁。
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

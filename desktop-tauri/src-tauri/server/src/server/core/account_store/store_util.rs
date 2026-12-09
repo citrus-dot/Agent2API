@@ -119,7 +119,13 @@ pub(super) fn strip_bearer_prefix(value: &str) -> String {
     if value.len() < PREFIX.len() {
         return value.to_string();
     }
-    let (head, rest) = value.split_at(PREFIX.len());
+    // 用 get 而不是 split_at：凭证串里有多字节字符时，第 6 字节可能落在字符
+    // 中间，直接切会 panic（release 档 `panic = "abort"`）；与 http.rs 的
+    // 同名函数同一写法，切不到即原样返回。
+    let Some(head) = value.get(..PREFIX.len()) else {
+        return value.to_string();
+    };
+    let rest = &value[PREFIX.len()..];
     if !head.eq_ignore_ascii_case(PREFIX) {
         return value.to_string();
     }
@@ -158,10 +164,26 @@ pub(crate) fn max_concurrent_public(value: Option<&Value>) -> u64 {
     value.and_then(Value::as_u64).unwrap_or(0)
 }
 
+/// 公开形态的 `maxRpm`（每分钟最大请求数）：缺键或 0 均表示不限。
+pub(crate) fn max_rpm_public(value: Option<&Value>) -> u64 {
+    value
+        .and_then(Value::as_u64)
+        .map(|n| n.min(super::store_crud::MAX_RPM_LIMIT))
+        .unwrap_or(0)
+}
+
+/// 公开形态的 `rpmWaitSeconds`（超出 RPM 后的最长排队等待秒数）：缺键按默认 60 秒。
+pub(crate) fn rpm_wait_seconds_public(value: Option<&Value>) -> u64 {
+    value
+        .and_then(Value::as_u64)
+        .map(|n| n.min(super::store_crud::MAX_RPM_WAIT_SECONDS))
+        .unwrap_or(super::store_crud::DEFAULT_RPM_WAIT_SECONDS)
+}
+
 /// 公开形态出口的 `maxConcurrent`：在 [`max_concurrent_public`] 之上套上
 /// 「本家默认并发」的口径。
 ///
-/// 只有 CodeArts 一家有默认值：它**没有「不限」这个选项**，记录上的 0（含从未
+/// CodeArts **没有「不限」这个选项**，记录上的 0（含从未
 /// 设置过）由上游解释成「按默认并发」（准入闸 `SessionGate::limit_for` 读的是
 /// 同一个数），所以公开形态要报出 3 而不是 0 —— 否则选路读到的 0 等于不限，
 /// `routing::at_concurrency_limit` 不会在本家满员时跳过这个账号，请求照发、
@@ -180,8 +202,8 @@ pub(crate) fn max_concurrent_public(value: Option<&Value>) -> u64 {
 /// （所有家共用一条写入闸），闸门只认到 64，公开形态若报 999，选路会以为还有
 /// 935 个空位。
 ///
-/// 别家 0 就是 0（不限）—— 两家的差别只在这一个函数里，各家的公开形态
-/// 不必各写一遍。
+/// 脚本插件可申报自己的默认并发；只有账号未配置正数上限时采用，和宿主准入一致。
+/// 未申报默认值的其他提供商仍以 0 表示不限。
 /// CodeArts 的默认并发（上游对每账号只给 3 路会话；插件侧的准入闸读同一个数）。
 const CODEARTS_DEFAULT_SESSION_LIMIT: u32 = 3;
 /// CodeArts 的并发上限（准入闸只认到这个数；存储层放行 0–999，报原值会让选路
@@ -191,7 +213,14 @@ const CODEARTS_MAX_SESSION_LIMIT: u32 = 64;
 pub(crate) fn max_concurrent_public_for(provider: &str, value: Option<&Value>) -> u64 {
     let configured = max_concurrent_public(value);
     if provider != super::codearts_accounts::CODEARTS_PROVIDER_ID {
-        return configured;
+        if crate::server::core::plugin_host::wasm::owns(provider) {
+            if let Some(limit) = crate::server::core::plugin_host::wasm::managed_task::account_concurrency_limit(provider) {
+                return if configured > 0 { configured.min(limit) } else { limit };
+            }
+        }
+        let declared = crate::server::core::plugin_host::account_features_of(provider)
+            .and_then(|features| features.concurrency_default).map(u64::from).unwrap_or(0);
+        return if configured > 0 { configured } else { declared };
     }
     if configured == 0 {
         u64::from(CODEARTS_DEFAULT_SESSION_LIMIT)
@@ -206,5 +235,27 @@ pub(super) fn object_or_empty(value: Option<&Value>) -> Map<String, Value> {
     match value {
         Some(Value::Object(map)) => map.clone(),
         _ => Map::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_bearer_prefix;
+
+    /// 回归：`Bearer ` 前缀的切点落在多字节字符中间时不得 panic。
+    ///
+    /// 取值来自账号记录里的 accessToken（手工编辑、导入、旧登录态迁移都可能
+    /// 带进脏数据）。旧实现判完字节长度 ≥ 6 就 `split_at(6)`：`abcde😀xxx` 的
+    /// 第 6 字节落在 emoji 中间 → panic；release 档 `panic = "abort"`，会带走
+    /// 整个进程。不是 Bearer 前缀就原样返回。
+    #[test]
+    fn strip_bearer_prefix_keeps_multibyte_token_without_panicking() {
+        assert_eq!(strip_bearer_prefix("abcde😀xxx"), "abcde😀xxx");
+    }
+
+    /// 真带 Bearer 前缀时照常剥掉，不能被上面的修复误伤。
+    #[test]
+    fn strip_bearer_prefix_strips_bearer_prefix_without_panicking() {
+        assert_eq!(strip_bearer_prefix("Bearer abc.def"), "abc.def");
     }
 }

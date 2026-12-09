@@ -103,7 +103,10 @@ pub async fn patch_server(Path(id): Path<String>, body: Bytes) -> Response {
         return errors::management_error(400, "需要 enabled 或 timeout_seconds");
     }
     if let Some(seconds) = timeout {
-        if !(tool_services::TIMEOUT_MIN_SECONDS..=tool_services::TIMEOUT_MAX_SECONDS).contains(&seconds) {
+        let allow_zero = tool_services::is_custom_mcp(&id);
+        let valid = (allow_zero && seconds == 0)
+            || (tool_services::TIMEOUT_MIN_SECONDS..=tool_services::TIMEOUT_MAX_SECONDS).contains(&seconds);
+        if !valid {
             return errors::management_error(
                 400,
                 format!(
@@ -137,7 +140,7 @@ pub async fn get_selection() -> Response {
     ok_json(tool_services::provider_selection())
 }
 
-/// PUT /api/tools/provider-selection `{search_providers?, fetch_provider?}`
+/// PUT /api/tools/provider-selection `{search_providers?, fetch_provider?, max_global_sources?, long_query_policy?}`
 pub async fn put_selection(body: Bytes) -> Response {
     let payload = match parse_body(&body) {
         Ok(value) => value,
@@ -146,20 +149,35 @@ pub async fn put_selection(body: Bytes) -> Response {
     let Some(object) = payload.as_object() else {
         return errors::management_error(400, "请求体必须是 JSON 对象");
     };
-    let search = object.get("search_providers").map(|value| {
-        value
-            .as_array()
-            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
-            .unwrap_or_default()
-    });
-    let fetch = object.get("fetch_provider").and_then(Value::as_str).map(str::to_string);
-    match tool_services::update_selection(search, fetch) {
+    let search = match object.get("search_providers") {
+        None => None,
+        Some(Value::Array(items)) => Some(items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()),
+        Some(_) => return errors::management_error(400, "search_providers 必须是数组"),
+    };
+    let fetch = match object.get("fetch_provider") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return errors::management_error(400, "fetch_provider 必须是字符串"),
+    };
+    let max_global_sources = match object.get("max_global_sources") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|v| usize::try_from(v).ok()) {
+            Some(n) => Some(n),
+            None => return errors::management_error(400, "max_global_sources 必须是正整数"),
+        },
+    };
+    let long_query_policy = match object.get("long_query_policy") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => return errors::management_error(400, "long_query_policy 必须是字符串"),
+    };
+    match tool_services::update_selection(search, fetch, max_global_sources, long_query_policy) {
         Ok(value) => ok_json(value),
         Err(error) => errors::management_error(400, error),
     }
 }
 
-/// PUT /api/tools/providers/{provider} `{api_key?, account_id?, enabled?}`
+/// PUT /api/tools/providers/{provider} `{api_key?, account_id?, enabled?, max_results?}`
 pub async fn put_provider(State(state): State<ServerState>, Path(provider): Path<String>, body: Bytes) -> Response {
     if !tool_services::is_search_provider(&provider) {
         return errors::management_error(400, "未知的搜索提供商");
@@ -187,7 +205,26 @@ pub async fn put_provider(State(state): State<ServerState>, Path(provider): Path
         Some(Value::String(value)) => Some(value.as_str()),
         Some(_) => return errors::management_error(400, "account_id 必须是字符串或 null"),
     };
-    match tool_services::update_provider(state.store(), &provider, api_key, enabled, account_id) {
+    let max_results = match object.get("max_results") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match value.as_u64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1) {
+            Some(n) => Some(Some(n)),
+            None => return errors::management_error(400, "max_results 必须是正整数或 null"),
+        },
+    };
+    let keys = match object.get("keys") {
+        None => None,
+        Some(Value::Array(items)) if items.len() <= tool_services::MAX_PROVIDER_KEYS => {
+            match serde_json::from_value::<Vec<tool_services::ProviderKeyUpdate>>(Value::Array(items.clone())) {
+                Ok(keys) => Some(keys),
+                Err(_) => return errors::management_error(400, "keys 必须是包含 id 或 api_key 的密钥列表"),
+            }
+        }
+        Some(Value::Array(_)) => return errors::management_error(400, "每家提供商最多保存 100 个密钥"),
+        Some(_) => return errors::management_error(400, "keys 必须是数组"),
+    };
+    match tool_services::update_provider(state.store(), &provider, api_key, enabled, account_id, keys, max_results) {
         Ok(value) => ok_json(value),
         Err(error) => errors::management_error(400, error),
     }
@@ -203,11 +240,21 @@ pub async fn delete_provider_key(Path(provider): Path<String>) -> Response {
     ok_json(json!({ "success": true }))
 }
 
-pub async fn test_provider(State(state): State<ServerState>, Path(provider): Path<String>) -> Response {
+pub async fn test_provider(
+    State(state): State<ServerState>, Path(provider): Path<String>, Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !tool_services::is_search_provider(&provider) {
         return errors::management_error(400, "未知的搜索提供商");
     }
-    ok_json(tool_services::test_provider(state.store(), &provider).await)
+    let key_id = query.get("key_id").map(String::as_str).filter(|id| !id.trim().is_empty());
+    let operation = query.get("operation").map(String::as_str).unwrap_or("search");
+    if !matches!(operation, "search" | "fetch") {
+        return errors::management_error(400, "operation 必须是 search 或 fetch");
+    }
+    if tool_services::is_account_provider(&provider) && (key_id.is_some() || operation == "fetch") {
+        return errors::management_error(400, "已有账号搜索不支持密钥检查或网页抓取");
+    }
+    ok_json(tool_services::test_provider(state.store(), &provider, key_id, operation).await)
 }
 
 /* ─── 视觉分析 ─────────────────────────────────────────────── */
@@ -280,7 +327,7 @@ pub async fn put_vision_config(State(state): State<ServerState>, body: Bytes) ->
                 item.get("provider").and_then(Value::as_str) == Some(provider.as_str())
                     && item.get("id").and_then(Value::as_str) == Some(upstream_model.as_str())
                     && item.get("enabled").and_then(Value::as_bool) == Some(true)
-                    && item.get("kind").and_then(Value::as_str) != Some("image")
+                    && !matches!(item.get("kind").and_then(Value::as_str), Some("image") | Some("embedding") | Some("rerank") | Some("decision"))
             })
         })
         .and_then(|item| item.get("id"))
@@ -341,10 +388,65 @@ pub async fn install_info(State(state): State<ServerState>, headers: HeaderMap, 
         return errors::management_error(400, "未知的工具服务");
     }
     let base = base_url(&headers, &state);
-    let tools: Vec<&str> = if service == tool_services::WEB_SEARCH_SERVICE_ID {
-        vec!["web_search", "web_fetch"]
-    } else {
-        vec!["image_analyze"]
+    if let Some(custom) = tool_services::custom_mcp::find(service) {
+        return ok_json(json!({
+            "base_url": base,
+            "service": service,
+            "name": custom.server_name,
+            "version": "",
+            "timeout_seconds": custom.timeout_seconds,
+            "custom": true,
+            "custom_mcp": tool_services::custom_mcp::detail_info(&custom),
+            "mcp": {
+                "server_name": custom.server_name,
+                "url": custom.url,
+                "tools": Vec::<String>::new(),
+                "bridge_url": "",
+            },
+        }));
+    }
+    if let Some(skill) = tool_services::custom_skill::find(service) {
+        let missing = !tool_services::custom_skill::package_exists(&skill.slug);
+        let skill_md = tool_services::custom_skill::read_skill_markdown(&skill.slug).unwrap_or_default();
+        return ok_json(json!({
+            "base_url": base,
+            "service": service,
+            "name": skill.slug,
+            "version": skill.version,
+            "timeout_seconds": 0,
+            "custom": true,
+            "mcp": {
+                "server_name": skill.slug,
+                "url": "",
+                "tools": Vec::<String>::new(),
+                "bridge_url": "",
+            },
+            "skill": {
+                "name": skill.slug,
+                "slug": skill.slug,
+                "display_name": skill.name,
+                "description": skill.description,
+                "version": skill.version,
+                "standalone": true,
+                "requires_api_key": false,
+                "files": skill.files,
+                "total_bytes": skill.total_bytes,
+                "source_kind": skill.source_kind,
+                "package_missing": missing,
+                "skill_md": skill_md,
+            },
+        }));
+    }
+    let tools: Vec<&str> = match service {
+        tool_services::WEB_SEARCH_SERVICE_ID => vec!["web_search", "web_fetch"],
+        tool_services::IMAGE_GENERATION_SERVICE_ID => {
+            let mut tools = vec!["generate_images"];
+            if tool_services::image_config::editing_available(state.store(), None) { tools.push("edit_images"); }
+            tools.push("get_image_result");
+            tools
+        }
+        tool_services::PLUGIN_BUILDER_SERVICE_ID => Vec::new(),
+        _ => vec!["image_analyze"],
     };
     let mut value = json!({
         "base_url": base,
@@ -356,15 +458,31 @@ pub async fn install_info(State(state): State<ServerState>, headers: HeaderMap, 
             "server_name": tool_services::package_name(service),
             "url": format!("{}{}", base.trim_end_matches('/'), tool_services::endpoint(service, "mcp")),
             "tools": tools,
-            "bridge_url": if service == tool_services::VISION_SERVICE_ID { format!("{}/api/tools/mcp-bridge/vision.js", base.trim_end_matches('/')) } else { String::new() },
+            "bridge_url": match service {
+                tool_services::VISION_SERVICE_ID => format!("{}/api/tools/mcp-bridge/vision.js", base.trim_end_matches('/')),
+                tool_services::IMAGE_GENERATION_SERVICE_ID => format!("{}/api/tools/mcp-bridge/image-generation.cjs", base.trim_end_matches('/')),
+                _ => String::new(),
+            },
         },
     });
     if service == tool_services::WEB_SEARCH_SERVICE_ID {
         value["skill"] = json!({
             "name": tool_services::WEB_SEARCH_SKILL_NAME,
             "version": tool_services::WEB_SEARCH_SKILL_VERSION,
+            "standalone": false,
+            "requires_api_key": true,
             "recommended_variant": tool_services::recommended_skill_variant(),
             "variants": tool_services::skill_variants(),
+        });
+    } else if service == tool_services::PLUGIN_BUILDER_SERVICE_ID {
+        value["skill"] = json!({
+            "name": tool_services::PLUGIN_BUILDER_SKILL_NAME,
+            "version": tool_services::PLUGIN_BUILDER_SKILL_VERSION,
+            "standalone": true,
+            "requires_api_key": false,
+            "docs_url": tool_services::PLUGIN_BUILDER_DOCS_URL,
+            "files": tool_services::PLUGIN_BUILDER_SKILL_FILES,
+            "skill_md": tool_services::plugin_builder_skill_markdown(),
         });
     }
     ok_json(value)
@@ -390,7 +508,7 @@ fn outcomes_json(outcomes: Vec<tool_services::InstallOutcome>) -> Value {
     json!({ "results": outcomes.iter().map(tool_services::InstallOutcome::to_json).collect::<Vec<_>>() })
 }
 
-/// POST /api/tools/install-skill `{api_key_id, variant, clients}`
+/// POST /api/tools/install-skill `{service_id?, api_key_id?, variant?, clients}`
 pub async fn install_skill(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
     let payload = match parse_body(&body) {
         Ok(value) => value,
@@ -399,6 +517,27 @@ pub async fn install_skill(State(state): State<ServerState>, headers: HeaderMap,
     let Some(object) = payload.as_object() else {
         return errors::management_error(400, "请求体必须是 JSON 对象");
     };
+    let service = text_field(object, "service_id");
+    let service = if service.is_empty() { tool_services::WEB_SEARCH_SERVICE_ID } else { service };
+    if !tool_services::is_service(service) || !tool_services::service_protocols(service).contains(&"skill") {
+        return errors::management_error(400, "该服务不支持 Skill 安装");
+    }
+    let clients = client_ids(object);
+    if clients.is_empty() {
+        return errors::management_error(400, "请至少选择一个客户端");
+    }
+    if tool_services::is_standalone_skill(service) {
+        let service = service.to_string();
+        let outcomes = match crate::server::core::blocking::run(move || {
+            tool_services::install_skill(&service, "", "", "", &clients)
+        })
+        .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(error) => return errors::management_error(500, error.message),
+        };
+        return ok_json(outcomes_json(outcomes));
+    }
     let variant = text_field(object, "variant");
     if !tool_services::is_skill_variant(variant) {
         return errors::management_error(400, "Skill 运行时变体无效");
@@ -407,12 +546,8 @@ pub async fn install_skill(State(state): State<ServerState>, headers: HeaderMap,
         Ok(key) => key,
         Err(response) => return response,
     };
-    let clients = client_ids(object);
-    if clients.is_empty() {
-        return errors::management_error(400, "请至少选择一个客户端");
-    }
     let outcomes = tool_services::install_skill(
-        tool_services::WEB_SEARCH_SERVICE_ID,
+        service,
         variant,
         &base_url(&headers, &state),
         &key,
@@ -431,36 +566,58 @@ pub async fn install_mcp(State(state): State<ServerState>, headers: HeaderMap, b
         return errors::management_error(400, "请求体必须是 JSON 对象");
     };
     let service = text_field(object, "service_id");
-    if !tool_services::is_service(service) {
-        return errors::management_error(400, "未知的工具服务");
+    if !tool_services::is_service(service) || !tool_services::service_protocols(service).contains(&"mcp") {
+        return errors::management_error(400, "未知的 MCP 工具服务");
+    }
+    let clients = client_ids(object);
+    if clients.is_empty() {
+        return errors::management_error(400, "请至少选择一个客户端");
+    }
+    if tool_services::is_custom_mcp(service) {
+        let service = service.to_string();
+        let outcomes = match crate::server::core::blocking::run(move || {
+            tool_services::install_mcp(&service, "", "", "", &clients, None)
+        })
+        .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(error) => return errors::management_error(500, error.message),
+        };
+        return ok_json(outcomes_json(outcomes));
     }
     let mode = text_field(object, "mode");
     let mode = if mode.is_empty() { "http" } else { mode };
     if mode != "http" && mode != "bridge" {
         return errors::management_error(400, "接入方式必须是 http 或 bridge");
     }
-    if mode == "bridge" && service != tool_services::VISION_SERVICE_ID {
-        return errors::management_error(400, "只有视觉分析支持本地桥接");
+    if mode == "bridge" && !matches!(service, tool_services::VISION_SERVICE_ID | tool_services::IMAGE_GENERATION_SERVICE_ID) {
+        return errors::management_error(400, "该服务不支持本地桥接");
     }
     let key = match plain_key(text_field(object, "api_key_id")) {
         Ok(key) => key,
         Err(response) => return response,
     };
-    let clients = client_ids(object);
-    if clients.is_empty() {
-        return errors::management_error(400, "请至少选择一个客户端");
-    }
-    let outcomes = tool_services::install_mcp(
-        service,
-        mode,
-        &base_url(&headers, &state),
-        &key,
-        &clients,
-    );
+    let image_options = if service == tool_services::IMAGE_GENERATION_SERVICE_ID && mode == "bridge" {
+        let reference_directories = match object.get("reference_directories") {
+            None => Vec::new(),
+            Some(Value::Array(values)) if values.iter().all(Value::is_string) => values.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            _ => return errors::management_error(400, "参考图目录必须是字符串数组"),
+        };
+        Some(tool_services::ImageBridgeOptions { output_directory: text_field(object, "output_directory").into(), reference_directories })
+    } else { None };
+    let base = base_url(&headers, &state);
+    let service = service.to_string();
+    let mode = mode.to_string();
+    let outcomes = match crate::server::core::blocking::run(move || tool_services::install_mcp(
+        &service, &mode, &base, &key, &clients, image_options.as_ref(),
+    )).await {
+        Ok(outcomes) => outcomes,
+        Err(error) => return errors::management_error(500, error.message),
+    };
     ok_json(outcomes_json(outcomes))
 }
 
-/// POST /api/tools/uninstall-skill `{service_id, clients}`
+/// POST /api/tools/uninstall-skill `{service_id?, clients}`
 pub async fn uninstall_skill(body: Bytes) -> Response {
     let payload = match parse_body(&body) {
         Ok(value) => value,
@@ -469,11 +626,16 @@ pub async fn uninstall_skill(body: Bytes) -> Response {
     let Some(object) = payload.as_object() else {
         return errors::management_error(400, "请求体必须是 JSON 对象");
     };
+    let service = text_field(object, "service_id");
+    let service = if service.is_empty() { tool_services::WEB_SEARCH_SERVICE_ID } else { service };
+    if !tool_services::is_service(service) || !tool_services::service_protocols(service).contains(&"skill") {
+        return errors::management_error(400, "该服务不支持 Skill 卸载");
+    }
     let clients = client_ids(object);
     if clients.is_empty() {
         return errors::management_error(400, "请至少选择一个客户端");
     }
-    ok_json(outcomes_json(tool_services::uninstall_skill(tool_services::WEB_SEARCH_SERVICE_ID, &clients)))
+    ok_json(outcomes_json(tool_services::uninstall_skill(service, &clients)))
 }
 
 /// POST /api/tools/uninstall-mcp `{service_id, clients}`
@@ -494,6 +656,10 @@ pub async fn uninstall_mcp(body: Bytes) -> Response {
         return errors::management_error(400, "请至少选择一个客户端");
     }
     ok_json(outcomes_json(tool_services::uninstall_mcp(service, &clients)))
+}
+
+pub async fn image_bridge_script() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], tool_services::IMAGE_BRIDGE_SCRIPT).into_response()
 }
 
 /// GET /api/tools/mcp-bridge/vision.js —— 视觉本地桥接脚本（文本）

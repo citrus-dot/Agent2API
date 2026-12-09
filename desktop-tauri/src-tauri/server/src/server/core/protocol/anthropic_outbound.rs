@@ -33,10 +33,10 @@ use serde_json::{json, Map, Value};
 use super::{
     chat_frame, content_parts, content_text, is_truthy, json_text, native_tool, random_id,
     string_field, string_value, SseLineBuffer, FIELD_CACHE_CONTROL, FIELD_IS_ERROR,
+    LINE_TOO_LONG_MESSAGE,
 };
 use super::anthropic::{parse_json_object, tool_result_parts, DEFAULT_MAX_TOKENS, ToolResultParts};
 use super::responses::ConvertError;
-use crate::server::core::model_rules;
 
 // ─── 请求：Chat → Anthropic ─────────────────────────────────
 
@@ -127,24 +127,24 @@ pub fn anthropic_request_from_chat(chat: &Value, model: &str) -> Result<Value, C
 
     // thinking 先判定：它决定 max_tokens 的下限，也决定 temperature/top_p
     // 能不能带（见模块头第二条规则）
-    let thinking = chat
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .and_then(thinking_budget);
+    let adaptive = super::anthropic_thinking::supports_adaptive(model);
+    let effort = chat.get("reasoning_effort").and_then(Value::as_str).map(str::trim)
+        .filter(|level| !level.is_empty() && !crate::server::core::model_rules::reasoning_is_off(level));
+    let thinking = effort.and_then(thinking_budget);
     let mut max_tokens = ["max_tokens", "max_completion_tokens"]
         .iter()
         .find_map(|key| chat.get(*key).and_then(Value::as_i64).filter(|value| *value > 0))
         .unwrap_or(DEFAULT_MAX_TOKENS);
-    if let Some(budget) = thinking {
-        // Anthropic 要求 budget_tokens < max_tokens；不够就抬到 budget 之上
+    if let Some(budget) = thinking.filter(|_| !adaptive) {
         if max_tokens <= budget {
             max_tokens = budget + 1024;
         }
     }
     out.insert("max_tokens".to_string(), Value::from(max_tokens));
-    if thinking.is_some() {
+    if effort.is_some() && adaptive {
+        out.insert("thinking".to_string(), json!({ "type": "adaptive", "display": "summarized" }));
+        out.insert("output_config".to_string(), json!({ "effort": effort }));
+    } else if thinking.is_some() {
         if let Some(budget) = thinking {
             out.insert(
                 "thinking".to_string(),
@@ -199,7 +199,9 @@ pub fn anthropic_request_from_chat(chat: &Value, model: &str) -> Result<Value, C
             &dropped.describe(None, Some("目标上游按 anthropic 协议收，只认 anthropic 来源的原生声明")),
         );
     }
-    Ok(Value::Object(out))
+    let mut body = Value::Object(out);
+    super::anthropic_thinking::normalize(&mut body, model);
+    Ok(body)
 }
 
 /// 拆开的工具结果 → Anthropic 的 `tool_result.content`。
@@ -493,13 +495,7 @@ fn tool_choice_to_anthropic(choice: &Value) -> Value {
 /// 分档值与参考实现 `thinkingBudget` 对齐（它的 low/medium/high/max 四个
 /// 值原样落在这四档上）。
 fn thinking_budget(effort: &str) -> Option<i64> {
-    let rank = model_rules::reasoning_rank(effort)?;
-    Some(match rank {
-        0 | 1 => 1024,
-        2 => 4096,
-        3 => 10240,
-        _ => 32768,
-    })
+    super::anthropic_thinking::budget_for_effort(effort)
 }
 
 // ─── 响应：Anthropic SSE → Chat SSE（流式）────────────────────
@@ -534,6 +530,7 @@ pub struct ChatFromAnthropicStream {
     input_tokens: i64,
     cache_read: i64,
     cache_creation: i64,
+    cache_unknown: bool,
     output_tokens: i64,
     /// 已映射成 chat 口径的 finish_reason（`message_delta` 里给）
     finish_reason: Option<String>,
@@ -552,9 +549,15 @@ impl ChatFromAnthropicStream {
             input_tokens: 0,
             cache_read: 0,
             cache_creation: 0,
+            cache_unknown: false,
             output_tokens: 0,
             finish_reason: None,
         }
+    }
+
+    /// 正常终态或错误终态都返回 true；包装层据此及时关闭仍未断开的上游。
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     /// 吃一段上游字节，吐出要下发的 chat SSE 帧
@@ -569,6 +572,13 @@ impl ChatFromAnthropicStream {
                     }
                 }
             }
+        }
+        // 单行超过上限（见 `protocol::MAX_LINE_BYTES`）：滞留的半行已被行缓冲丢弃，这条
+        // 流不可能再完整。折成错误帧并置 finished —— 没有 `message_stop` 时按 stop 兜底
+        // 是给「上游没发完」的流的，一条已知残缺的流不能被报成成功的补全；同一行走
+        // 非流式聚合器也是超限报错。
+        if self.buffer.overflowed() {
+            out.extend(self.fail_message(LINE_TOO_LONG_MESSAGE));
         }
         out
     }
@@ -745,7 +755,8 @@ impl ChatFromAnthropicStream {
     /// 判据用「字段在不在」而不是「值是否非零」：0 是合法上报值（缓存未命中
     /// 就是 0），拿它当「没报」会让我们永远回落到一个更早的旧值。
     fn absorb_usage(&mut self, usage: &Value) {
-        let take = |key: &str| usage.get(key).and_then(Value::as_i64);
+        self.cache_unknown |= usage.get("magpie_cache_unknown").and_then(Value::as_bool) == Some(true);
+        let take = |key: &str| super::usage::token_count(usage.get(key));
         if let Some(value) = take("input_tokens") {
             self.input_tokens = value;
         }
@@ -791,15 +802,9 @@ impl ChatFromAnthropicStream {
             }
         });
         out.push(self.finish_frame(&finish_reason));
-        // chat 口径：input_tokens 含缓存部分（`usage_to_anthropic` 的反向
-        // 不等式 —— 那边是「减掉缓存」，这边加回来）。缓存另开一个具体字段：
-        // 请求统计的「缓存」列按 `prompt_tokens_details.cached_tokens` 取值
-        // （见 `upstream::usage::extract_usage`），不带它这一列在活动套餐通道
-        // 上恒显示 0 —— 与输入恒 0 是同一类「账目看着对、其实没采到」。
-        // `cache_creation` 也并进这一项：它同样落在 prompt_tokens 里，
-        // 不并会让「input = prompt - cached」两边对不上。
-        let cached = self.cache_read + self.cache_creation;
-        let prompt_tokens = self.input_tokens + cached;
+        // Chat 输入包含缓存读写；cached_tokens 只表示命中，写入必须单独保留。
+        let prompt_tokens = self.input_tokens
+            .saturating_add(self.cache_read).saturating_add(self.cache_creation);
         out.push(chat_frame(&json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -809,8 +814,10 @@ impl ChatFromAnthropicStream {
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": self.output_tokens,
-                "total_tokens": prompt_tokens + self.output_tokens,
-                "prompt_tokens_details": { "cached_tokens": cached },
+                "total_tokens": prompt_tokens.saturating_add(self.output_tokens),
+                "prompt_tokens_details": { "cached_tokens": self.cache_read },
+                "cache_creation_input_tokens": self.cache_creation,
+                "magpie_cache_unknown": self.cache_unknown,
             },
         })));
         out.push(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
@@ -1007,5 +1014,32 @@ mod tests {
             }
             Ok(_) => panic!("empty upstream must not aggregate to a successful completion"),
         }
+    }
+
+    /// 半行超过单行上限（`protocol::MAX_LINE_BYTES`）：同一 chunk 里已完整的帧照常产出，
+    /// 随后折出错误帧 + [DONE] 并结束这条流 —— 不截断后继续解析，之后的字节与收尾都
+    /// 不再产出。没有 `message_stop` 时按 stop 兜底是给「上游没发完」的流的，一条已知
+    /// 残缺的流不能被报成成功的补全；同一行走非流式聚合器也是超限报错。
+    #[test]
+    fn an_oversized_line_fails_the_stream_at_the_line_buffer_limit() {
+        use crate::server::core::protocol::MAX_LINE_BYTES;
+        let mut stream = ChatFromAnthropicStream::new("glm-5.3");
+        // 同一个 chunk：一条完整事件，后面跟着一段不带换行的超长数据
+        let mut chunk = b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"before\"}}\n\n".to_vec();
+        chunk.extend(vec![b'a'; MAX_LINE_BYTES + 1]);
+        let output = output_text(&stream.push(&chunk));
+        let error_at = output
+            .find("上游返回的单行数据过大，已中断")
+            .expect("单行超限：必须折出错误帧");
+        assert!(
+            output.find("before").expect("超限之前已完整的帧照常产出") < error_at,
+            "错误帧必须排在已产出的内容之后"
+        );
+        assert!(output.ends_with("data: [DONE]\n\n"), "错误帧之后以 [DONE] 收尾");
+        assert!(
+            stream.push(b"data: {\"type\":\"message_stop\"}\n\n").is_empty(),
+            "流已结束：之后的字节不再产出任何帧"
+        );
+        assert!(stream.finish().is_empty(), "流已结束：收尾不能再走成功路径");
     }
 }

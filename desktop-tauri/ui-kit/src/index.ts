@@ -23,6 +23,7 @@ export {
   InputGroupText,
   InputGroupTextarea,
 } from './input-group'
+export { SearchInput, SearchInputGlyph, type SearchInputProps } from './search-input'
 export { Badge, BadgeDot, badgeVariants, type BadgeProps } from './badge'
 export { Avatar, AvatarImage, AvatarFallback } from './avatar'
 export { Spinner } from './spinner'
@@ -87,6 +88,16 @@ export {
   SelectLabel,
   SelectSeparator,
 } from './select'
+export {
+  Combobox,
+  ComboboxTrigger,
+  ComboboxValue,
+  ComboboxContent,
+  ComboboxInput,
+  ComboboxList,
+  ComboboxItem,
+  ComboboxEmpty,
+} from './combobox'
 export {
   SegmentedControl,
   type SegmentedControlOption,

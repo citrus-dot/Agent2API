@@ -1,4 +1,5 @@
-
+import type { UsageQueryTask } from '../../../ui-shared/usage-query-task'
+import { cachedAccount } from './accounts-list-api'
 
 import {
   shared, type AccountRecord, type AccountsSnapshot, type AccountSorting,
@@ -13,9 +14,20 @@ import {
 /** 弹窗状态：账号设置（单个）/ 批量操作（多选 + 动作）/ 分组设置（单组），关闭即 null */
 export type AccountsDialog =
   | { kind: 'settings'; id: string }
+  | { kind: 'settings-loading'; id: string }
   | { kind: 'batch'; ids: string[]; action: string }
+  | { kind: 'batch-loading'; ids: string[]; action: string }
   | { kind: 'group'; provider: string }
   | null
+
+/** 批量余额查询的进度快照（全量 / 单组 / 重试失败 / 已选账号共用） */
+export type UsageBatchTracker = {
+  scopeLabel: string
+  entries: ReadonlyMap<string, string>
+  startedAt: number
+  finishedAt: number | null
+  dismissed: boolean
+}
 
 export type AccountsStore = {
   /** 每次变更 +1；React 靠它判断「该重画了」（快照对象同时被换掉） */
@@ -23,6 +35,8 @@ export type AccountsStore = {
   listBusy: boolean
   listError: string
   filter: AccountFilter
+  /** 仅看上次余额查询失败/超时的账号（临时视图筛选，不跨次启动落盘） */
+  usageFailedOnly: boolean
   /** 折叠起来的分组（provider id）。列表长了之后「只看某几家」靠它，见页头那颗按钮 */
   collapsed: ReadonlySet<string>
   selected: ReadonlySet<string>
@@ -31,8 +45,13 @@ export type AccountsStore = {
   namesHidden: boolean
   /** 批量查询余额在途（工具条按钮的文案与禁用态） */
   usageBusy: boolean
+  /** 顶部批量查询进度与汇总条数据 */
+  usageBatch: UsageBatchTracker | null
   /** 余额查询在途的账号（行上那颗「余额」按钮的去重闸） */
   usageInflight: ReadonlySet<string>
+  usageTasks: ReadonlyMap<string, UsageQueryTask>
+  usageStarting: ReadonlySet<string>
+  visibleUsageIds: readonly string[]
   /**
    * 组头读数（可用合计 / 可用最低）是否只统计**当前筛选 / 搜索后可见的行**。
    * 默认关闭（= 按整组统计，见 accounts-panels 的 groupBalanceOf）；开关在
@@ -79,11 +98,12 @@ function loadGroupSort(): Record<string, GroupSortRule[]> {
         const entry = item as Record<string, unknown>
         if (entry.key === 'credit') {
           rules.push({ key: 'credit', on: entry.on !== false, dir: entry.dir === 'late' ? 'late' : 'soon' })
+        } else if (entry.key === 'balance') {
+          rules.push({ key: 'balance', on: entry.on !== false, dir: entry.dir === 'low' ? 'low' : 'high' })
         } else if (entry.key === 'added') {
           rules.push({ key: 'added', on: entry.on !== false, dir: entry.dir === 'old' ? 'old' : 'new' })
         }
       }
-      // 两条规则都没了的记录不入表：那是「回到默认」而不是「一条规则都不参与」
       if (rules.length) out[provider] = rules
     }
     return out
@@ -157,13 +177,18 @@ let store: AccountsStore = {
   listBusy: false,
   listError: '',
   filter: loadFilter(),
+  usageFailedOnly: false,
   collapsed: loadCollapsed(),
   selected: new Set<string>(),
   connections: new Map<string, number>(),
   dialog: null,
   namesHidden: loadNamesHidden(),
   usageBusy: false,
+  usageBatch: null,
   usageInflight: new Set<string>(),
+  usageTasks: new Map(),
+  usageStarting: new Set(),
+  visibleUsageIds: [],
   groupTotalFiltered: loadGroupTotalFiltered(),
   groupSort: loadGroupSort(),
   sorting: null,
@@ -197,9 +222,13 @@ export function snapshot(): AccountsSnapshot | null | undefined {
   return shared().wbApp?.getState?.()?.accounts
 }
 
+const EMPTY_ACCOUNTS: AccountRecord[] = []
+let indexedAccounts: AccountRecord[] = EMPTY_ACCOUNTS
+let accountIndex = new Map<string, AccountRecord>()
+
 export function allAccounts(): AccountRecord[] {
   const list = snapshot()?.accounts
-  return Array.isArray(list) ? list : []
+  return Array.isArray(list) ? list : EMPTY_ACCOUNTS
 }
 
 /** 插件未就绪的账号摘要；旧后端只有数量时使用中性的「未加载」原因。 */
@@ -217,12 +246,17 @@ export function hiddenAccounts(): HiddenAccountsSummary {
   for (const item of Array.isArray(hidden?.providers) ? hidden.providers : []) {
     if (!item || typeof item.id !== 'string' || !item.id) continue
     const reason = item.reason === 'not_installed' || item.reason === 'pack_disabled'
-      || item.reason === 'provider_disabled' ? item.reason : 'not_loaded'
+      || item.reason === 'provider_disabled' || item.reason === 'loading' || item.reason === 'load_failed'
+      || item.reason === 'load_timeout' || item.reason === 'legacy_unsupported'
+      || item.reason === 'replaced_by_template' ? item.reason : 'not_loaded'
     details.set(item.id, {
       id: item.id,
       label: typeof item.label === 'string' && item.label ? item.label : item.id,
       count: Number(item.count) || 0,
       reason,
+      packId: item.packId,
+      startup: item.startup,
+      templateKey: typeof item.templateKey === 'string' && item.templateKey ? item.templateKey : null,
     })
   }
   const providers = Object.entries(byProvider).map(([id, count]): HiddenAccountProvider => {
@@ -232,14 +266,24 @@ export function hiddenAccounts(): HiddenAccountsSummary {
       count,
       label: detail?.label || shared().wbProviders?.labelOf?.(id) || id,
       reason: detail?.reason || 'not_loaded',
+      packId: detail?.packId,
+      startup: detail?.startup,
+      templateKey: detail?.templateKey,
     }
   }).sort((a, b) => b.count - a.count)
   const total = Number(hidden?.total)
   return { total: Number.isFinite(total) && total > 0 ? total : 0, byProvider, providers }
 }
 
+/** 按快照数组引用缓存索引，避免单条与批量查询反复线性扫描。 */
 export function findAccount(id: string): AccountRecord | null {
-  return allAccounts().find(account => account.id === id) || null
+  const accounts = allAccounts()
+  if (accounts !== indexedAccounts) {
+    indexedAccounts = accounts
+    accountIndex = new Map(accounts.map(account => [account.id, account]))
+  }
+  const account = accountIndex.get(id)
+  return account ? cachedAccount(account) : null
 }
 
 /** 当前可见账号（筛选 + 搜索）与分段计数共用 accounts-domain 的同一份口径。
@@ -348,6 +392,7 @@ export function setProviderFilter(value: string): void {
 export function setSegmentFilter(key: 'enabled' | 'limit', value: string): void {
   const filter: AccountFilter = { ...store.filter, [key]: value }
   if (filter.enabled === 'disabled' && filter.limit !== 'all') filter.limit = 'all'
+  if (store.filter.enabled === filter.enabled && store.filter.limit === filter.limit) return
   patch({ filter })
   persistFilter()
 }
@@ -358,12 +403,18 @@ export function filterActive(): boolean {
     || store.filter.enabled !== 'all'
     || store.filter.limit !== 'all'
     || store.filter.q.trim() !== ''
+    || store.usageFailedOnly
+}
+
+export function setUsageFailedOnly(next: boolean): void {
+  if (store.usageFailedOnly === next) return
+  patch({ usageFailedOnly: next })
 }
 
 /** 一键复位：搜索词 + 三个筛选档位（提供商 / 状态 / 限额）。
  *  筛选状态下列表被裁过，顺序拖不动 —— 想调整时点它 */
 export function clearFilter(): void {
-  patch({ filter: { provider: 'all', enabled: 'all', limit: 'all', q: '' } })
+  patch({ filter: { provider: 'all', enabled: 'all', limit: 'all', q: '' }, usageFailedOnly: false })
   persistFilter()
 }
 

@@ -1,15 +1,19 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
-import { Alert, Badge, Button, Card, Empty, InputGroup, InputGroupAddon, InputGroupInput, NavItem, NavList, SegmentedControl, Sidebar, StatusDot, cn } from '@ui'
+import '../styles/agent-redesign.css'
+import { Alert, Button, Card, Collapsible, CollapsibleContent, CollapsibleTrigger, Empty, EmptyDescription, EmptyTitle, NavItem, NavList, SearchInput, SegmentedControl, Sidebar, Skeleton, Spinner, StatusDot, cn } from '@ui'
 import { t } from '../i18n'
-import { counts, getAgentStore, loadPanel, selectClient, selectedClient, setFilter, setQuery, subscribeAgentStore, visibleClients } from './agent-state'
-import { detectionLabel } from './agent-model'
+import { clearFilters, counts, getAgentStore, isLocalTarget, isRemoteDesktop, loadPanel, selectClient, selectedClient, setAgentScope, setFilter, setQuery, subscribeAgentStore, visibleClients, type AgentScope, type LoadOptions } from './agent-state'
+import { displayName as remoteDisplayName, target as desktopRemoteTarget } from './desktop-connection'
+import { blankProfile, detectionLabel } from './agent-model'
 import { ProfileEditor } from './agent-editor'
+import { LocalDirectDockItem, LocalDirectPanel, useLocalDirect, type LocalDirectScope } from './agent-local-direct-card'
 import { PathDialog } from './agent-path-dialog'
 import { ApplyDialog } from './agent-preview'
-import { QuickConnectDialog } from './agent-quick-connect'
-import { quickBlockReason } from './agent-quick-model'
-import type { AgentClient, AgentOperation } from './agent-types'
+import { ProfileDialog } from './agent-profile-dialog'
+import { AgentActions, AgentIcon } from './agent-actions'
+import { dshTargetLabel } from './agent-dsh'
+import type { AgentClient, AgentOperation, AgentProfile } from './agent-types'
 import { AgentResourcesPanel } from '../../../ui-shared/agent-resources-panel'
 import type { ResourceKind } from '../../../ui-shared/agent-resources'
 import { callJson, toast } from './assistant-state'
@@ -23,78 +27,229 @@ function ClientAvatar({client,size = 'md'}:{client:AgentClient;size?:'md'|'lg'})
   </span>
 }
 
+function formatDetectedTime(detectedAt: number): string {
+  if (!detectedAt) return ''
+  try {
+    return new Date(detectedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
 export function AgentPage() {
   const store = React.useSyncExternalStore(subscribeAgentStore,getAgentStore,getAgentStore)
+  const [tab, setTab] = React.useState<string>('config')
+  const [directSelected, setDirectSelected] = React.useState(false)
+  const localDirect = useLocalDirect()
+  React.useEffect(() => {
+    currentOpenLocalDirect = (scope?: LocalDirectScope) => {
+      if (scope) localDirect.setScope(scope)
+      setDirectSelected(true)
+      void localDirect.refresh(scope)
+    }
+    currentRefreshLocalDirect = localDirect.refresh
+    if (pendingOpenLocalDirect) {
+      const pending = pendingOpenLocalDirect
+      pendingOpenLocalDirect = null
+      currentOpenLocalDirect(pending === 'default' ? undefined : pending)
+    }
+    return () => {
+      currentOpenLocalDirect = null
+      currentRefreshLocalDirect = null
+    }
+  }, [localDirect.refresh, localDirect.setScope])
   const client = selectedClient()
   const list = visibleClients(store)
   const stats = counts(store)
-  const detected = list.filter(client=>client.detected)
-  const missing = list.filter(client=>!client.detected)
-  return <Card render={<section/>} className='panel agent-panel'>
+  const detected = list.filter(item=>item.detected)
+  const missing = list.filter(item=>!item.detected)
+  const initialLoading = store.loading && store.clients.length === 0
+  const isDetecting = store.loading || store.refreshing
+  const detectedTime = formatDetectedTime(store.detectedAt)
+  const statusHint = store.refreshing && !initialLoading
+    ? t('后台更新中…')
+    : detectedTime
+      ? t('上次检测 {time}', { time: detectedTime })
+      : ''
+  const remoteTarget = desktopRemoteTarget()
+  const remoteMode = isRemoteDesktop()
+  const remoteServerName = remoteTarget ? remoteDisplayName(remoteTarget) : ''
+  const isClientScope = remoteMode && store.scope === 'client'
+  const remoteScopeLabel = remoteServerName ? t('远程 · {name}', { name: remoteServerName }) : t('远程服务器')
+  const showDirectPanel = directSelected && Boolean(localDirect.status)
+
+  return <>
+    {remoteMode ? <div className='mb-3 flex shrink-0 flex-wrap items-center gap-3'>
+      <SegmentedControl<AgentScope>
+        aria-label={t('配置目标机器')}
+        value={store.scope}
+        disabled={Boolean(store.busy)}
+        onValueChange={next => {
+          setAgentScope(next)
+          if (showDirectPanel) localDirect.setScope(next)
+        }}
+        options={[
+          { value: 'client', label: t('当前电脑') },
+          { value: 'server', label: remoteScopeLabel },
+        ]}
+      />
+      <span className='text-xs text-subtle'>
+        {isClientScope
+          ? t('检测并配置当前电脑上的客户端，接入远程服务器「{name}」', { name: remoteServerName || t('远程服务器') })
+          : t('检测并配置远程服务器「{name}」本机上的客户端', { name: remoteServerName || t('远程服务器') })}
+      </span>
+    </div> : null}
+    <Card render={<section/>} className='panel agent-panel'>
     <div className='toolbar agent-toolbar'>
-      <InputGroup className='agent-search'><InputGroupInput type='search' placeholder={t('搜索客户端 / 配置文件…')} aria-label={t('搜索客户端')} value={store.query} autoComplete='off' onChange={event=>setQuery(event.currentTarget.value)}/><InputGroupAddon aria-hidden='true'>⌕</InputGroupAddon></InputGroup>
+      <SearchInput
+        className='agent-search'
+        placeholder={t('搜索客户端 / 配置文件…')}
+        aria-label={t('搜索客户端')}
+        value={store.query}
+        onValueChange={setQuery}
+      />
       <SegmentedControl value={store.filter} onValueChange={setFilter} aria-label={t('按状态筛选')} options={[
-        {value:'all',label:`${t('全部')} ${stats.all}`},{value:'via',label:`${t('接入本网关')} ${stats.via}`},{value:'direct',label:`${t('未接入本网关')} ${stats.direct}`},{value:'missing',label:`${t('未检测到')} ${stats.missing}`},
+        {value:'all',label:t('全部'),count:initialLoading?undefined:stats.all},
+        {value:'via',label:t('接入本网关'),count:initialLoading?undefined:stats.via},
+        {value:'direct',label:t('未接入'),count:initialLoading?undefined:stats.direct},
+        {value:'missing',label:t('未检测到'),count:initialLoading?undefined:stats.missing},
       ]}/>
+      <div className='agent-toolbar-right'>
+        {statusHint && <span className='agent-toolbar-hint'>{statusHint}</span>}
+        <Button variant='outline' size='sm' disabled={isDetecting || Boolean(store.busy)} onClick={() => void loadPanel({ force: true })}>
+          {isDetecting ? <Spinner className='size-3.5' /> : <AgentIcon name='refresh' />}
+          {isDetecting ? t('正在检测…') : t('重新检测')}
+        </Button>
+      </div>
     </div>
-    {store.error&&<Alert variant='destructive' className='mx-4 mt-3'>{store.error}</Alert>}
+    {store.error && <Alert variant='destructive' className='mx-4 mt-3 flex flex-wrap items-center justify-between gap-3'>
+      <span className='min-w-0 flex-1'>{store.error}</span>
+      <Button variant='outline' size='sm' disabled={isDetecting || Boolean(store.busy)} onClick={() => void loadPanel({ force: true })}>{t('重新检测')}</Button>
+    </Alert>}
     <div className='agent-body'>
       <Sidebar className='agent-rail p-0 gap-0' aria-label={t('客户端清单')}><NavList className='agent-rail-scroll'>
-        {detected.length>0&&<><div className='agent-rail-label'>{t('已检测到')}（{detected.length}）</div>{detected.map(client=><ClientRow key={client.id} client={client} active={client.id===store.selected}/>)}</>}
-        {missing.length>0&&<><div className='agent-rail-label'>{t('未检测到')}（{missing.length}）</div>{missing.map(client=><ClientRow key={client.id} client={client} active={client.id===store.selected}/>)}</>}
-        {!list.length&&<Empty>{store.loading?t('正在检测客户端…'):t('没有匹配的客户端')}</Empty>}
-      </NavList></Sidebar>
-      <div className='agent-detail'>{client?<ClientDetail key={client.id} client={client}/>:<Empty>{t('选一个客户端开始')}
-        <Button variant='outline' size='sm' disabled={store.loading||Boolean(store.busy)} onClick={()=>void loadPanel()}>{store.loading?t('检测中…'):t('重新检测')}</Button></Empty>}</div>
+        {initialLoading ? Array.from({ length: 8 }, (_, index) => (
+          <div key={index} className='agent-skeleton-row' aria-hidden='true'>
+            <Skeleton className='size-7 shrink-0 rounded-[7px]' />
+            <div className='flex min-w-0 flex-1 flex-col gap-1.5'>
+              <Skeleton className='h-3 w-24' />
+              <Skeleton className='h-2.5 w-32' />
+            </div>
+            <Skeleton className='size-2 shrink-0 rounded-full' />
+          </div>
+        )) : <>
+          {detected.length>0&&<><div className='agent-rail-label'>{t('已检测到')}（{detected.length}）</div>{detected.map(item=><ClientRow key={item.id} client={item} active={!showDirectPanel && item.id===store.selected} onPick={() => { setDirectSelected(false); selectClient(item.id) }} />)}</>}
+          {missing.length>0&&<><div className='agent-rail-label'>{t('未检测到')}（{missing.length}）</div>{missing.map(item=><ClientRow key={item.id} client={item} active={!showDirectPanel && item.id===store.selected} onPick={() => { setDirectSelected(false); selectClient(item.id) }} />)}</>}
+          {!list.length&&<Empty>
+            <span>{t('没有匹配的客户端')}</span>
+            {(store.query || store.filter !== 'all') && <Button variant='outline' size='sm' onClick={clearFilters}>{t('清除筛选')}</Button>}
+          </Empty>}
+        </>}
+      </NavList>
+      {localDirect.dockStatus ? <LocalDirectDockItem status={localDirect.dockStatus} active={showDirectPanel} onSelect={() => setDirectSelected(true)} /> : null}
+      </Sidebar>
+      <div className='agent-detail'>
+        {showDirectPanel ? <LocalDirectPanel controller={localDirect} />
+        : initialLoading ? <div className='agent-detail-center'>
+          <Spinner className='size-6 text-primary' />
+          <p className='text-sm text-subtle'>{remoteMode && store.scope === 'server' ? t('正在检测远程服务器客户端与配置文件…') : t('正在检测本机客户端与配置文件…')}</p>
+        </div> : store.clients.length > 0 && !list.length ? <Empty className='agent-detail-center'>
+          <EmptyTitle>{t('没有找到匹配的客户端')}</EmptyTitle>
+          <EmptyDescription>{t('试试调整搜索关键词，或切换到其他筛选分类')}</EmptyDescription>
+          <Button variant='outline' size='sm' onClick={clearFilters}>{t('清除筛选')}</Button>
+        </Empty> : client ? <ClientDetail key={`${store.scope}:${client.id}`} client={client} tab={tab} onTabChange={setTab} /> : <Empty className='agent-detail-center'>
+          <EmptyTitle>{t('暂无客户端数据')}</EmptyTitle>
+          <Button variant='outline' size='sm' disabled={isDetecting || Boolean(store.busy)} onClick={() => void loadPanel({ force: true })}>{t('重新检测')}</Button>
+        </Empty>}
+      </div>
     </div>
   </Card>
+  </>
 }
 
-function ClientRow({client,active}:{client:AgentClient;active:boolean}) {
-  const live = client.live.find(profile=>profile.id===client.activeId)
-  return <NavItem active={active} icon={<ClientAvatar client={client}/>} trailing={<StatusDot variant={client.viaGateway?'success':'muted'}/>}
-    className={cn('agent-client',active&&'is-active',!client.detected&&'is-missing')} onClick={()=>selectClient(client.id)}>
-    <span className='agent-client-main'><span className='agent-client-name'>{client.name}<span className='agent-client-ver'>{client.version}</span></span>
-      <span className='agent-client-sub'>{live?.name||detectionLabel(client)}</span></span>
+function ClientRow({client,active,onPick}:{client:AgentClient;active:boolean;onPick:()=>void}) {
+  const live = client.configurations.find(profile => profile.status === 'active' || profile.status === 'enabled')
+  const dotVariant = client.readError
+    ? 'destructive'
+    : client.applied.pendingRecovery
+      ? 'warning'
+      : client.viaGateway
+        ? 'success'
+        : 'muted'
+  const subtitle = client.readError
+    ? t('读取配置失败')
+    : client.applied.pendingRecovery
+      ? t('上次应用待恢复')
+      : live
+        ? (client.viaGateway ? `${live.name} · ${t('接入中')}` : live.name)
+        : client.configurations.length > 0
+          ? t('尚未启用配置')
+          : detectionLabel(client)
+  return <NavItem active={active} icon={<ClientAvatar client={client}/>} trailing={<StatusDot variant={dotVariant} className={cn(active && 'agent-status-active')}/>}
+    className={cn('agent-client',active&&'is-active',!client.detected&&'is-missing')} onClick={onPick}>
+    <span className='agent-client-main'><span className='agent-client-name'>{client.name}{client.version&&<span className='agent-client-ver'>{client.version}</span>}</span>
+      <span className='agent-client-sub'>{subtitle}</span></span>
   </NavItem>
 }
 
-function ClientDetail({client}:{client:AgentClient}) {
+function ClientDetail({client, tab, onTabChange}:{client:AgentClient; tab:string; onTabChange:(next:string)=>void}) {
   const store = React.useSyncExternalStore(subscribeAgentStore,getAgentStore,getAgentStore)
   const [pathOpen,setPathOpen] = React.useState(false)
   const [restore,setRestore] = React.useState<AgentOperation|null>(null)
-  const [tab, setTab] = React.useState<string>('config')
-  const [quickOpen, setQuickOpen] = React.useState(false)
-  const quickReason = quickBlockReason(client)
-  const busy = Boolean(store.busy)||store.loading
+  const [creating, setCreating] = React.useState<AgentProfile | null>(null)
+  const [detailsOpen, setDetailsOpen] = React.useState(false)
+  const dshTarget = client.configTargets?.find(target => target.path === (client.pathOverride || client.configPath)) || client.configTargets?.[0]
+  const busy = Boolean(store.busy)
+  const localTarget = isLocalTarget(store.scope)
+  const remoteMode = isRemoteDesktop()
+  const isClientLocal = remoteMode && store.scope === 'client'
+  const addReason = client.readError || client.storeError || (!client.writable ? client.supportNote : '')
+  const add = () => {
+    onTabChange('config')
+    setCreating({ ...blankProfile(client, store.gateway), name: client.supportsGateway ? 'Agent2API' : '', gatewayKeyId: store.gatewayKeys[0]?.id || '' })
+  }
   return <>
-    <div className='agent-dhead'><ClientAvatar client={client} size='lg'/><div className='agent-dtitle'><h3>{client.name}<Badge variant={client.writable?'success':'outline'}>{detectionLabel(client)}</Badge></h3>
-      <div className='agent-meta'><span>{client.vendor}</span>{client.version&&<span>{client.version}</span>}</div></div>
-      <div className='agent-dhead-actions'><Button size='sm' disabled={busy || Boolean(quickReason)} title={quickReason || undefined} onClick={() => setQuickOpen(true)}>{t('一键接入')}</Button>
-        <Button variant='outline' size='sm' disabled={busy} onClick={()=>void loadPanel()}>{store.loading?t('检测中…'):t('重新检测')}</Button>
-        <Button variant='ghost' size='sm' disabled={busy} onClick={()=>setPathOpen(true)}>{t('指定配置路径')}</Button></div></div>
-    <SegmentedControl className='mt-3' value={tab} onValueChange={setTab} aria-label={t('客户端管理分类')} options={[
+    <div className='agent-dhead'><ClientAvatar client={client} size='lg'/><div className='agent-dtitle'><h3>{client.name}</h3>
+      <div className='agent-meta'><span>{client.vendor}</span>{client.version ? <span>{client.version}</span> : client.id === 'dsh' ? <span>{t('版本未识别')}</span> : null}
+        {!client.writable && <span>{detectionLabel(client)}</span>}
+        {client.id === 'dsh' && dshTarget && <span>{dshTargetLabel(dshTarget.profile, dshTarget.label)}</span>}</div></div>
+      <div className='agent-dhead-actions'>
+        <Button size='sm' variant='default' disabled={busy || Boolean(addReason)} title={addReason || undefined} onClick={add}><AgentIcon name='plus' />{t('新增配置')}</Button>
+        <AgentActions label={t('客户端选项')} disabled={busy} actions={[
+          { label: t('重新检测'), onClick: () => void loadPanel({ force: true }) },
+          { label: client.id === 'dsh' ? t('选择配置目标') : t('指定配置路径'), onClick: () => setPathOpen(true) },
+          ...(client.applied.canUndo ? [{ label: t('撤销上次应用'), onClick: () => setRestore('restore') }] : []),
+          ...(client.applied.canDisconnect ? [{ label: t('解除接入本网关'), onClick: () => setRestore('disconnect') }] : []),
+        ]} /></div></div>
+    <SegmentedControl className='mt-3' value={tab} onValueChange={onTabChange} aria-label={t('客户端管理分类')} options={[
       { value: 'config', label: t('模型配置') }, { value: 'prompt', label: t('提示词') }, { value: 'skills', label: 'Skill' }, { value: 'mcp', label: 'MCP' },
     ]} />
-    <p className='agent-machine-note'>{t('操作目标：网关所在机器')}{store.hostName?` · ${store.hostName}`:''}</p>
-    {tab !== 'config' ? <AgentResourcesPanel key={tab} clientId={client.id} kind={tab as ResourceKind} capabilities={client.resources}
-      request={callJson} t={t} notify={(text, bad) => toast(text, bad ? 'err' : 'ok')} /> : <>
-    <code className='agent-resolved-path'>{client.resolvedPath}</code>
-    {client.evidence.length>0&&<ul className='agent-evidence'>{client.evidence.map((evidence,index)=><li key={index}>{evidence}</li>)}</ul>}
-    {!client.detected&&<Empty className='agent-empty'><b>{t('未找到客户端程序或配置文件')}</b><p>{t('安装或初始化后可重新检测；自定义安装位置可指定配置路径。')}</p>
-      <Button variant='outline' size='sm' disabled={busy} onClick={()=>void loadPanel()}>{t('重新检测')}</Button></Empty>}
-    <Alert className='mt-3' variant={!client.writable?'warning':'default'}>{client.supportNote}</Alert>
-    <ProfileEditor client={client}/>
-    {client.applied.error&&<Alert variant='warning' className='mt-3'>{client.applied.error}</Alert>}
-    {(client.applied.canUndo||client.applied.canDisconnect)&&<div className='agent-actions'>
-      {client.applied.canUndo&&<Button variant='outline' size='sm' disabled={busy} onClick={()=>setRestore('restore')}>{t('撤销上次应用')}</Button>}
-      {client.applied.canDisconnect&&<Button variant='outline' size='sm' disabled={busy} onClick={()=>setRestore('disconnect')}>{t('解除接入本网关')}</Button>}
-      {client.applied.modifiedExternally&&<p className='text-xs text-warning'>{t('客户端文件已有外部修改，自动恢复会拒绝覆盖。')}</p>}
-      {client.applied.pendingRecovery&&<p className='text-xs text-warning'>{t('上次应用未完整结束，请先查看恢复预览。')}</p>}
-    </div>}
+    {tab !== 'config' ? <>
+      {!localTarget && <p className='agent-machine-note'>{remoteMode ? t('操作目标：远程服务器') : t('操作目标：网关所在机器')}{store.hostName?` · ${store.hostName}`:''}</p>}
+      <AgentResourcesPanel key={`${store.scope}:${tab}:${client.pathOverride}:${client.configPath}`} clientId={client.id} kind={tab as ResourceKind} capabilities={client.resources}
+        request={callJson} t={t} notify={(text, bad) => toast(text, bad ? 'err' : 'ok')} clientLocal={isClientLocal} />
+    </> : <>
+      {!client.detected && <p className='agent-detection-hint'>{t('未找到客户端程序或配置文件')}{client.writable ? ` · ${t('可先新增配置，安装后再使用')}` : ''}</p>}
+      {!client.writable && !client.readError && <Alert variant='warning' className='mt-4'>{client.supportNote}</Alert>}
+      <ProfileEditor client={client} onAdd={add} onOpenPath={() => setPathOpen(true)} />
+      {client.applied.error && <Alert variant='warning' className='mt-4'>{client.applied.error}</Alert>}
+      {client.applied.pendingRecovery && <Alert variant='warning' className='mt-4 flex flex-wrap items-center justify-between gap-3'><span>{t('上次应用未完整结束，请先查看恢复预览。')}</span>
+        <Button variant='outline' size='sm' disabled={busy} onClick={() => setRestore('restore')}>{t('撤销上次应用')}</Button></Alert>}
+      <Collapsible className='agent-client-details' open={detailsOpen} onOpenChange={setDetailsOpen}>
+        <CollapsibleTrigger render={<Button variant='ghost' size='sm' />}><span className={cn('agent-chevron', detailsOpen && 'is-open')}><AgentIcon name='chevron' /></span>{t('配置位置与说明')}</CollapsibleTrigger>
+        <CollapsibleContent>
+          {!localTarget && <p className='agent-machine-note'>{remoteMode ? t('操作目标：远程服务器') : t('操作目标：网关所在机器')}{store.hostName?` · ${store.hostName}`:''}</p>}
+          {isClientLocal && <p className='agent-machine-note'>{t('操作目标：当前电脑')}{store.hostName?` · ${store.hostName}`:''}</p>}
+          <code className='agent-resolved-path'>{client.resolvedPath}</code>
+          {client.evidence.length > 0 && <ul className='agent-evidence'>{client.evidence.map((evidence, index) => <li key={index}>{evidence}</li>)}</ul>}
+          <p className='agent-details-note'>{client.supportNote}</p>
+          <p className='agent-details-note'>{t('状态来自配置文件，已打开的会话可能需要重新加载')}</p>
+          {client.applied.modifiedExternally && <p className='agent-details-note text-warning'>{t('客户端文件已有外部修改，自动恢复会拒绝覆盖。')}</p>}
+        </CollapsibleContent>
+      </Collapsible>
     </>}
     {pathOpen&&<PathDialog client={client} onClose={()=>setPathOpen(false)}/>}
-    {quickOpen&&<QuickConnectDialog client={client} onClose={()=>setQuickOpen(false)}/>}
+    {creating&&<ProfileDialog client={client} profile={creating} creating onClose={()=>setCreating(null)}/>}
     {restore&&<ApplyDialog client={client} operation={restore} onClose={()=>setRestore(null)}/>}
   </>
 }
@@ -103,6 +258,9 @@ export default AgentPage
 
 const PAGE_SELECTOR = '.page[data-page="agent"]'
 let mounted = false
+let currentOpenLocalDirect: ((scope?: LocalDirectScope) => void) | null = null
+let pendingOpenLocalDirect: LocalDirectScope | 'default' | null = null
+let currentRefreshLocalDirect: (() => Promise<void>) | null = null
 function mount(): void {
   if (mounted) return
   const section = document.querySelector<HTMLElement>(PAGE_SELECTOR)
@@ -111,5 +269,20 @@ function mount(): void {
   void import('react-dom/client').then(({createRoot})=>createRoot(section).render(<AgentPage/>))
 }
 mountOnPage('agent', PAGE_SELECTOR, mount)
-declare global { interface Window { wbAgentPanel?:{load:(silent?:boolean)=>Promise<void>} } }
-window.wbAgentPanel = {load:loadPanel}
+declare global {
+  interface Window {
+    wbAgentPanel?: {
+      load: (optionsOrSilent?: boolean | LoadOptions) => Promise<void>
+      openLocalDirect?: (scope?: LocalDirectScope) => void
+      refreshLocalDirect?: () => Promise<void>
+    }
+  }
+}
+window.wbAgentPanel = {
+  load: loadPanel,
+  openLocalDirect: (scope?: LocalDirectScope) => {
+    if (currentOpenLocalDirect) currentOpenLocalDirect(scope)
+    else pendingOpenLocalDirect = scope ?? 'default'
+  },
+  refreshLocalDirect: async () => { await currentRefreshLocalDirect?.() },
+}

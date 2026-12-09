@@ -34,10 +34,15 @@ import {
 } from '@ui'
 
 import {
-  BOOLEAN_KEYS, CAPABILITY_KEYS, CAPABILITY_LABELS, TOKEN_KEYS,
+  BOOLEAN_KEYS, CAPABILITY_KEYS, CAPABILITY_LABELS, REASONING_LEVELS_KEY, TOKEN_KEYS,
   capabilitiesOf, capabilityState, capSourceOf, exactTokens, normalizeCapability, normalizeOverrides,
-  patchFromDraft, reasoningLevelsOf, type CapabilityDraft, type CapabilityKey, type CapabilitySource,
+  patchFromDraft, reasoningLevelsMetaOf, type CapabilityDraft, type CapabilityKey,
+  type CapabilityPatchValue, type CapabilitySource,
 } from './model-capability'
+import {
+  ModelReasoningLevelsField, buildReasoningLevelsDraft, reasoningLevelsPatchValue,
+  type ReasoningLevelsDraft,
+} from './model-reasoning-levels-field'
 import * as customSource from './models-custom-source'
 import {
   accept, errorMessage, modelRowOf, providerLabelOf, toast, writeCapabilities,
@@ -83,27 +88,23 @@ function statusText(
       ? t('已填写：对下游声明 {value}', { value: shown })
       : t('已覆盖：对下游声明 {value}', { value: shown })
   }
-  if (custom) return t('未填写（下游按未声明处理）')
-  if (!has) return t('上游未声明（下游会按不支持处理）')
+  if (!has) {
+    return custom
+      ? t('未填写（下游按未声明处理）')
+      : t('上游未声明（下游会按不支持处理）')
+  }
+  if (source === 'gateway') return t('由网关模拟：非上游原生工具能力')
   return source === 'modelsdev'
     ? t('models.dev 补齐：对下游声明 {value}', { value: shown })
     : t('继承上游：{value}', { value: shown })
 }
 
 /**
- * 「这一项现在有没有值」的两套判据（这是两家数据源的**唯一**差异）：
- *   · 内置家：看 `capOverrides`（覆盖键列表）—— 值本身从清单来，「有没有
- *     覆盖」才是用户的状态；
- *   · 自定义家：`capOverrides` 恒空（那家没有「上游原值」这回事，见
- *     models-custom-source 的说明），判据换成「这一项填没填」—— 不这样区分，
- *     用户填过的值会被当成未设置：输入框显示为空、保存时被静默清掉。
+ * 这一项是否由用户手动填写 / 覆盖：内置家与自定义家现在统一读后端返回的 `capOverrides`
+ * （`models.dev` 自动补齐的键不计入覆盖，只有用户明确保存的键才进入草稿并标成已覆盖）。
  */
-function setKeysOf(capabilities: ReturnType<typeof capabilitiesOf>, overrides: CapabilityKey[], custom: boolean): CapabilityKey[] {
-  if (!custom) return overrides
-  return CAPABILITY_KEYS.filter(key => {
-    const value = capabilities[key]
-    return value !== undefined && value !== null
-  })
+function setKeysOf(overrides: CapabilityKey[]): CapabilityKey[] {
+  return overrides
 }
 
 /**
@@ -128,11 +129,11 @@ function draftFrom(capabilities: ReturnType<typeof capabilitiesOf>, setKeys: Cap
 export function CapabilityDialog({ context, onClose }: { context: CapabilityContext; onClose: () => void }) {
   const custom = customSource.isCustom(context.provider)
   const row = modelRowOf(context.provider, context.id)
-  // 模型自己能配的思考档位（`null` = 上游没声明 → 那一块整个不显示）
-  const levelsInfo = reasoningLevelsOf(row)
+  const levelsMeta = reasoningLevelsMetaOf(row)
   const capabilities = capabilitiesOf(row)
-  const setKeys = setKeysOf(capabilities, normalizeOverrides(row?.capOverrides), custom)
+  const setKeys = setKeysOf(normalizeOverrides(row?.capOverrides))
   const [draft, setDraft] = React.useState<CapabilityDraft>(() => draftFrom(capabilities, setKeys))
+  const [levelsDraft, setLevelsDraft] = React.useState<ReasoningLevelsDraft>(() => buildReasoningLevelsDraft(levelsMeta))
   const [status, setStatus] = React.useState('')
   const [saving, setSaving] = React.useState(false)
 
@@ -162,15 +163,19 @@ export function CapabilityDialog({ context, onClose }: { context: CapabilityCont
   // 保留 `if (!row)` 的收窄 —— 用 row.id 会按 `possibly null` 报错
   const rowId = row.id
   const providerLabel = row.providerLabel || providerLabelOf(context.provider)
-  const inheritLabel = custom ? t('未声明') : t('继承上游')
-  const clearLabel = custom ? t('清除') : t('恢复继承')
+  const inheritLabel = custom ? t('自动识别') : t('继承上游')
+  const clearLabel = custom ? t('恢复默认') : t('恢复继承')
 
-  /** 数值字段的 placeholder：这一项没有值/未覆盖时提示上游值或「未声明」 */
+  /** 数值字段的 placeholder：这一项没有值/未覆盖时提示上游值、models.dev 补齐值或「未声明」 */
   function tokenPlaceholder(key: CapabilityKey): string {
     const current = capabilities[key]
     if (isSet(key)) return ''
-    if (custom) return t('未填写')
-    return typeof current === 'number' ? t('继承上游 {value}', { value: exactTokens(current) }) : t('上游未声明')
+    if (typeof current === 'number') {
+      return capSourceOf(row, key) === 'modelsdev'
+        ? t('models.dev 补齐 {value}', { value: exactTokens(current) })
+        : t('继承上游 {value}', { value: exactTokens(current) })
+    }
+    return custom ? t('未填写') : t('上游未声明')
   }
 
   /** 这一项当前有没有值（判据见 setKeysOf） */
@@ -197,7 +202,11 @@ export function CapabilityDialog({ context, onClose }: { context: CapabilityCont
     setSaving(true)
     setStatus(t('保存中…'))
     try {
-      accept(await writeCapabilities(context.provider, context.id, patchFromDraft(draft)))
+      const patch: Record<string, CapabilityPatchValue> = {
+        ...patchFromDraft(draft),
+        [REASONING_LEVELS_KEY]: draft.supportsReasoning === 'off' ? null : reasoningLevelsPatchValue(levelsDraft),
+      }
+      accept(await writeCapabilities(context.provider, context.id, patch))
       onClose()
       toast(t('✅ 已保存 {id} 的能力位（{provider}）', { id: rowId, provider: providerLabel }))
     } catch (error) {
@@ -229,7 +238,7 @@ export function CapabilityDialog({ context, onClose }: { context: CapabilityCont
                 <Label htmlFor={`cap-${key}`}>{CAPABILITY_LABELS[key]}</Label>
                 {isSet(key) ? (
                   <Button variant='ghost' size='2xs' disabled={saving}
-                    title={custom ? t('清除这一项（回到未声明）') : t('清除覆盖，回到上游声明值')}
+                    title={custom ? t('清除手动填写（恢复自动识别或未声明）') : t('清除覆盖，回到上游声明值')}
                     onClick={() => setValue(key, '')}>{clearLabel}</Button>
                 ) : null}
               </div>
@@ -255,33 +264,29 @@ export function CapabilityDialog({ context, onClose }: { context: CapabilityCont
             </div>
           ))}
 
-          {levelsInfo ? (
-            <div className='rounded-md border border-border bg-surface-inset px-3 py-2.5 text-xs leading-[1.7] text-subtle'>
-              <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
-                <span>{levelsInfo.fixedLevel ? t('固定思考档位') : t('可配思考档位')}</span>
-                <span className='font-mono text-[12px] text-primary-fg'>
-                  {levelsInfo.levels.join(' / ')}
-                </span>
-                {levelsInfo.defaultLevel ? (
-                  <span>{t('（默认 ')}<span className='font-mono text-[12px] text-primary-fg'>{levelsInfo.defaultLevel}</span>{t('）')}</span>
-                ) : null}
-              </div>
-              <div className='mt-1'>
-                {levelsInfo.fixedLevel
-                  ? t('上游固定为 {level}，绑定其他等级也无法调高。', { level: levelsInfo.fixedLevel })
-                  : levelsInfo.source === 'modelsdev'
-                    ? t('社区参考档位，不代表当前上游通道支持；实际以该通道目录为准。')
-                    : t('这是模型自己能配的档位（来自上游目录），只读；要改某一档请到映射弹窗里选。')}
-              </div>
-            </div>
+          {row.toolCallingMode ? (
+            <p className='text-xs leading-[1.65] text-subtle'>
+              {row.toolCallingMode === 'emulated'
+                ? t('此模型的工具调用由网关模拟，实际执行与权限确认由客户端负责。这里修改的只是能力声明，不会改变模拟设置。')
+                : t('网页工具模拟已关闭；修改能力声明不会开启实际适配')}
+            </p>
           ) : null}
+
+          <ModelReasoningLevelsField
+            meta={levelsMeta}
+            draft={levelsDraft}
+            custom={custom}
+            disabled={saving}
+            reasoningDisabled={draft.supportsReasoning === 'off'}
+            onChange={setLevelsDraft}
+          />
 
           <p className='text-xs leading-[1.65] text-subtle'>
             {t('这几项是给')}<b>{t('下游客户端')}</b>{t('看的能力声明（')}
-            <code>/v1/models</code>{t(' 里的 ')}<code>max_input_tokens</code> / <code>supports_*</code>{t(' 与 ')}<code>input_modalities</code>
-            {t('），下游按它们决定发不发图片、按多大的窗口堆历史。')}
+            <code>/v1/models</code>{t(' 里的 ')}<code>max_input_tokens</code> / <code>supports_*</code> / <code>reasoning_efforts</code>
+            {t('），下游按它们决定发不发图片、提供哪些思考档位与上下文上限。')}
             <b>{t('不影响网关的转发与路由')}</b>{t('。上游清单给的值不准时，在这里改；')}
-            {custom ? t('这家的清单是你自己登记的，不填的项下游按未声明处理。') : t('「恢复继承」会把这一项交还给上游清单的值。')}
+            {custom ? t('未手动填写的项会自动复用 models.dev 识别结果，未收录的按未声明处理。') : t('「恢复继承」会把这一项交还给上游清单的值。')}
           </p>
           {/* 状态行：高度固定，出现错误时弹窗不跳高 */}
           <div className='min-h-[18px] text-xs text-subtle'>{status}</div>

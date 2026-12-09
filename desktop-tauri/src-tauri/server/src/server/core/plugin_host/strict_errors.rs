@@ -131,11 +131,21 @@ fn message(provider: &str, status: u16, code: &str, class: &UpstreamErrorClass) 
         UpstreamErrorClass::TokenExpired { .. } => "提供商凭证不可用，请重新登录或在原客户端续期",
         UpstreamErrorClass::ContentBlocked { .. } => "上游内容策略拒绝了本次请求",
         UpstreamErrorClass::Fatal { .. } => match code {
+            "account_proxy_unavailable" => "账号代理不可用，请检查此账号的代理设置",
             "unsupported_external_web_access" => "此提供商不支持禁止外部联网搜索，请移除搜索工具或选择支持此限制的提供商",
             "subscription_sharing_route_not_supported" | "route_not_supported" => "此订阅路线不支持所请求的接口",
             "subscription_sharing_user_not_eligible" => "所选用户、工作区或策略不允许使用此订阅路线",
             "subscription_sharing_unsupported_capability" => "此订阅路线不支持本次输入、工具或模型能力",
             "unsupported" | "no_method" | "not_implemented" => "此提供商不支持该操作",
+            "qwenwork_auth_expired" => "千问办公登录凭据已失效，请重新授权或更新当前账号凭据",
+            "qwenwork_forbidden" => "千问办公拒绝访问，请检查当前账号权限或服务地区",
+            "qwenwork_model_busy" => "千问办公服务正在排队，请稍后重试；这不是登录失效",
+            "qwenwork_quota_limited" => "千问办公当前账号额度不足或套餐不支持该操作",
+            "qwenwork_rate_limited" => "千问办公请求过于频繁，请稍后重试",
+            "qwenwork_transport" => "千问办公连接失败或响应中断，请检查网络与账号代理",
+            "qwenwork_usage_invalid_response" => "千问办公未返回可确认的余额读数，余额保持未知",
+            "qwenwork_upstream_error" => "千问办公上游返回了未识别的结果，请稍后重新查询",
+            "legacy_secret_cas_unavailable" => "千问办公旧凭据格式无法安全更新，请重新导入完整 JSON 凭据",
             "runtime_invalid_error_metadata" => "提供商返回了无效的错误元数据，未采取账号恢复或冷却动作",
             _ => match status {
                 400 => "上游未接受本次请求参数",
@@ -190,8 +200,7 @@ pub(in crate::server::core::plugin_host) fn conversation(
         public_code(provider, &code)
     } else if crate::server::core::providers::availability::is_qwenwork_family(provider) && upstream.is_some()
         && !codes::known(provider, &code) {
-        if numeric_known_code(provider, upstream) { upstream.map(|value| value.to_string()).unwrap_or_else(|| UNKNOWN.into()) }
-        else { UNKNOWN.into() }
+        upstream.map(|value| value.to_string()).unwrap_or_else(|| UNKNOWN.into())
     } else if code.is_empty() {
         match &class {
             UpstreamErrorClass::QuotaLimited { .. } => "runtime_sdk_quota".into(),
@@ -298,7 +307,7 @@ fn evidenced_action(provider: &str, status: u16, code: &str, class: &UpstreamErr
     let lower = raw.to_lowercase();
     match class {
         UpstreamErrorClass::TokenExpired { .. } => status == 401,
-        UpstreamErrorClass::QuotaLimited { .. } => provider == "copilot-subscription" && status == 429
+        UpstreamErrorClass::QuotaLimited { .. } => status == 429 && !context_too_long(&lower)
             || status < 500 && !context_too_long(&lower) && (quota_words(&lower) || native_limit(provider, &lower)),
         UpstreamErrorClass::ContentBlocked { .. } => provider == "devin" && lower.contains("content policy"),
         UpstreamErrorClass::Fatal { .. } => true,

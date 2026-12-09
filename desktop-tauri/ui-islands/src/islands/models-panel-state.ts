@@ -29,12 +29,13 @@ import { t } from '../i18n'
 /* ─── 类型 ───────────────────────────────────── */
 
 export type Align = 'left' | 'center' | 'right'
-type ColumnDecl = { key: string; label?: string; align?: Align }
+type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align }
 export type ColumnView = ColumnDecl & { align?: Align }
 type ColSettingsHandle = { apply<C extends { key: string }>(columns: C[]): (C & { align: Align })[] }
 type ColSettingsSpec = {
   id: string
   label?: string
+  schemaVersion?: number
   columns: ColumnDecl[]
   mount?: () => Element | null
   onChange?: () => void
@@ -55,7 +56,7 @@ export type CustomModelContext = { provider: string; locked: boolean }
  */
 export type CapabilityContext = { provider: string; id: string }
 
-type Filters = { provider: string; state: string; search: string; sort: string; visibility: string }
+type Filters = { provider: string; state: string; search: string; sort: string; visibility: string; source: string }
 
 /** 表格现造的绑定（默认绑定 alias == target 由模型行合成，不在 mappings 里另占一格） */
 export type Binding = {
@@ -85,7 +86,7 @@ export type SharedWindow = {
     removeCustomModel(provider: string, id: string): Promise<ManageView | null | undefined>
     /** 能力位覆盖（只服务内置家；自定义家走 wbModelsCustom.setCapabilities） */
     setModelCapabilities(
-      provider: string, id: string, patch: Record<string, number | boolean | null>,
+      provider: string, id: string, patch: Record<string, import('./model-capability').CapabilityPatchValue>,
     ): Promise<ManageView | null | undefined>
   }
   wbApp?: {
@@ -113,6 +114,7 @@ export type SharedWindow = {
     all?: () => Array<{ id?: string; label?: string }>
     labelOf?: (id: string) => string
     refreshCustom?: () => Promise<unknown>
+    isCustomLoaded?: () => boolean
   }
   /** 预置提供商目录（preset-providers.js）：自定义家记录不带图标，按名字回match预置图标用 */
   wbPresetProviders?: {
@@ -161,9 +163,11 @@ export function formatTime(value: unknown): string {
   return String(fn?.(value) ?? '')
 }
 
-/** 归一化判重口径：去空白 + 大小写不敏感（与后端一致） */
+/** 归一化判重口径：去空白 + 大小写不敏感（路由与目标定位用） */
 const norm = (value: unknown): string => String(value ?? '').trim().toLowerCase()
 export const same = (left: unknown, right: unknown): boolean => norm(left) === norm(right)
+/** 精确比对口径：去空白 + 区分大小写（区分默认绑定与仅大小写不同的别名） */
+export const exact = (left: unknown, right: unknown): boolean => String(left ?? '').trim() === String(right ?? '').trim()
 
 /* ─── 常量 ───────────────────────────────────── */
 
@@ -192,7 +196,9 @@ export const MODEL_STATE_OPTIONS: readonly SegmentedControlOption<string>[] = MO
  * 倍率取自清单上的 `credits` 文本（如 `x0.7 credits`），解析不出的一律排在最后：
  * 「查不到倍率」与「倍率是 0」是两件事，按 0 参与排序会把未知的顶到最前面。
  */
-const MODEL_SORTS: readonly string[] = ['default', 'rate-asc', 'rate-desc']
+const MODEL_SORTS: readonly string[] = ['default', 'rate-asc', 'rate-desc', 'price-asc', 'price-desc']
+
+const MODEL_SOURCES: readonly string[] = ['all', 'remote', 'builtin', 'manual']
 
 /* ─── 可见性筛选 ───────────────────────────────── */
 
@@ -238,46 +244,36 @@ export function visibilityOf(model: ManageModel): 'visible' | 'hidden' | 'undecl
 }
 
 /**
- * 列的 key 用表格里既有的 `data-col`（index.html 的 `<col class="c-xxx" data-col="xxx">`、
- * 表头 th、table-columns.js 的列宽登记三处同名，键名只有一套）。顺序即默认渲染顺序。
+ * 列的 key 用表格里既有的 `data-col`（table-columns.js 的列宽登记与表头 th 同名）。
+ * 方案 A 精简 6 列默认视图（选择 / 上游模型 / 成本 / 规格与能力 / 模型映射 / 操作），
+ * 倍率 / 可见性 / 来源默认折叠进成本列与名称异常微标，用户可在列设置里随时单独展开。
+ * schemaVersion 升至 2，自动把老用户的 10 列缓存迁移到精简默认配置。
  */
+const COLUMNS_SCHEMA_VERSION = 2
+
 const COLUMNS: ColumnDecl[] = [
-  // 「选择」列：整行的批量操作入口（照账号页勾选列的口径 —— 列设置里要有名字，
-  // 表格里那格是「全选」复选框，没有表头文案）
   { key: 'check', label: t('选择'), align: 'center' },
-  { key: 'model', label: t('上游模型') },
-  { key: 'rate', label: t('倍率') },
-  // 「可见性」紧挨「来源」：两者回答的是同一类问题（这条记录哪来的 / 上游
-  // 认不认它），并排放读起来才连贯。没判据的家显示 `—`（见 models-page 的
-  // `visibilityCell`）—— 那是「这家没这个信息」，不是「确认可见」。
-  { key: 'visibility', label: t('可见性') },
-  { key: 'source', label: t('来源') },
-  // 能力位两列（顺序、文案与 model-capability 的键序对应）：数值合并在
-  // 「上下文 / 输出」一格里，三个布尔合并成一列徽章 —— 分成五列会把
-  // 复合控件最宽的「模型映射」列挤到不可用（列数取舍见交付说明）
-  { key: 'budget', label: t('上下文 / 输出') },
-  { key: 'caps', label: t('能力') },
-  { key: 'alias', label: t('模型映射') },
-  { key: 'act', label: t('操作'), align: 'right' },
+  { key: 'model', label: t('上游模型'), desc: t('模型 ID、名称与非默认状态标'), locked: true },
+  { key: 'rate', label: t('倍率'), desc: t('单独展开积分倍率（默认已并入成本列）'), visible: false },
+  { key: 'pricing', label: t('成本'), desc: t('单价、计价来源与积分倍率') },
+  { key: 'visibility', label: t('可见性'), desc: t('官方是否展示（不展示默认已在名称旁标注）'), visible: false },
+  { key: 'source', label: t('来源'), desc: t('远程 / 内置 / 手动（非远程默认已在名称旁标注）'), visible: false },
+  { key: 'spec', label: t('规格与能力'), desc: t('上下文窗口、最大输出与四项能力') },
+  { key: 'alias', label: t('模型映射'), desc: t('对外名称、开关与思考等级') },
+  { key: 'act', label: t('操作'), align: 'right', locked: true },
 ]
 
 /**
- * 自定义家没有「倍率」「来源」这两个概念（它们是内置家清单的字段）：选中自定义家时这两列
- * **按视图隐藏**，列设置里的配置本身不动 —— 切回内置家原样恢复。表头（syncStaticHead 的
- * 第三个参数）与数据行（visibleColumns）读同一份过滤结果，不会各画一个样。
+ * 自定义家没有「倍率」「来源」「可见性」三个概念（它们是内置家清单的字段）：选中自定义家时
+ * 按视图隐藏，列设置里的配置本身不动 —— 切回内置家原样恢复。
  */
 const CUSTOM_HIDDEN_COLUMNS: ReadonlySet<string> = new Set(['rate', 'source', 'visibility'])
 
 const EMPTY_VIEW: ManageView = { models: [], mappings: [] }
 
-/**
- * 默认筛选。
- *
- * `visibility: 'visible'` 是**有意偏离「全部」**的唯一一处：上游目录里混着
- * 官方客户端根本不展示的模型（本仓已默认关闭它们的默认绑定），把它们摆在表里
- * 只会盖住用户真能用的那些。想看全的切到「未声明 / 全部」即可（落盘，会记住）。
- */
-const DEFAULT_FILTERS: Filters = { provider: 'all', state: 'all', search: '', sort: 'default', visibility: 'visible' }
+const DEFAULT_FILTERS: Filters = {
+  provider: 'all', state: 'all', search: '', sort: 'default', visibility: 'visible', source: 'all',
+}
 
 /* ─── 共享快照（外部 store）──────────────────── */
 
@@ -287,11 +283,15 @@ export type PanelState = {
   stateFilter: string
   /** 可见性筛选（全部 / 可见 / 不展示 / 未声明），见 MODEL_VISIBILITIES */
   visibilityFilter: string
+  /** 来源筛选（全部 / 远程 / 内置 / 手动或自定义） */
+  sourceFilter: string
   search: string
-  /** 排序档位（默认 / 倍率升序 / 倍率降序），见 MODEL_SORTS */
+  /** 排序档位（默认 / 倍率升序 / 倍率降序 / 单价升序 / 单价降序），见 MODEL_SORTS */
   sort: string
   /** 内置家的 manage 视图（null = 还没拉到） */
   data: ManageView | null
+  /** 首次 /api/models/manage 是否已落定（成功或失败；供定价设置按需兜底） */
+  manageSettled: boolean
   /** 已展开全部行的提供商集合 */
   expanded: ReadonlySet<string>
   /** 行内操作在途标记（防同一行连点） */
@@ -304,25 +304,17 @@ export type PanelState = {
   capability: CapabilityContext | null
 }
 
-/**
- * 读上次会话的筛选。不能做成模块顶层的常量：wbFilterMemory 由 filter-memory.js 挂在 window
- * 上，而那个文件排在 islands/ui.js **之后**（index.html 1455 行），首次渲染是否已经晚于它
- * 取决于解析器有没有在两个脚本之间让出 —— 读不到就返回默认值并留个记号，由
- * restoreSavedFilters 在挂载后补读一次，免得把「筛选记忆」整个丢掉。
- */
 function readSavedFilters(): Filters {
   const memory = shared().wbFilterMemory
   if (!memory) return { ...DEFAULT_FILTERS }
   const saved = memory.load(FILTERS_KEY, { ...DEFAULT_FILTERS })
   return {
     provider: String(saved.provider || 'all'),
-    // 存坏的状态档位回落「全部」（原生 select 赋一个不存在的值也是这个结果）
     state: MODEL_STATES.includes(saved.state) ? saved.state : 'all',
     search: String(saved.search || ''),
-    // 存坏的排序档位回落「默认」（与状态档位同一口径）
     sort: MODEL_SORTS.includes(saved.sort) ? saved.sort : 'default',
-    // 存坏的可见性档位回落「可见」（与默认值一致，不是「全部」）
     visibility: MODEL_VISIBILITIES.includes(saved.visibility) ? saved.visibility : 'visible',
+    source: MODEL_SOURCES.includes(saved.source) ? saved.source : 'all',
   }
 }
 
@@ -336,9 +328,11 @@ let snapshot: PanelState = {
   provider: initialFilters.provider,
   stateFilter: initialFilters.state,
   visibilityFilter: initialFilters.visibility,
+  sourceFilter: initialFilters.source,
   search: initialFilters.search,
   sort: initialFilters.sort,
   data: null,
+  manageSettled: false,
   expanded: new Set<string>(),
   pending: new Set<string>(),
   mapping: null,
@@ -393,10 +387,10 @@ export function restoreSavedFilters(): void {
   const saved = readSavedFilters()
   if (saved.provider !== snapshot.provider || saved.state !== snapshot.stateFilter
     || saved.search !== snapshot.search || saved.sort !== snapshot.sort
-    || saved.visibility !== snapshot.visibilityFilter) {
+    || saved.visibility !== snapshot.visibilityFilter || saved.source !== snapshot.sourceFilter) {
     patch({
       provider: saved.provider, stateFilter: saved.state, search: saved.search,
-      sort: saved.sort, visibilityFilter: saved.visibility,
+      sort: saved.sort, visibilityFilter: saved.visibility, sourceFilter: saved.source,
     })
   }
 }
@@ -430,7 +424,9 @@ export function currentProvider(): string {
  * 那时候不能把「查不到这家」当成「这家已被删除」。
  */
 export function directoryReady(): boolean {
-  return Boolean(shared().wbProviders)
+  const providers = shared().wbProviders
+  if (!providers || customRefreshCount > 0) return false
+  return typeof providers.isCustomLoaded === 'function' ? providers.isCustomLoaded() : true
 }
 
 /** 当前选中项是不是「自定义 · 全部」聚合视图 */
@@ -555,6 +551,16 @@ export function customRailItems(): Map<string, { label: string; n: number }> {
 function builtinProviders(): string[] {
   return [...builtinRailCounts().keys()]
 }
+
+/** 当前 manage 视图里内置提供商的 `{id, label}` 摘要；用于在会话状态尚未刷新时补齐弹窗展示。 */
+function builtinProviderMetas(): Array<{ id: string; label: string }> {
+  return (snapshot.data?.providers || [])
+    .filter(provider => Boolean(provider?.provider))
+    .map(provider => ({
+      id: provider.provider,
+      label: provider.providerLabel || provider.provider,
+    }))
+}
 /**
  * 某家清单的最近拉取时刻（毫秒；0 = 未知 / 从未成功过）。
  * 给「获取模型」弹窗的「更新日期」列用（那个弹窗打开时不自动拉取，第一屏只能靠这个值说明
@@ -631,9 +637,11 @@ let colSettings: ColSettingsHandle | null = null
 /** 表格元素（静态表头同步要用它；由 <table ref> 在提交时写入） */
 let tableEl: HTMLTableElement | null = null
 
-/** 该表当前可见的列（顺序即配置顺序；列设置未就绪时退回全部列） */
+/** 该表当前可见的列（顺序即配置顺序；列设置未就绪时退回默认显示的列） */
 export function visibleColumns(): ColumnView[] {
-  const columns: ColumnView[] = colSettings ? colSettings.apply(COLUMNS) : COLUMNS
+  const columns: ColumnView[] = colSettings
+    ? colSettings.apply(COLUMNS)
+    : COLUMNS.filter(column => column.visible !== false)
   if (!isCustomView()) return columns
   return columns.filter(column => !CUSTOM_HIDDEN_COLUMNS.has(column.key))
 }
@@ -643,26 +651,18 @@ export function syncHead(): void {
   shared().wbColSettings?.syncStaticHead('models', tableEl, isCustomView() ? CUSTOM_HIDDEN_COLUMNS : null)
 }
 
-/**
- * 登记这张表：读回本地列配置，并把「列设置」按钮插进操作区末尾（排在那排操作按钮**之后**：
- * 这一排有明确主次 —— 添加 / 刷新是主操作，列设置是「怎么看这张表」的辅助开关）。
- *
- * 必须在挂载后调：按钮要插进 React 渲染出来的 `.head-actions` 里，且 `syncStaticHead` 要求
- * 登记表已存在（它按 id 查配置，没登记就直接返回）。
- */
 export function registerColumnSettings(): void {
   if (colSettings) return
   const handle = shared().wbColSettings?.register({
     id: 'models',
     label: t('模型管理表'),
+    schemaVersion: COLUMNS_SCHEMA_VERSION,
     columns: COLUMNS,
     mount: () => document.querySelector('.page[data-page="gateway"] .panel-head .head-actions'),
     buttonPlacement: 'last',
-    // 表头重排 + 数据行按新的列集合重画（两处读同一份配置，不会各画一个样）
     onChange: () => { syncHead(); render() },
   })
   colSettings = handle || null
-  // 注册之前的那一次渲染读的是「全列」兜底值：用户存过的显隐 / 顺序要在首屏就落到数据行上
   if (colSettings) render()
 }
 
@@ -671,6 +671,14 @@ export function registerColumnSettings(): void {
 /** 在途加载的序号：force 重入时用它作废更早那次的响应 */
 let loadSeq = 0
 let loading = false
+let lastLoadedAt = 0
+let customRefreshCount = 0
+let refreshingAll: Promise<void> | null = null
+
+/** 供页面岛首挂载判重：切页已经触发过加载或数据已落定时，不再重复拉一遍 */
+export function isManageLoadActiveOrDone(): boolean {
+  return loading || Boolean(refreshingAll) || snapshot.manageSettled
+}
 
 /**
  * 拉内置家的 manage 清单并重绘。
@@ -683,7 +691,7 @@ let loading = false
  * （内置家的那份保持上一份成功结果）。
  */
 export async function load({ force = false }: { force?: boolean } = {}): Promise<void> {
-  if (loading && !force) return
+  if (!force && (loading || (snapshot.data && Date.now() - lastLoadedAt < 2500))) return
   const seq = ++loadSeq
   loading = true
   // 补读一次筛选记忆（挂载那一刻 filter-memory.js 可能还没执行，见 restoreSavedFilters）
@@ -692,10 +700,11 @@ export async function load({ force = false }: { force?: boolean } = {}): Promise
     const next = await shared().workbuddyDesktop?.getModelManage()
     // 期间若有更新的一次加载发起，本次结果作废
     if (seq !== loadSeq) return
-    patch({ data: next && Array.isArray(next.models) ? next : null })
+    lastLoadedAt = Date.now()
+    patch({ data: next && Array.isArray(next.models) ? next : null, manageSettled: true })
   } catch (error) {
     if (seq !== loadSeq) return
-    render()
+    patch({ manageSettled: true })
     toast(t('读取模型清单失败：{message}', { message: errorMessage(error) }), 'err')
   } finally {
     if (seq === loadSeq) loading = false
@@ -703,19 +712,30 @@ export async function load({ force = false }: { force?: boolean } = {}): Promise
 }
 
 /**
- * 切到本页时的整页刷新（app.js 的 showPage 转发进来），两件事：
+ * 切到本页时的整页刷新（app.js 的 showPage 转发进来），两件事并行发出：
  *   1. **自定义提供商目录**（providers.js 的缓存）：左栏那组条目、每个家的模型清单与
- *      「这家还在不在」全读它。提供商是运行期数据，可能在账号页被添加 / 改名 / 删除，而这一页
- *      自持数据、不随主状态轮询更新；
+ *      「这家还在不在」全读它；
  *   2. **内置家的 manage 清单**：上游目录可能被别处的「获取模型」刷新过。
- * 顺序不能颠倒：目录缓存是自定义家的数据源，先刷它再重绘，左栏与表格才是同一份数据画出来的。
- * 目录刷新失败不阻断 —— 按现有缓存重绘，总比整页停更好。
+ * 两者独立并行可避免远端链路下的串行两轮 RTT；在自定义目录返回前 `directoryReady()`
+ * 返回 false，保证内置清单先到达时不会误把用户上次选中的自定义提供商重置回「全部」，
+ * 自定义目录落定后立即补一次 render() 同步左栏与选中校验。
  */
-export async function refreshAll(): Promise<void> {
-  try {
-    await shared().wbProviders?.refreshCustom?.()
-  } catch { /* 目录偶发打不通：用现有缓存重绘，别把整页刷新拖没 */ }
-  await load({ force: true })
+export function refreshAll(): Promise<void> {
+  customRefreshCount += 1
+  const customTask = Promise.resolve()
+    .then(() => shared().wbProviders?.refreshCustom?.())
+    .catch(() => { /* 目录偶发打不通：用现有缓存重绘，别把整页刷新拖没 */ })
+    .finally(() => {
+      customRefreshCount = Math.max(0, customRefreshCount - 1)
+      render()
+    })
+  const manageTask = load({ force: true })
+  const task = Promise.all([customTask, manageTask]).then(() => undefined)
+  refreshingAll = task
+  void task.finally(() => {
+    if (refreshingAll === task) refreshingAll = null
+  })
+  return task
 }
 
 /** 重绘（app.js 的轮询提醒 / 列设置变更 / 目录可能变了时调用） */
@@ -735,7 +755,8 @@ export function accept(next: unknown): void {
   if (view && Array.isArray(view.models)) {
     loadSeq++
     loading = false
-    patch({ data: view })
+    lastLoadedAt = Date.now()
+    patch({ data: view, manageSettled: true })
     return
   }
   render()
@@ -753,12 +774,14 @@ function providerView(provider: string): ManageView {
   return customSource.isCustom(provider) ? customViewOf(provider) : (snapshot.data || EMPTY_VIEW)
 }
 
-export function enabledBindingConflicts(provider: string, alias: string, target: string): Array<{ alias: string; target: string }> {
+export function enabledBindingConflicts(
+  provider: string, alias: string, target: string, includeSameTarget = false,
+): Array<{ alias: string; target: string }> {
   const view = providerView(provider)
   return activeModelBindings(
     (view.models || []).filter(model => same(model.provider, provider)),
     (view.mappings || []).filter(mapping => !mapping.provider || same(mapping.provider, provider)),
-    alias, target,
+    alias, target, includeSameTarget,
   )
 }
 
@@ -773,11 +796,12 @@ export function addModelError(provider: string, id: string): string {
 
 export function addMappingError(provider: string, alias: string, target: string): string {
   const view = providerView(provider)
-  if (same(alias, target) || (view.mappings || []).some(mapping => same(mapping.alias, alias)
-    && same(mapping.target, target) && (!mapping.provider || same(mapping.provider, provider)))) {
+  const canonicalTarget = (view.models || []).find(model => same(model.provider, provider) && same(model.id, target))?.id || target
+  if (exact(alias, canonicalTarget) || (view.mappings || []).some(mapping => exact(mapping.alias, alias)
+    && same(mapping.target, canonicalTarget) && (!mapping.provider || same(mapping.provider, provider)))) {
     return t('模型 ID「{id}」已绑定到此上游模型，请直接使用已有绑定', { id: alias })
   }
-  return enabledBindingConflicts(provider, alias, target).length
+  return enabledBindingConflicts(provider, alias, canonicalTarget).length
     ? t('模型 ID「{id}」在该提供商已有启用绑定，请先关闭它再添加', { id: alias }) : ''
 }
 
@@ -802,13 +826,18 @@ export async function writeRemoveMapping(provider: string, alias: string, target
   return enqueueWrite(() => api.removeModelMapping(alias, target, provider))
 }
 
-export async function writeAddModel(provider: string, id: string): Promise<unknown> {
+export async function writeAddModel(provider: string, id: string, protocol?: string): Promise<unknown> {
   const error = addModelError(provider, id)
   if (error) throw new Error(error)
-  if (customSource.isCustom(provider)) return customSource.addModel(provider, id)
+  if (customSource.isCustom(provider)) return customSource.addModel(provider, id, protocol)
   const api = shared().workbuddyDesktop
   if (!api) throw new Error(t('后端桥不可用'))
   return enqueueWrite(() => api.addCustomModel(provider, id))
+}
+
+export async function writeModelProtocol(provider: string, id: string, protocol: string | null): Promise<unknown> {
+  if (!customSource.isCustom(provider)) throw new Error(t('仅自定义提供商支持按模型设置请求协议'))
+  return customSource.setModelProtocol(provider, id, protocol)
 }
 
 export async function writeRemoveModel(provider: string, id: string): Promise<unknown> {
@@ -830,7 +859,7 @@ export async function writeRemoveModel(provider: string, id: string): Promise<un
 export async function writeCapabilities(
   provider: string,
   id: string,
-  capabilities: Record<string, number | boolean | null>,
+  capabilities: Record<string, import('./model-capability').CapabilityPatchValue>,
 ): Promise<unknown> {
   if (customSource.isCustom(provider)) return customSource.setCapabilities(provider, id, capabilities)
   const api = shared().workbuddyDesktop
@@ -878,10 +907,10 @@ export function bindingsOf(model: ManageModel): Binding[] {
     && (!mapping.provider || same(mapping.provider, provider)))
   const unique = new Map<string, ManageMapping>()
   for (const binding of matched) {
-    const key = String(binding.alias).toLowerCase()
+    const key = String(binding.alias).trim()
     if (!unique.has(key) || binding.provider) unique.set(key, binding)
   }
-  const idKey = String(model.id).toLowerCase()
+  const idKey = String(model.id).trim()
   const defaults = unique.get(idKey)
   unique.delete(idKey)
   const rows: Binding[] = [{
@@ -934,6 +963,15 @@ export function setVisibilityFilter(next: string): void {
   filtersTouched = true
   patch({ visibilityFilter: value })
   saveFilters({ visibility: value })
+}
+
+/** 来源筛选项（全部 / 远程 / 内置 / 手动或自定义） */
+export function setSourceFilter(next: string): void {
+  const value = MODEL_SOURCES.includes(next) ? next : 'all'
+  if (value === snapshot.sourceFilter) return
+  filtersTouched = true
+  patch({ sourceFilter: value })
+  saveFilters({ source: value })
 }
 
 export function setSearch(next: string): void {
@@ -1085,7 +1123,7 @@ export function refreshModels(): void {
  */
 window.wbModelsPanel = {
   render, load, refreshAll, refreshModels, visibleColumns, selectProvider, builtinProviders,
-  providerRefreshedAt,
+  builtinProviderMetas, providerRefreshedAt,
 }
 
 declare global {
@@ -1099,6 +1137,7 @@ declare global {
       visibleColumns(): ColumnView[]
       selectProvider(id: string): void
       builtinProviders(): string[]
+      builtinProviderMetas(): Array<{ id: string; label: string }>
       providerRefreshedAt(providerId: string): number
     }
   }

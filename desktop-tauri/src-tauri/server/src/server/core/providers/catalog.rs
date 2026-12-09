@@ -17,20 +17,21 @@ use crate::server::core::model_meta;
 use crate::server::core::model_rules;
 use crate::server::core::models::model_id;
 use crate::server::core::providers::adapter::adapter_by_id;
-use crate::server::core::providers::{kind_from_id, kind_id, ProviderKind, PROVIDERS};
+use crate::server::core::providers::{kind_from_id, kind_id, ProviderKind};
 
 pub(crate) use routing::entry_id_in_manifest;
 pub use routing::{
-    default_model_catalog, default_model_usable, forwarding_providers, model_blocked_everywhere,
-    providers_for_model, wire_target_for_provider, WireTarget,
+    default_model_catalog, default_model_usable, effective_upstream_model, forwarding_providers,
+    model_blocked_everywhere, providers_for_model, wire_target_for_provider, ChatRoutingIndex,
+    WireTarget,
 };
 pub use view::{
     advertised_manifest_contains, advertised_model_ids, has_available_providers, manage_view,
-    models_by_provider, models_response, session_models, suggest_advertised,
+    models_by_provider, models_response, session_models, suggest_advertised, upstream_model_ids,
 };
-/// 「这条映射在管理页上还有没有模型行可挂」——删除自映射时的放行判据（见函数说明）。
+/// 「这条映射是不是当前仍在清单里的默认绑定」——删除映射时的保护判据（见函数说明）。
 /// 只服务写侧一个调用点，不进对外的 `pub use`。
-pub(crate) use view::host_row_exists;
+pub(crate) use view::is_default_host_binding;
 
 pub(crate) fn upstream_manifests() -> Vec<(String, Vec<Value>)> {
     all_provider_ids().into_iter().map(|provider| {
@@ -58,6 +59,7 @@ pub(crate) fn manifest_for_provider(provider: &str) -> Vec<Value> {
     }
     for item in models.iter_mut() {
         model_meta::apply(item);
+        crate::server::core::upstream::web_tools::advertise(item);
     }
     model_rules::apply_capability_overrides(provider, &mut models);
     models
@@ -68,9 +70,13 @@ pub(crate) fn manifest_for(kind: ProviderKind) -> Vec<Value> {
     manifest_for_provider(kind_id(kind))
 }
 
-/// 旧内置目录已迁入插件，网关不再持有按 kind 划分的刷新元数据。
-pub(crate) fn refresh_meta(_kind: ProviderKind) -> (bool, i64) {
-    (false, 0)
+pub(crate) fn refresh_meta(kind: ProviderKind) -> (bool, i64) {
+    match kind {
+        ProviderKind::ClaudeSubscription => super::claude_subscription::refresh_meta(),
+        ProviderKind::ChatgptSubscription => super::chatgpt_subscription::refresh_meta(),
+        ProviderKind::CodexSubscription => super::codex_subscription::refresh_meta(),
+        _ => (false, 0),
+    }
 }
 
 pub(crate) fn refresh_meta_for_provider(provider: &str) -> (bool, i64) {
@@ -81,14 +87,11 @@ pub(crate) fn refresh_meta_for_provider(provider: &str) -> (bool, i64) {
     kind_from_id(provider).map(refresh_meta).unwrap_or_default()
 }
 
+/// 模型目录与路由解析只枚举当前有真实执行体的提供商（已加载的插件 + 内置订阅），
+/// 与 `accounts::store_view` 及 `providers::summary_json` 口径一致：缺插件或已停用的
+/// 提供商保留数据库中的账号与映射规则，但不以空目录「待获取」形态混入模型管理或标成悬空下线。
 fn all_provider_ids() -> Vec<String> {
-    let mut ids = super::executable_provider_ids();
-    for provider in PROVIDERS {
-        if !ids.iter().any(|id| id.eq_ignore_ascii_case(provider.id)) {
-            ids.push(provider.id.to_string());
-        }
-    }
-    ids
+    super::executable_provider_ids()
 }
 
 pub fn provider_available(store: &AccountStore, provider: &str) -> bool {

@@ -45,21 +45,31 @@
 //! release 是 `panic=abort`：本模块**绝不** unwrap/expect/panic。
 //! SSE 流的中断（客户端断开、上游断开）是**正常路径**，一律用 Result/Option。
 
+mod account_admission;
 pub mod aggregate;
 pub mod cancellation;
 pub mod connections;
+pub mod rate_limiter;
 pub mod continuation;
 mod image_tasks;
 mod images;
 pub mod image_compress;
 mod multipart;
 mod native_tools;
-mod http_dns;
+pub(crate) mod http_dns;
 mod network_fallback;
 pub mod refusal;
 pub mod request;
+pub mod stream_timing;
+pub mod native;
+mod native_payload;
 mod payload;
+mod parallel_exec;
+mod parallel_loop;
 mod provider_loop;
+mod plugin_forward;
+pub(crate) mod replay_guard;
+pub(crate) mod retry_after;
 mod rotate;
 mod route_state;
 mod route_context;
@@ -68,7 +78,14 @@ mod route_sticky;
 pub mod sse;
 pub mod stall;
 pub mod translate;
+mod responses_translate;
 pub mod usage;
+mod usage_normalize;
+pub(crate) mod error_policy;
+mod error_policy_finish;
+mod error_policy_send;
+pub(crate) mod vision_compat;
+pub(crate) mod web_tools;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,10 +101,12 @@ use axum::http::HeaderMap;
 use crate::server::core::account_store::AccountStore;
 use crate::server::core::auth::AuthService;
 use crate::server::core::proxies::ResolvedProxy;
+use crate::server::core::protocol::LINE_TOO_LONG_MESSAGE;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
 use self::connections::{ConnectionGuard, Connections};
+use self::rate_limiter::AccountRateLimiter;
 use self::sse::{FramePolicy, ReasoningCoalescer};
 
 #[cfg(test)]
@@ -98,10 +117,9 @@ const INFLIGHT_WAIT_MS: u64 = 45_000;
 
 /// 选路循环的最大轮数（防病态数据下的无限回环）。
 ///
-/// Node 版靠 `pickNextAccount` 返回 null 收尾 —— 每次轮换都会往 triedIds 里
-/// 加一个账号，而账号上限是 20，所以必然收敛。这里额外加一个轮数上限兜底：
-/// 万一账号数据被手工改出「同一个 id 出现两次」之类的怪状，宁可报错也不要空转。
-pub(super) const MAX_ROUTE_ATTEMPTS: usize = 32;
+/// 与 `config::error_policy::MAX_SWITCHES`（100）对齐，让高账号数部署在配置到
+/// 100 时不会在转发层被提前截断。
+pub(super) const MAX_ROUTE_ATTEMPTS: usize = 100;
 
 /// 在途请求的完成信号（去重队列用）。
 ///
@@ -181,6 +199,8 @@ pub struct UpstreamService {
     in_flight: Arc<Mutex<HashMap<String, Arc<InFlight>>>>,
     /// 账号级活跃连接计数（账号页「连接数」列的数据源，见 `connections.rs`）
     connections: Connections,
+    /// 账号级每分钟请求速率限制器（纯内存 60 秒滑动窗口，见 `rate_limiter.rs`）
+    rate_limiter: AccountRateLimiter,
     /// 账号路由的运行期状态（轮转游标 / 粘性 / 退避 / 垫底 / 熔断，
     /// 见 `route_state.rs`）。转发选路读它的快照、请求收尾写它。
     /// 字段刻意保持**私有**：子孙模块（rotate / provider_loop）本就看得到，
@@ -260,6 +280,11 @@ pub struct ForwardRequest {
     pub proxy_override: Option<Option<ResolvedProxy>>,
 }
 
+pub(crate) fn plugin_session_id(headers: &HeaderMap, body: &Value) -> String {
+    route_state::RouteState::explicit_conversation_id(headers, body)
+        .filter(|value| value.len() <= 1024 && !value.contains('\0')).unwrap_or_default()
+}
+
 /// 转发结果：要么是可直接下发的流，要么是聚合好的 JSON
 pub enum ForwardOutcome {
     /// 流式：上游状态码 + SSE 帧流（已经过 reasoning 合并）
@@ -269,9 +294,12 @@ pub enum ForwardOutcome {
     },
     /// 非流式：聚合后的完整 JSON
     Completion { body: Value },
+    /// 已与客户端协议一致的原生响应，不再进入 Chat 转换链。
+    Native(native::NativeResponse),
 }
 
 /// 一次选路的结果（对应 Node 的 `{ accountId, account, proxy, proxyError }`）
+#[derive(Clone)]
 pub(super) struct RouteTarget {
     /// 本次要用的 provider id：全局队列里选出来的账号决定这一次发给哪家；
     /// 没有任何账号记录时是「候选集合里第一家」（回落到它的默认登录态）
@@ -310,8 +338,15 @@ impl UpstreamService {
             auth,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             connections: Connections::new(),
+            rate_limiter: AccountRateLimiter::new(),
             route: std::sync::Arc::new(route_state::RouteState::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_rate_limiter(mut self, rate_limiter: AccountRateLimiter) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     /// 路由运行期状态的**只读快照**（`api::routing` 的队列端点用）。
@@ -327,6 +362,31 @@ impl UpstreamService {
         std::collections::HashSet<String>,
     ) {
         let snapshot = self.route.snapshot("", now, 0);
+        (snapshot.sunk, snapshot.resting, snapshot.open)
+    }
+
+    /// 账号级熔断明细（账号 id → 到期时刻 / 连续失败次数），供账号列表和详情展示。
+    pub fn breaker_facts(&self, now: i64) -> HashMap<String, (i64, u32)> {
+        self.route.breaker_facts(now)
+    }
+
+    /// 手动测试成功时清除该账号的运行期熔断状态（不动限流与冷却）。
+    pub fn clear_breaker(&self, account_id: &str) {
+        self.route.breaker_clear(account_id);
+    }
+
+    pub fn route_queue_facts_for(
+        &self,
+        accounts: &[Value],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        now: i64,
+    ) -> (
+        HashMap<String, i64>,
+        HashMap<String, i64>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut snapshot = self.route.snapshot("", now, 0);
+        self.route.merge_scoped_sunk(accounts, keys, now, &mut snapshot.sunk);
         (snapshot.sunk, snapshot.resting, snapshot.open)
     }
 
@@ -346,6 +406,11 @@ impl UpstreamService {
         self.connections.clone()
     }
 
+    /// 账号级内存滑动窗口请求速率限制器句柄（供选路、队列展示与准入排队共用）。
+    pub fn rate_limiter(&self) -> AccountRateLimiter {
+        self.rate_limiter.clone()
+    }
+
     /// 转发一次对话请求。
     ///
     /// 去重语义（对照 Node 的 waitForInFlight / trackInFlight）：
@@ -356,22 +421,52 @@ impl UpstreamService {
     ///     一个卡住的前序请求被无限期挂住。
     ///   - **槽位一直占到大半个响应结束**（流式请求也一样，见 InFlightGuard）。
     pub async fn forward(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
-        self.forward_request(request, None, false).await
+        self.forward_request(request, None, false, false, None, false, None).await
+    }
+
+    pub async fn forward_native(&self, request: ForwardRequest, native: crate::server::core::protocol::native::NativeRequest) -> Result<ForwardOutcome, GatewayError> {
+        self.forward_request(request, None, false, false, None, false, Some(native)).await
     }
 
     pub async fn forward_assistant(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
-        self.forward_request(request, None, true).await
+        self.forward_request(request, None, false, false, None, true, None).await
     }
 
     pub async fn generate_images(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
-        self.forward_request(request, Some(crate::server::core::providers::images::ImageOperation::Generate), false).await
+        self.forward_request(request, Some(crate::server::core::providers::images::ImageOperation::Generate), false, false, None, false, None).await
     }
 
     pub async fn edit_images(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
-        self.forward_request(request, Some(crate::server::core::providers::images::ImageOperation::Edit), false).await
+        self.forward_request(request, Some(crate::server::core::providers::images::ImageOperation::Edit), false, false, None, false, None).await
     }
 
-    async fn forward_request(&self, request: ForwardRequest, images: Option<crate::server::core::providers::images::ImageOperation>, preserve_system_prompt: bool) -> Result<ForwardOutcome, GatewayError> {
+    pub async fn create_embeddings(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
+        self.forward_request(request, None, true, false, None, false, None).await
+    }
+
+    pub async fn create_rerank(&self, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
+        self.forward_request(request, None, false, true, None, false, None).await
+    }
+
+    pub async fn create_decisions(
+        &self,
+        request: ForwardRequest,
+        protocol: crate::server::core::protocol::decisions::DecisionProtocol,
+    ) -> Result<ForwardOutcome, GatewayError> {
+        self.forward_request(request, None, false, false, Some(protocol), false, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_request(
+        &self,
+        mut request: ForwardRequest,
+        images: Option<crate::server::core::providers::images::ImageOperation>,
+        embeddings: bool,
+        rerank: bool,
+        decision: Option<crate::server::core::protocol::decisions::DecisionProtocol>,
+        preserve_system_prompt: bool,
+        native: Option<crate::server::core::protocol::native::NativeRequest>,
+    ) -> Result<ForwardOutcome, GatewayError> {
         if let Some(rule) = super::update::required_update() {
             return Err(GatewayError::with_status(426, rule["message"].as_str().unwrap_or("当前版本需要强制更新")).with_code("update_required"));
         }
@@ -396,14 +491,23 @@ impl UpstreamService {
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
             return Err(cancellation::cancelled_error());
         }
+        let non_chat = images.is_some() || embeddings || rerank || decision.is_some();
+        let resumed_vision = if !non_chat { vision_compat::resume(&mut request)? } else { None };
         let route_model = request.body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
         let route_store = self.store.clone();
         let route_body = request.body.clone();
         let route_scope = request.allowed_providers.clone();
         let ignore_route = request.ignore_model_gate;
-        let routing = crate::server::core::blocking::run(move || {
-            route_context::RequestRouting::capture_request(&route_model, &route_store, &route_body, route_scope.as_ref(), ignore_route)
-        }).await??;
+        let vision = if resumed_vision.is_none() && !non_chat && !request.ignore_model_gate {
+            vision_compat::RequestVision::capture(&request.body)?
+        } else { None };
+        let route_vision = vision.clone();
+        let routing = if let Some(resumed) = &resumed_vision { resumed.routing.clone() } else {
+            crate::server::core::blocking::run(move || {
+                route_context::RequestRouting::capture_request_with_vision(&route_model, &route_store, &route_body, route_scope.as_ref(), ignore_route,
+                    route_vision.as_ref().map(|vision| &vision.settings))
+            }).await??
+        };
         let mut slot = self.begin_slot(&request.dedupe_key, cancel.as_ref()).await;
         // 账号级活跃连接计数：**本请求**的凭证，随选路改绑到实际使用的账号。
         // 建在这里（而不是选路处）是因为它必须活到响应体发完 —— 流式路径由
@@ -413,11 +517,21 @@ impl UpstreamService {
         // 对话统一向上游请求流式；Images 保留独立的请求形态。
         let mut upstream_body = request.body.clone();
         let compact_route = super::compact_routing::take_route(&mut upstream_body);
+        // 标题路由的痕迹同样在发送前摘掉；它与压缩互斥（一条请求最多命中一层）。
+        let title_route = super::title_routing::take_route(&mut upstream_body);
+        // 改写记录要进请求日志的 route 快照，回放页据此回答「这次到底改没改写」。
+        // 放在选路之前写：即使后面全失败，这条事实仍然成立。
+        if let Some(record) = compact_route.clone().or_else(|| title_route.clone()) {
+            let key = if compact_route.is_some() { "compactRoute" } else { "titleRoute" };
+            let mut decision = request.telemetry.route_decision().unwrap_or_else(|| json!({}));
+            if let Some(object) = decision.as_object_mut() { object.insert(key.into(), record); }
+            request.telemetry.set_route_decision(decision);
+        }
         if let Some(object) = upstream_body.as_object_mut() {
             object.remove("_wb_route_group_id");
             object.remove("_wb_route_continue");
         }
-        if images.is_none() {
+        if !non_chat {
             if let Some(object) = upstream_body.as_object_mut() {
                 object.insert("stream".to_string(), Value::Bool(true));
             }
@@ -428,12 +542,14 @@ impl UpstreamService {
         // —— 严格上游对之后每一条用户消息都返回 400，整条会话报废。修在这里
         // （转发入口、选路之前）而不是各家适配器里：所有家、所有协议、所有
         // 重试轮次看到的历史因此完全一致。规则见 `protocol::history`。
-        let history = crate::server::core::protocol::history::sanitize_history(&mut upstream_body);
-        if history.notable() {
-            logging::verbose(
-                "[Upstream]",
-                &format!("历史 sanitize：{}", history.describe()),
-            );
+        if !non_chat {
+            let history = crate::server::core::protocol::history::sanitize_history(&mut upstream_body);
+            if history.notable() {
+                logging::verbose(
+                    "[Upstream]",
+                    &format!("历史 sanitize：{}", history.describe()),
+                );
+            }
         }
         // 内容处理的两个开关**按请求取一次快照**：同一次请求里各 provider 的判定用同一
         // 份值（请求进行中改设置不会让语义漂移）。上面那两处改动（stream 归一、
@@ -445,8 +561,71 @@ impl UpstreamService {
         // 会让它悬空 —— 所以先取一份快照、再从它取两个读数值。
         let config = crate::server::config::current();
         let sanitize = config.sanitize_settings();
+        let privacy = config.privacy_settings();
+        if images.is_some() && privacy.settings.enabled {
+            return Err(GatewayError::bad_request(
+                "隐私脱敏已开启，图片生成与编辑接口不支持本地脱敏，未转发",
+            )
+            .with_code("privacy_unsupported_endpoint"));
+        }
+        if embeddings && privacy.settings.enabled {
+            return Err(GatewayError::bad_request(
+                "隐私脱敏已开启，嵌入（Embeddings）接口不支持本地脱敏，未转发",
+            )
+            .with_code("privacy_unsupported_endpoint"));
+        }
+        if rerank && privacy.settings.enabled {
+            return Err(GatewayError::bad_request(
+                "隐私脱敏已开启，重排（Rerank）接口不支持本地脱敏，未转发",
+            )
+            .with_code("privacy_unsupported_endpoint"));
+        }
+        if decision.is_some() && privacy.settings.enabled {
+            return Err(GatewayError::bad_request(
+                "隐私脱敏已开启，决策评估（Decisions / System One）接口不支持本地脱敏，未转发",
+            )
+            .with_code("privacy_unsupported_endpoint"));
+        }
+        if privacy.settings.enabled
+            && privacy.settings.ephemeral_placeholders
+            && native.as_ref().is_some_and(|n| {
+                n.protocol == crate::server::core::protocol::native::WireProtocol::Responses
+                    && crate::server::core::privacy::is_stateful_responses_request(&n.body)
+            })
+        {
+            return Err(GatewayError::bad_request(
+                "已开启「每次请求随机占位符」，不支持引用上游历史（previous_response_id / conversation）；请关闭该选项或发送完整上下文，未转发",
+            )
+            .with_code("privacy_stateful_responses"));
+        }
+        let privacy_vault = crate::server::core::privacy::RequestVault::for_ephemeral_mode(
+            privacy.settings.enabled && privacy.settings.ephemeral_placeholders,
+        );
+        let privacy_json_output = if let Some(native_req) = native.as_ref() {
+            crate::server::core::privacy::request_expects_json_output(
+                &native_req.body,
+                native_req.protocol,
+            )
+        } else {
+            crate::server::core::privacy::request_expects_json_output(
+                &upstream_body,
+                crate::server::core::protocol::native::WireProtocol::Chat,
+            )
+        };
         let developer_role_compat = config.developer_role_compat();
-        let prompt = config.prompt_plan();
+        let prompt_request = request.telemetry.prompt_request().unwrap_or_else(|| {
+            let snapshot = crate::server::config::client_identification::current();
+            let defaults = crate::server::core::client::ClientSettings::default();
+            let (_, evidence) = crate::server::core::client::identify(
+                crate::server::core::client::ClientEvidence::capture(&request.client_headers),
+                snapshot.settings.as_ref().unwrap_or(&defaults),
+            );
+            crate::server::core::prompt::rules::Request {
+                client: if evidence.client_id.is_empty() { "other".into() } else { evidence.client_id },
+                model: request.body.get("model").and_then(Value::as_str).unwrap_or("").into(),
+            }
+        });
+        let prompt = config.prompt_plan().with_request(&prompt_request);
         // 图片压缩设置是 `Copy`，拷一份随上下文带下去（不借用 config，省去生命周期约束）
         let image_compress = *config.image_compress_settings();
         // Key 的提供商白名单随请求带进转发上下文：它要活过整条转发链
@@ -462,13 +641,25 @@ impl UpstreamService {
         let proxy_override = request.proxy_override;
         let context = payload::ProviderContext {
             body: &upstream_body,
+            native: native.as_ref(),
             routing,
+            error_policy: config.error_policy_snapshot(),
+            parallel_policy: config.parallel_policy_snapshot(),
+            vision,
+            direct_provider: resumed_vision.as_ref().map(|resumed| resumed.provider.clone()),
+            direct_model: resumed_vision.as_ref().map(|resumed| resumed.model.clone()),
             compact_routed: compact_route.is_some(),
+            title_routed: title_route.is_some(),
             stream: request.stream,
             images,
+            embeddings,
+            rerank,
+            decision,
             client_headers: &request.client_headers,
             telemetry: &request.telemetry,
             sanitize,
+            privacy: privacy.clone(),
+            privacy_vault: privacy_vault.clone(),
             developer_role_compat,
             image_compress,
             prompt,
@@ -479,7 +670,30 @@ impl UpstreamService {
             ignore_model_gate: request.ignore_model_gate,
             proxy_override: proxy_override.as_ref(),
         };
-        provider_loop::forward_with_providers(self, context, &mut slot, &mut connections).await
+        let outcome = vision_compat::forward(self, context, &mut slot, &mut connections).await?;
+        let outcome = if let Some(resumed) = resumed_vision {
+            vision_compat::rewrite(outcome, &resumed.requested, self, request.telemetry.clone())
+        } else { outcome };
+        let outcome = if !non_chat {
+            usage_normalize::normalize_outcome(outcome, request.telemetry.clone())
+        } else {
+            outcome
+        };
+        let should_restore = !non_chat
+            && privacy.settings.enabled
+            && privacy.settings.reversible
+            && (request.telemetry.needs_privacy_restore()
+                || (!privacy_vault.is_ephemeral() && privacy_vault.stats() > 0));
+        Ok(if should_restore {
+            crate::server::core::privacy::unmask_outcome_with_options(
+                outcome,
+                request.telemetry.clone(),
+                privacy_vault,
+                privacy_json_output,
+            )
+        } else {
+            outcome
+        })
     }
 
     /// 等待同 body 的在途请求完成，然后占住槽位。
@@ -537,18 +751,28 @@ impl UpstreamService {
         if signal.is_done() {
             return;
         }
+        let wait_started = std::time::Instant::now();
         let wait = tokio::time::timeout(Duration::from_millis(INFLIGHT_WAIT_MS), notified);
         tokio::pin!(wait);
-        match cancel {
+        let timed_out = match cancel {
             // 排队期间被手动终止：立即醒来（返回后由 begin_slot 放弃占位、
             // 转发链在循环顶收尾）
             Some(token) => tokio::select! {
-                _ = &mut wait => {}
-                _ = token.cancelled() => {}
+                result = &mut wait => result.is_err(),
+                _ = token.cancelled() => false,
             },
-            None => {
-                let _ = wait.await;
-            }
+            None => wait.await.is_err(),
+        };
+        if timed_out {
+            logging::log_with_level(
+                "[Upstream]",
+                &format!(
+                    "⚠️ 相同请求去重排队已达 {}s 上限（等待 {}ms），停止等待并继续转发",
+                    INFLIGHT_WAIT_MS / 1000,
+                    wait_started.elapsed().as_millis(),
+                ),
+                "warn",
+            );
         }
     }
 }
@@ -591,7 +815,7 @@ pub struct ForwardStream {
     /// 转换后 poll_next 只拿得到文案）；`from_translated`（翻译协议）的转换层
     /// 同样上抛 io::Error。两个来源在 poll_next 里共用同一条「错误帧 + [DONE]」
     /// 收尾，描述口径也一致。
-    inner: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>>,
+    inner: Option<futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>>>,
     coalescer: ReasoningCoalescer,
     /// 上游已结束（不再 poll 上游，只把 pending 吐完）
     upstream_done: bool,
@@ -613,6 +837,8 @@ pub struct ForwardStream {
     /// **每个上游 chunk** 上，每次都加锁取一遍是纯浪费；而一条请求的采集器
     /// 在转发开始时就装好了，中途不会变。
     capture: Option<Arc<crate::server::core::debug_traffic::TrafficCapture>>,
+    /// 思考合并前的上游流式采样器：在 `ReasoningCoalescer` 攒帧前捕获真实到着节奏。
+    upstream_timing: Option<self::stream_timing::StreamTimingTracker>,
 }
 
 impl ForwardStream {
@@ -676,7 +902,7 @@ impl ForwardStream {
         // 连接不关闭、一直等在那里（详见 `cancellable` 的说明）。
         let inner = cancellation::cancellable(inner, telemetry.cancel_token());
         Self {
-            inner,
+            inner: Some(inner),
             coalescer: ReasoningCoalescer::with_telemetry(telemetry.clone())
                 .with_policy(policy),
             upstream_done: false,
@@ -686,7 +912,20 @@ impl ForwardStream {
             telemetry,
             // 原始字节已由翻译流采集，不能把生成的 chat 帧再次混入报文。
             capture: None,
+            upstream_timing: Some(self::stream_timing::StreamTimingTracker::new()),
         }
+    }
+
+    fn finish_upstream_timing(&mut self) {
+        if let Some(timing) = self.upstream_timing.take() {
+            self.telemetry.commit_upstream_stream_timing(timing.finish());
+        }
+    }
+}
+
+impl Drop for ForwardStream {
+    fn drop(&mut self) {
+        self.finish_upstream_timing();
     }
 }
 
@@ -705,10 +944,17 @@ impl Stream for ForwardStream {
             if self.upstream_done {
                 return std::task::Poll::Ready(None);
             }
-            match self.inner.poll_next_unpin(context) {
+            let next = match self.inner.as_mut() {
+                Some(inner) => inner.poll_next_unpin(context),
+                None => std::task::Poll::Ready(None),
+            };
+            match next {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
                 std::task::Poll::Ready(None) => {
+                    // 先释放真实来源并收口合并前计时，再排收尾帧；外层记账槽仍保留到响应流结束。
+                    drop(self.inner.take());
                     self.upstream_done = true;
+                    self.finish_upstream_timing();
                     for frame in self.coalescer.finish() {
                         self.pending.push_back(frame);
                     }
@@ -720,25 +966,46 @@ impl Stream for ForwardStream {
                     if let Some(capture) = &self.capture {
                         capture.push(&bytes);
                     }
+                    if let Some(timing) = &mut self.upstream_timing {
+                        let _ = timing.feed(&bytes);
+                    }
                     for frame in self.coalescer.push(&bytes[..]) {
                         self.pending.push_back(frame);
+                    }
+                    // 单行超过上限（见 `protocol::MAX_LINE_BYTES`）：合并器已丢弃滞留的
+                    // 半行，这条流不可能再完整。就地断流：丢掉上游（不再读它），换成
+                    // 一条只吐一个错误的流，下一轮就走下面传输中断那条收尾路径（已累积
+                    // 的思考 → 错误帧 → [DONE]）；同一行走非流式聚合器时的 502 同一结论。
+                    if self.coalescer.overflowed() {
+                        drop(self.inner.take());
+                        let failure: futures::stream::BoxStream<
+                            'static,
+                            Result<Bytes, std::io::Error>,
+                        > = Box::pin(futures::stream::iter([Err(std::io::Error::other(
+                            LINE_TOO_LONG_MESSAGE,
+                        ))]));
+                        self.inner = Some(failure);
                     }
                 }
                 std::task::Poll::Ready(Some(Err(error))) => {
                     // 上游流式传输中断：那是**正常路径**（客户端断开、上游主动结束），
                     // 不 panic。先把已累积的 reasoning 冲刷出去，再补上
                     // 「错误帧 + [DONE]」收尾（与 Node 一致）。
+                    drop(self.inner.take());
                     self.upstream_done = true;
+                    self.finish_upstream_timing();
                     for frame in self.coalescer.finish() {
                         self.pending.push_back(frame);
                     }
                     // 错误描述已在构造时折进 io::Error（见 inner 字段说明）
                     // 手动终止的旁路流给的就是原文（见 from_translated）；
                     // 空闲守卫给的也是自带前缀的原文（见 stall::IDLE_TIMEOUT_PREFIX）
-                    // —— 两者都不加「上游流式传输中断」前缀：那不是上游的不正常中断
+                    // —— 两者都不加「上游流式传输中断」前缀：那不是上游的不正常中断。
+                    // 单行超限的文案同样原样用（见上面 Ok 分支的说明）：它自己已经说完
                     let text = error.to_string();
                     let message = if text == cancellation::MANUAL_TERMINATED
                         || text.starts_with(stall::IDLE_TIMEOUT_PREFIX)
+                        || text == LINE_TOO_LONG_MESSAGE
                     {
                         text
                     } else {
@@ -858,4 +1125,96 @@ pub(super) fn format_reset_text(reset_at: f64) -> String {
     utc.with_timezone(&offset)
         .format("%Y/%m/%d %H:%M:%S")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 把一条转发流收干，返回下发给客户端的全部字节
+    async fn drain(mut stream: ForwardStream) -> String {
+        use futures::StreamExt;
+        let mut output = Vec::new();
+        while let Some(frame) = stream.next().await {
+            output.extend_from_slice(&frame.unwrap());
+        }
+        String::from_utf8(output).unwrap()
+    }
+
+    /// 上游发完一帧正常数据后吐出一行不带换行的超长数据，后面还有内容：
+    /// 单行超过上限时转发流必须就地断流 —— 已完整的帧照常下发，随后是
+    /// 「错误帧 + [DONE]」，超限之后的内容一个字节都不再下发。
+    #[tokio::test]
+    async fn forward_stream_closes_with_an_error_frame_at_the_line_buffer_limit() {
+        use crate::server::core::protocol::MAX_LINE_BYTES;
+        let upstream = futures::stream::iter(vec![
+            Ok::<_, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"before\"},\"finish_reason\":null}]}\n\n",
+            )),
+            Ok(Bytes::from(vec![b'a'; MAX_LINE_BYTES + 1])),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"after\"},\"finish_reason\":null}]}\n\n",
+            )),
+        ]);
+        let stream = ForwardStream::from_translated(
+            Box::pin(upstream),
+            None,
+            ConnectionGuard::new(Connections::new()),
+            Arc::new(usage::RequestTelemetry::new()),
+            FramePolicy::default(),
+        );
+        let output = drain(stream).await;
+        let error_at = output
+            .find("上游返回的单行数据过大，已中断")
+            .expect("单行超限后必须下发错误帧");
+        assert!(
+            output.find("before").expect("超限之前已完整的帧照常下发") < error_at,
+            "错误帧必须排在已下发的内容之后"
+        );
+        assert!(!output.contains("after"), "超限之后的内容不该再下发");
+        assert!(output.ends_with("data: [DONE]\n\n"), "错误帧之后以 [DONE] 收尾");
+    }
+
+    #[tokio::test]
+    async fn forward_stream_records_pre_coalesce_reasoning_timing_before_buffering() {
+        let telemetry = Arc::new(usage::RequestTelemetry::new());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        let producer = tokio::spawn(async move {
+            let _ = tx.send(Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think1 \"}}]}\n\n",
+            )));
+            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+            let _ = tx.send(Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think2\"}}]}\n\n",
+            )));
+            let _ = tx.send(Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n",
+            )));
+            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+        });
+        let upstream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let stream = ForwardStream::from_translated(
+            Box::pin(upstream),
+            None,
+            ConnectionGuard::new(Connections::new()),
+            telemetry.clone(),
+            FramePolicy::default(),
+        );
+        let output = drain(stream).await;
+        let _ = producer.await;
+        assert!(output.contains("think1 think2"), "合并输出应包含完整思考");
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.upstream_timing_rounds, 1);
+        let summary = snap.upstream_stream_timing.expect("应当记录合并前上游计时摘要");
+        let first = summary.first_reasoning_at.expect("应捕获首帧思考时刻");
+        let last = summary.last_reasoning_at.expect("应捕获末帧思考时刻");
+        assert!(
+            last.saturating_sub(first) >= 200,
+            "合并前思考跨度应保留真实间隔: {}ms",
+            last.saturating_sub(first)
+        );
+    }
 }

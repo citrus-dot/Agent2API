@@ -9,7 +9,7 @@
 //!   auth_http.rs         上游请求发送与解包、鉴权错误   （workbuddy-auth.mjs 的 api/unwrap）
 //!   auth.rs              会话、getStatus、鉴权头、刷新（workbuddy-auth.mjs 会话部分）
 //!   login.rs             无头登录与登录任务表          （auth.mjs 登录部分 + server.mjs 任务表）
-//!   clash.rs             Clash Verge 配置读取与快照缓存（workbuddy-proxy.mjs 的 Clash 部分）
+//!   clash.rs             EasyClash 配置读取与快照缓存
 //!   proxies.rs           账号级代理归一/解析/描述       （workbuddy-proxy.mjs 的代理部分）
 //!   egress.rs            出网点（按出口缓存 Client）+ 连通性（workbuddy-proxy.mjs 的 dispatch 部分）
 //!   billing/             积分 / 签到 / 运营活动         （workbuddy-billing.mjs）
@@ -61,7 +61,13 @@
 //! 约定：core 里的模块只做纯逻辑 + 文件读写 + 上游 HTTP，不认识 axum；
 //! api/ 里的 handler 负责把 HTTP 输入转成 core 调用、再把结果转成响应。
 
+pub(crate) mod panel_events;
 pub mod account_order;
+pub mod account_warmup;
+pub mod advertisements;
+pub mod docs;
+pub mod accounts_list;
+mod account_order_balance;
 pub mod account_store;
 // 本机 AI 客户端的接管注册表（「Agent」页）：客户端定义 + 配置读写
 pub mod agents;
@@ -75,6 +81,7 @@ pub mod assistant_images;
 pub mod auto_checkin;
 pub mod beijing;
 pub mod billing;
+pub mod branding;
 pub(crate) mod blocking;
 pub mod capability;
 pub mod checkin_history;
@@ -83,31 +90,45 @@ pub mod checkin_schedules;
 pub mod clash;
 pub mod client;
 pub(crate) mod compact_routing;
+// 客户端标题生成请求的识别与模型改写（配置在 `config::title_routes`）
+pub(crate) mod title_routing;
 // 云同步（设置页「数据 → 云同步」）：WebDAV / S3 兼容存储上的业务数据快照。
 // 范围、密钥封装与自动同步的触发口径见该模块头
 pub mod cloud_sync;
 pub mod credential_maintenance;
+pub mod credit_snapshots;
+pub mod daily_credit_burn;
 pub mod crypto;
 pub mod custom_providers;
 pub mod debug_traffic;
 pub mod degrade;
 pub mod egress;
 pub mod endpoints;
+pub mod fingerprint;
 pub mod growth_scheduler;
 pub mod import_ccswitch;
+pub mod import_zcode_switch;
 pub mod key_scope;
+pub mod key_usage;
 pub mod legacy_api_key;
 pub mod limiter;
+pub mod local_direct;
 pub mod login;
+pub mod maintenance;
 pub mod model_meta;
+pub mod model_pricing;
 pub mod model_rules;
 pub mod models;
+pub mod notifications;
+pub mod panel_oauth;
 /// 提供商插件宿主：子进程监管 + RPC 客户端 + 包安装。
 ///
 /// 这是「提供商实现外置到用户安装的插件包」那条路在网关侧的入口，见模块头。
 /// 与 `providers` 的分工：`providers` 仍是网关对「一家上游」的抽象
 /// （`ProviderAdapter`），本模块提供它的远程实现 `RpcAdapter`。
 pub mod plugin_host;
+pub mod privacy;
+pub mod task_plugins;
 pub mod prompt;
 pub mod protocol;
 pub mod providers;
@@ -119,12 +140,14 @@ pub mod routing;
 pub(crate) mod routing_groups;
 pub mod routing_order;
 pub mod routing_scope;
+pub(crate) mod runtime_capacity;
 pub mod sanitize;
 pub mod scheduled_tasks;
 // 侧边栏布局（分组 / 顺序 / 显隐）的持久化：整份 JSON 存 kv 一个键。
 // 布局的合法形状由前端 `ui/sidebar-layout.js` 拥有，后端只当不透明文档，
 // 见该模块头
 pub mod sidebar_layout;
+pub mod stream_keepalive;
 // 工具服务（「工具服务」页）：网络搜索 / 视觉分析的上游配置、运行时编排与
 // 本机接入。三种对外协议（Skill / MCP / API）共享同一份上游配置，见该模块头
 pub mod tool_services;
@@ -136,5 +159,7 @@ pub mod task_state;
 pub(crate) mod trae_model_ids;
 pub mod update;
 pub mod upstream;
+pub mod upstream_versions;
+pub(crate) mod user_agent;
 pub mod usage_query;
 pub mod usage_records;

@@ -1,20 +1,42 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
 import { createRoot } from 'react-dom/client'
-import { Badge, Button, Progress , Card, CardHeader, CardContent } from '@ui'
+import { Button, SegmentedControl, type SegmentedControlOption } from '@ui'
 import {
   downloadAsset, errorMessage, handleExternalClick, isSelfUpdate, isServiceUpdate, isManualUpdate, manualUpdateReason, markdownHtml,
-  missingAssetReasonFor, safeExternal, shared, toast, openExternal, serviceUpdateTask,
+  missingAssetReasonFor, OFFICIAL_WEBSITE_URL, shared, toast, openExternal, serviceUpdateTask,
   type DownloadTask, type UpdateInfo,
 } from './update-shared'
 import { showUpdateModal } from './update-modal'
-import { startServiceUpdate, watchServiceUpdate, serviceTaskActive, type ServiceProgress } from './update-systemd'
+import {
+  confirmInstallIfActive,
+  formatInstallProgress,
+  openDownloadFolder,
+  readInstallPreflight,
+  subscribeInstallProgress,
+} from './update-install-flow'
+import { startServiceUpdate, watchServiceUpdate, serviceTaskActive, isObsoleteFailedServiceTask, type ServiceProgress } from './update-systemd'
 import { UpdateSettingsDialog } from './update-settings'
 import { QqGroupDialog } from './update-qq-group'
 import { SupportDialog } from './update-support-dialog'
+import { MobileDownloadDialog } from './update-mobile-download'
+import { FeedbackCard } from './settings-feedback-card'
+import { DesktopClientUpdateCard, useClientUpdateSnapshot } from './desktop-client-update-card'
+import { resolveAboutTab, setAboutTab, useAboutTab, type AboutTab } from './about-tab-state'
+import { displayName, target } from './desktop-connection'
 import { t } from '../i18n'
-import { HtmlContent } from '@ui'
-import { Empty } from '@ui'
+import { updatePageUrl } from '../../../ui-shared/updates'
+import {
+  AboutAuthorCard,
+  GlobeIcon,
+  SlidersIcon,
+  SmartphoneIcon,
+  UpdateCardView,
+  localPlatformTag,
+  type UpdateBadgeTone,
+  type UpdatePrimaryAction,
+  type UpdateProgressInfo,
+} from './update-card-view'
 
 
 
@@ -29,20 +51,12 @@ const POLL_MS = 1000
  */
 const RESTART_SECONDS = 8
 
-/** 探活重试次数与间隔：容器冷启动通常 1-3 秒，给到 10 秒足够 */
-const HEALTH_RETRIES = 10
+/** 探活重试次数与间隔：覆盖服务端 55 秒优雅停机上限与容器冷启动耗时 */
+const HEALTH_RETRIES = 60
 const HEALTH_INTERVAL_MS = 1000
 
 /** 徽章语义色记号（app.js 的 renderTopbarStatus 优先读 data-tone，见其 mirror 注释） */
-type BadgeTone = '' | 'ok' | 'warn' | 'bad'
-
-/** 记号 → 组件库 Badge 的 variant（与旧 .badge.ok / .warn / .bad 一一对应） */
-const BADGE_VARIANT: Record<BadgeTone, 'outline' | 'success' | 'warning' | 'destructive'> = {
-  '': 'outline',
-  ok: 'success',
-  warn: 'warning',
-  bad: 'destructive',
-}
+type BadgeTone = UpdateBadgeTone
 
 /** 下载 / 安装的界面阶段：决定那颗按钮的文案与显隐。
  *  `restarting` 只有容器内更新会走到（安装完成 → 服务重启 → 页面自动刷新）。 */
@@ -83,6 +97,10 @@ type Snapshot = {
   stateError: boolean
   /** 下载进度 0-100；旧实现只在 0 < percent < 100 时露出进度条 */
   percent: number
+  /** 下载进度面板展示的文件名与已下载字节摘要 */
+  downloadName: string
+  downloadDetail: string
+  preparing: boolean
   phase: DownloadPhase
   /** 已就绪的安装包路径（空串 = 没有）；非空时按钮变「安装并重启 / 打开安装包」 */
   readyPath: string
@@ -92,10 +110,8 @@ type Snapshot = {
   actionBusy: boolean
   /** 重启倒计时读数（仅 phase === 'restarting' 时有意义） */
   restartSeconds: number
-  /** 「GitHub 令牌填了没有」：面板头部那句常驻提示的读数。
-   *  `null` = 还没读到（不显示提示）；`false` = 没有可用令牌（显示黄色提示）。
-   *  只取 `filled` 这一位，令牌本体与来源（界面保存 / 环境变量）都由弹窗那边的徽章负责 */
-  tokenFilled: boolean | null
+  /** 最近一次桌面安装程序启动失败（用于展示「强制退出并安装 / 打开安装包目录」兜底按钮） */
+  installFailed: boolean
 }
 
 const INITIAL_SNAPSHOT: Snapshot = {
@@ -110,13 +126,15 @@ const INITIAL_SNAPSHOT: Snapshot = {
   stateText: t('点击「检查更新」查询最新发布版本。'),
   stateError: false,
   percent: 0,
+  downloadName: '',
+  downloadDetail: '',
+  preparing: false,
   phase: 'idle',
   readyPath: '',
   checking: false,
   actionBusy: false,
   restartSeconds: 0,
-  // 首屏不显示「未填写」（还没读到，不猜）：读到 false 才亮起那句提示
-  tokenFilled: null,
+  installFailed: false,
 }
 
 /* ─── 工具 ─────────────────────────────────── */
@@ -252,33 +270,6 @@ function publish(patch: Partial<Snapshot>): void {
   for (const listener of subscribers) listener()
 }
 
-/**
- * 读一次「GitHub 令牌填了没有」，喂给面板头部那句常驻提示。
- *
- * ── 判据为什么是 `filled` 这一位 ─────────────────────────────
- * 后端 `/api/update/token` 只报「有没有、来自哪」（令牌本体永不回显，见
- * core::update::token），头部提示与弹窗里那枚徽章读的是同一个字段，口径不会漂。
- * 这里要回答的是「检查限额还是匿名那 60 次/小时吗」：界面保存的令牌与环境变量
- * `GITHUB_TOKEN` 都算填了（两种都提额），只有两边都没有才亮这句话。
- * 密文解不开（密钥文件被删 / 拷库没拷密钥）且没有环境变量兜底时，后端给的
- * `filled` 同样是 false —— 这里也照样亮；**确切原因**（「重新粘贴保存一次即可
- * 自愈」）在弹窗那枚红徽章的悬停提示里，头部这句话不承载原因。
- *
- * ── 什么时候读 ──────────────────────────────────────────────
- * 挂载、每次进设置页（load）、以及「更新设置」弹窗关闭之后 —— 令牌只在那个弹窗里
- * 改（保存 / 清除），关窗这一下是唯一会改变该状态的时刻。读失败**保持原值**：
- * 这一位只为一句提示服务，不该因为一次读失败在头部闪出（或闪掉）一句话；
- * 检查更新自己那条路有各自的错误播报。
- */
-async function refreshTokenHint(): Promise<void> {
-  try {
-    const status = await shared().workbuddyDesktop?.getUpdateToken()
-    publish({ tokenFilled: status?.filled === true })
-  } catch {
-    /* 读不到保持原值（仍未读到就是不显示） */
-  }
-}
-
 /* ─── 模块级流程状态 ─────────────────────────── */
 
 /**
@@ -350,6 +341,8 @@ function acceptServiceProgress(progress: ServiceProgress): void {
 }
 
 function renderCheckResult(): void {
+  // 检查中的进度提示不能被启动或定时读取的旧缓存覆盖。
+  if (snapshot.checking) return
   const { info, checkedAt, checkError } = snapshot
   if (!info) {
     // 没有可保留的旧读数：只剩「这次为什么没查成」
@@ -361,6 +354,7 @@ function renderCheckResult(): void {
   }
   const serviceTask = serviceUpdateTask(info)
   if (serviceTask
+    && !isObsoleteFailedServiceTask(info, serviceTask)
     && (serviceTaskActive(serviceTask)
       || (serviceTask.phase === 'failed' && (!info.hasUpdate || serviceTask.version === info.latestVersion))
       || (!info.hasUpdate && serviceTask.version === info.currentVersion))) {
@@ -414,7 +408,7 @@ function renderCheckResult(): void {
     // 时按钮同样不出现，必须在这里把原因与「怎么办」交代掉 —— 否则用户对着
     // 「发现新版本」四个字无从下手，而发布页上其实有得下
     if (!downloadAsset(info)?.url) {
-      setState(t('发现新版本 {latest}（当前 {current}），但这一版没有提供本机安装包（{reason}）；可到 GitHub 发布页手动下载。{at}', {
+      setState(t('发现新版本 {latest}（当前 {current}），但这一版没有提供本机安装包（{reason}）；可到官网手动下载。{at}', {
         latest: String(info.latestVersion || ''),
         current: String(info.currentVersion || ''),
         reason: missingAssetReasonFor(info),
@@ -422,14 +416,10 @@ function renderCheckResult(): void {
       }))
       return
     }
-    setState(t('发现新版本 {latest}（当前 {current}）。{at}', {
-      latest: String(info.latestVersion || ''),
-      current: String(info.currentVersion || ''),
-      at,
-    }))
+    setState('')
   } else if (info.hasUpdate === false) {
     setBadge(t('已是最新'), 'ok')
-    setState(t('当前已是最新版本（{current}）。{at}', { current: String(info.currentVersion || ''), at }))
+    setState('')
   } else {
     // hasUpdate 为 null：版本号无法比较（本地是开发版或 tag 非语义化）
     setBadge(t('无法比较'), 'warn')
@@ -473,11 +463,9 @@ function applyStatus(info?: UpdateInfo | null): void {
     // 但「当前版本」可以取：这份缓存即使没成功检查过也带着后端自己的版本号，
     // 只用来填空 —— 壳的检查结果（运行时 package_info）比后端编译期版本更权威
     fillCurrentVersion(info)
-    // 从没成功过、但失败过：没有版本号与日志可留，只把原因标出来。
-    // 手上已有一次**更新**的手动失败（failedOnCheckedAt 非 -1）时不覆盖 ——
-    // 那条文案往往带着「还要等多少秒」，比后端记下的上一轮失败更有用
-    if (info?.lastError && failedOnCheckedAt === -1) {
-      publish({ checkError: describeBackendError(info.lastError) })
+    // 没有成功结果时，仍保留后端失败详情以显示实时恢复时间。
+    if (info?.lastError) {
+      publish({ info, checkError: describeBackendError(info.lastError) })
       if (snapshot.phase === 'idle') renderCheckResult()
     }
     return
@@ -553,23 +541,6 @@ function fillCurrentVersion(info: UpdateInfo | null | undefined): void {
   if (!snapshot.currentVersion) rememberCurrentVersion(info)
 }
 
-/**
- * 当前版本还空着时，单独去后端缓存问一次。
- *
- * 用在哪：检查失败之后。失败时 `checkUpdate` 抛的是错误，没有结果对象可读，
- * 而 `/api/update/status` 是本机读库（不打网络、不受限流影响），它的
- * `currentVersion` 来自后端编译期版本 —— 后端还没成功检查过时也有值。
- * 已经显示着版本号就不再问：那一格不会因为一次失败而变。
- */
-async function refreshCurrentVersion(): Promise<void> {
-  if (snapshot.currentVersion) return
-  try {
-    fillCurrentVersion(await shared().workbuddyDesktop?.getUpdateStatus())
-  } catch {
-    /* 后端未就绪：保持空（显示「—」），下次进设置页还会再读 */
-  }
-}
-
 /* ─── 下载 ───────────────────────────────────── */
 
 /**
@@ -585,20 +556,22 @@ function renderTask(task: DownloadTask | null | undefined): boolean {
     const percent = Math.max(0, Math.min(100, Number(task.percent) || 0))
     const mb = (Number(task.received) || 0) / 1024 / 1024
     const totalMb = (Number(task.total) || 0) / 1024 / 1024
-    publish({ phase: 'downloading', percent })
-    setBadge(t('下载中'), 'warn')
-    const text = task.selecting ? t('正在选择下载通道…') : t('正在下载 {name}：{percent}%（{received} / {total} MB）', {
-      name: task.filename || t('安装包'),
+    const preparing = Boolean(task.preparing)
+    publish({
+      phase: 'downloading',
       percent,
-      received: mb.toFixed(1),
-      total: totalMb.toFixed(1),
+      downloadName: task.filename || t('安装包'),
+      downloadDetail: preparing || totalMb <= 0 ? '' : `${percent}% · ${mb.toFixed(1)} / ${totalMb.toFixed(1)} MB`,
+      preparing,
+      installFailed: false,
     })
-    setState(task.source ? `${text} · ${t('当前下载通道：{source}', { source: task.source === '官方源' ? t('官方源') : task.source })}` : text)
+    setBadge(t('下载中'), 'warn')
+    setState(downloadHint(snapshot.info))
     return true
   }
 
   stopPolling()
-  publish({ percent: 0 })
+  publish({ percent: 0, downloadName: '', downloadDetail: '', preparing: false })
 
   if (task.error) {
     setBadge(t('下载失败'), 'bad')
@@ -618,8 +591,12 @@ function renderTask(task: DownloadTask | null | undefined): boolean {
   if (task.done && task.path) {
     const path = task.path
     const name = task.filename || path
+    if (path === autoInstalledPath && snapshot.installFailed) {
+      publish({ phase: 'ready', readyPath: path })
+      return true
+    }
     setBadge(t('可安装'), 'ok')
-    publish({ phase: 'ready', readyPath: path })
+    publish({ phase: 'ready', readyPath: path, installFailed: false })
     // 容器内更新：**不自动安装**。桌面端下完即装是因为「点下载的意图就是要更新」，
     // 代价是弹一次 UAC；容器这边安装会替换文件并重启服务（面板当场断连、页面要
     // 刷新），得让用户自己按下那一下，也好挑个没人用网关的时机。
@@ -632,17 +609,35 @@ function renderTask(task: DownloadTask | null | undefined): boolean {
     // 安装程序没起来），反复自动触发等于反复弹 UAC。
     if (path !== autoInstalledPath) {
       autoInstalledPath = path
-      // 下载完成后的自动动作按包型给提示（deb 交给系统安装器、dmg 挂载、
-      // AppImage / NSIS 直接启动）
       const kind = installerKindOf(snapshot.info)
-      setState(kind === 'dmg'
-        ? t('安装包已下载完成，正在挂载磁盘映像…')
-        : kind === 'deb'
-          ? t('安装包已下载完成，正在打开系统安装器…')
-          : kind === 'appimage'
-            ? t('安装包已下载完成，正在启动新的 AppImage…')
-            : t('安装包已下载完成，正在启动安装程序（需要管理员权限，会弹出 UAC 确认框）…'))
-      void install(path)
+      const closesBackend = kind === 'nsis' || kind === 'appimage'
+      void (async () => {
+        if (busy) return
+        busy = true
+        publish({ actionBusy: true })
+        try {
+          if (closesBackend) {
+            const preflight = await readInstallPreflight()
+            if (preflight && preflight.totalActive > 0 && !preflight.closing) {
+              setState(t('安装包已就绪，检测到当前有 {count} 个进行中的任务，请等待完成后再点击「安装并重启」。', {
+                count: preflight.totalActive,
+              }))
+              return
+            }
+          }
+          setState(kind === 'dmg'
+            ? t('安装包已下载完成，正在挂载磁盘映像…')
+            : kind === 'deb'
+              ? t('安装包已下载完成，正在打开系统安装器…')
+              : kind === 'appimage'
+                ? t('安装包已下载完成，正在启动新的 AppImage…')
+                : t('安装包已下载完成，正在启动安装程序（需要管理员权限，会弹出 UAC 确认框）…'))
+          await install(path, false, true)
+        } finally {
+          busy = false
+          publish({ actionBusy: false })
+        }
+      })()
     } else {
       setState(readyHint(snapshot.info, name))
     }
@@ -684,13 +679,33 @@ function startPolling(): void {
  * 与 Linux 的 deb 都不需要（也不该）退出 —— 所以这里不假设重启，按壳回传的取值决定
  * 提示语（否则 macOS / Linux 用户会等一个不会发生的退出）。
  */
-async function install(path: string): Promise<void> {
+async function install(path: string, force = false, skipConfirm = false): Promise<void> {
   const api = shared().workbuddyDesktop
   if (!api) return
+  const kind = installerKindOf(snapshot.info)
+  const closesBackend = kind === 'nsis' || kind === 'appimage'
+  if (!force && !skipConfirm && closesBackend) {
+    const preflight = await readInstallPreflight()
+    const ok = await confirmInstallIfActive(preflight, true)
+    if (!ok) return
+  }
+  publish({ installFailed: false })
+  const stopWatch = closesBackend
+    ? subscribeInstallProgress((ev) => {
+      const view = formatInstallProgress(ev)
+      setBadge(view.badge, view.isError ? 'bad' : 'warn')
+      setState(view.text, view.isError)
+    })
+    : () => {}
   try {
-    const result = await api.runInstaller(path, true)
+    if (closesBackend) {
+      setBadge(force ? t('保存中') : t('停止中'), 'warn')
+      setState(force
+        ? t('正在保存数据库并准备退出旧程序…')
+        : t('正在安全停止本地网关与插件…'))
+    }
+    const result = await api.runInstaller(path, true, force)
     const willRestart = result?.restart !== false
-    // 不重启时的说法按包型分：dmg 是拖进「应用程序」，deb 是系统安装器里装完即可
     const noRestartHint = installerKindOf(snapshot.info) === 'deb'
       ? t('已打开系统安装器，请在它弹出的窗口里完成安装。安装完成后重新打开本程序即可。')
       : t('安装包已挂载，请在弹出的窗口里把应用拖进「应用程序」完成安装。安装完成后重新打开本程序即可。')
@@ -698,10 +713,25 @@ async function install(path: string): Promise<void> {
       ? t('安装程序已启动，本程序将退出以便完成覆盖安装。安装程序需要管理员权限，会弹出 UAC 确认框，请选择「是」。')
       : noRestartHint)
   } catch (error) {
+    publish({ installFailed: true })
     setBadge(t('启动失败'), 'bad')
-    // UAC 被拒时壳侧返回的提示已经说明「可重新点击安装并重启」，这里原样透出，不额外
-    // 包装 —— 用户照着做就能重试成功（按钮仍在，见 phase === 'ready'）
     setState(t('启动安装程序失败：{error}', { error: errorMessage(error) }), true)
+  } finally {
+    stopWatch()
+  }
+}
+
+async function forceInstallReady(): Promise<void> {
+  if (busy) return
+  const path = getSnapshot().readyPath
+  if (!path) return
+  busy = true
+  publish({ actionBusy: true })
+  try {
+    await install(path, true, true)
+  } finally {
+    busy = false
+    publish({ actionBusy: false })
   }
 }
 
@@ -751,7 +781,7 @@ function beginRestartCountdown(version: string): void {
       : t('服务正在重启，页面会在恢复后自动刷新…（{seconds}s）', { seconds: Math.max(0, seconds) }))
     if (seconds <= 0) {
       window.clearInterval(timer)
-      void waitForServiceThenReload()
+      void waitForServiceThenReload(version)
       return
     }
     seconds -= 1
@@ -761,19 +791,30 @@ function beginRestartCountdown(version: string): void {
   tick()
 }
 
+function normalizeVersionTag(value: string | null | undefined): string {
+  return String(value || '').trim().replace(/^v/i, '')
+}
+
+function isRestartReady(probe: UpdateInfo | null | undefined, targetVersion: string): boolean {
+  if (!probe || probe.pendingRestart === true) return false
+  const expected = normalizeVersionTag(targetVersion)
+  const current = normalizeVersionTag(probe.currentVersion)
+  return !expected || !current || expected === current
+}
+
 /**
  * 探活后整页刷新。
  *
  * 用桥（`getUpdateStatus`）而不是裸 fetch /health：分端口部署（AGENT2API_PANEL_PORT）
  * 下面板与网关不在同一个端口，/health 只在网关那个端口上；桥走的是面板自己的
- * /api/*，两种部署都通。探不通也照样刷新 —— 服务已经重启，刷新本身就是用户想要的
- * 那一步，卡在加载上比停在旧页面更糟。
+ * /api/*，两种部署都通。必须确认返回已不再是旧进程的「待重启」态（且目标版本就位）
+ * 再刷新，避免优雅停机排空期间误刷新回旧页面；超时后恢复可交互状态并提示手动刷新。
  */
-async function waitForServiceThenReload(): Promise<void> {
+async function waitForServiceThenReload(version: string): Promise<void> {
   for (let attempt = 0; attempt < HEALTH_RETRIES; attempt += 1) {
     try {
       const probe = await shared().workbuddyDesktop?.getUpdateStatus()
-      if (probe) {
+      if (isRestartReady(probe, version)) {
         window.location.reload()
         return
       }
@@ -782,18 +823,20 @@ async function waitForServiceThenReload(): Promise<void> {
     }
     await new Promise<void>(resolve => { window.setTimeout(resolve, HEALTH_INTERVAL_MS) })
   }
-  window.location.reload()
+  publish({ phase: 'idle', restartSeconds: 0 })
+  setBadge(t('等待恢复'), 'warn')
+  setState(t('服务重启耗时较长，请稍后手动刷新页面确认新版本状态。'), true)
 }
 
 /* ─── 面板流程（对外契约的实现）────────────────── */
 
-/** 检查更新：用户主动发起的一次请求（受后端最短间隔与失败冷却约束） */
+/** 检查更新：重叠请求共用结果，限流由后端按线路处理。 */
 async function check(): Promise<UpdateInfo | null> {
-  if (busy) return null
+  if (busy || snapshot.phase === 'restarting') return null
   busy = true
   publish({ checking: true })
   setBadge(t('检查中'), 'warn')
-  setState(t('正在查询 GitHub 上的最新发布版本…'))
+  setState(t('正在查询最新发布版本…'))
   let result: UpdateInfo | null = null
   try {
     const api = shared().workbuddyDesktop
@@ -806,7 +849,6 @@ async function check(): Promise<UpdateInfo | null> {
     failedOnCheckedAt = -1
     rememberCurrentVersion(result)
     if (result?.sourceRepository) applySourceRepository(result.sourceRepository)
-    renderCheckResult()
   } catch (error) {
     result = null
     // 失败：**保留**上一次成功的结果（版本号 / 更新日志仍然有效，只是不新鲜），
@@ -817,13 +859,13 @@ async function check(): Promise<UpdateInfo | null> {
     // 情况下面板上没有可保留的旧读数，下次任何成功都能直接清掉提示
     failedOnCheckedAt = snapshot.checkedAt
     publish({ checkError: errorMessage(error) })
-    renderCheckResult()
     // 「当前版本」同样不跟着清空（它是本机事实）：已经显示着就留着；还没有值
     // （本次会话没成功检查过）时去本机缓存补一个 —— 冷却期里也不该连版本号都没有
-    void refreshCurrentVersion()
+    await syncFromCache()
   } finally {
     busy = false
     publish({ checking: false })
+    renderCheckResult()
   }
   // 左侧导航的提示：只有确实有新版本才亮，失败与「已是最新」都静默。
   // 失败（result 为 null）时**不转发** —— 那会把上一次成功检查点亮的「新」抹掉，
@@ -873,7 +915,7 @@ async function syncFromCache(): Promise<void> {
   // 面板上已有读数（旧的版本号 / 日志，或一条失败原因）就留着，别越读越空
   if (snapshot.info || snapshot.checkError) return
   setBadge(t('未检查'))
-  setState(t('点击「检查更新」查询 GitHub 上的最新发布版本。'))
+  setState(t('点击「检查更新」查询最新发布版本。'))
 }
 
 /**
@@ -888,7 +930,7 @@ async function downloadOrCancel(): Promise<void> {
   const current = getSnapshot()
   if (serviceTaskActive(serviceUpdateTask(current.info))) return
   if (isManualUpdate(current.info)) {
-    const url = downloadAsset(current.info)?.url || current.info?.pageUrl
+    const url = downloadAsset(current.info)?.url || updatePageUrl(current.info?.pageUrl)
     if (url) await openExternal(url)
     return
   }
@@ -962,7 +1004,14 @@ async function downloadOrCancel(): Promise<void> {
     // 新一轮下载：清掉上一轮的「已自动装过」记录 —— 同一个安装包重新下载后仍应在
     // 下载完成时自动安装
     autoInstalledPath = null
-    publish({ phase: 'downloading', readyPath: '', percent: 0 })
+    publish({
+      phase: 'downloading',
+      readyPath: '',
+      percent: 0,
+      downloadName: asset.name || t('安装包'),
+      downloadDetail: '',
+      preparing: true,
+    })
     setBadge(t('下载中'), 'warn')
     setState(downloadHint(current.info))
     startPolling()
@@ -979,10 +1028,6 @@ async function downloadOrCancel(): Promise<void> {
 async function load(): Promise<void> {
   // 日志与版本号同源：先按当前快照铺一次，切回来时不会白着一块等接口
   renderCheckResult()
-
-  // 头部那句「GitHub Token 未填写」的读数：本地接口、不打网络，每次进设置页都读一次
-  // （与下面的缓存读并发，谁先回来都不影响谁）
-  void refreshTokenHint()
 
   // 再读一次后端缓存那一份（定时任务按间隔写、手动检查也写同一个字段）：**每次进来都读**，
   // 不因为「本次会话已经有结果」就跳过 —— 后端刚查到的新版本、新的检查时刻要立刻反映到
@@ -1022,6 +1067,7 @@ async function load(): Promise<void> {
  * 把正在下的任务顶掉。
  */
 async function openAndDownload(checkedInfo?: UpdateInfo | null): Promise<void> {
+  setAboutTab('server')
   // 已应用、只差重启：没有可下的东西了 —— 交给面板那条「立即重启」分支，
   // 而不是再下一次包（后端会以 400 拒绝第二次安装）
   if (checkedInfo?.pendingRestart === true) {
@@ -1064,90 +1110,50 @@ async function openAndDownload(checkedInfo?: UpdateInfo | null): Promise<void> {
 /* ─── 第一块：设置页里的常驻面板 ─────────────── */
 
 /** 面板上那颗按钮的形态；null = 不渲染（显隐一律条件渲染，理由见文件头） */
-function downloadButton(snap: Snapshot): { label: string; disabled: boolean } | null {
-  if (serviceTaskActive(serviceUpdateTask(snap.info))) return { label: t('更新进行中'), disabled: true }
+function downloadButton(snap: Snapshot): { label: string; disabled: boolean; kind: UpdatePrimaryAction['kind'] } | null {
+  if (serviceTaskActive(serviceUpdateTask(snap.info))) return { label: t('更新进行中'), disabled: true, kind: 'primary' }
   if (snap.info?.hasUpdate && isManualUpdate(snap.info)) {
-    return { label: downloadAsset(snap.info)?.url ? t('下载服务端包') : t('查看发布页'), disabled: snap.actionBusy }
+    return {
+      label: downloadAsset(snap.info)?.url ? t('下载服务端包') : t('查看发布页'),
+      disabled: snap.actionBusy,
+      kind: 'manual',
+    }
   }
   if (snap.info?.hasUpdate && isServiceUpdate(snap.info) && downloadAsset(snap.info)?.url) {
-    return { label: t('一键更新'), disabled: snap.actionBusy }
+    return { label: t('一键更新'), disabled: snap.actionBusy, kind: 'primary' }
   }
   // 重启倒计时期间不给按钮：此刻点了也没有意义（页面马上就要刷新）
   if (snap.phase === 'restarting') return null
   // 已应用、只差重启：按钮换语义（点击 = 重启，见 downloadOrCancel 的首个分支）
   if (snap.info?.pendingRestart === true && snap.phase === 'idle') {
-    return { label: t('立即重启'), disabled: snap.actionBusy }
+    return { label: t('立即重启'), disabled: snap.actionBusy, kind: 'primary' }
   }
   // 有更新且真的有可下载资产时才给出按钮：桌面看 asset（安装器），
   // 容器看 serverAsset（服务端包）—— 该版本没挂对应资产时退回纯提示
   const actionable = snap.info?.hasUpdate === true && !!downloadAsset(snap.info)?.url
   if (!actionable && snap.phase !== 'downloading' && snap.phase !== 'ready') return null
-  const label = snap.phase === 'downloading'
-    ? t('取消下载')
-    : snap.phase === 'failed'
-      ? t('重试下载')
-      : snap.phase === 'ready'
-        ? installButtonText(snap.info)
-        : isSelfUpdate(snap.info) ? t('下载并更新') : t('下载并安装')
-  return { label, disabled: snap.actionBusy }
+  if (snap.phase === 'downloading') return { label: t('取消下载'), disabled: snap.actionBusy, kind: 'cancel' }
+  const label = snap.phase === 'failed'
+    ? t('重试下载')
+    : snap.phase === 'ready'
+      ? installButtonText(snap.info)
+      : isSelfUpdate(snap.info) ? t('下载并更新') : t('下载并安装')
+  return { label, disabled: snap.actionBusy, kind: 'primary' }
 }
 
-/** 更新日志（最新一版）：正文与「在 GitHub 查看」都在一张静态卡片里，不再折叠。 */
-function changelogCard(snap: Snapshot): React.ReactNode {
-  const info = snap.info
-  const notes = String(info?.notes || '').trim()
-  if (!notes) {
-    return (
-      <div className='update-log-hint'>
-        {info ? t('这个版本没有填写发布说明。') : t('点击「检查更新」后，这里会显示最新版本的更新说明。')}
-      </div>
-    )
-  }
-  const html = markdownHtml(notes)
-  const pageUrl = safeExternal(info?.pageUrl)
-  const published = formatDateTime(info?.publishedAt)
+function AboutTabLabel({ text, dot }: { text: string; dot?: boolean }) {
   return (
-    <div className='rel-note'>
-      {/* 卡头：版本号 + 预发布标记 + 「在 GitHub 查看完整说明」+ 日期。
-          链接放这里而不是正文末尾 —— 正文是限高滚动的（.rel-note-body 46vh），
-          日志一长，页脚那个入口就要滚到底才看得见，等于没有。卡头不参与滚动，
-          永远在第一屏。 */}
-      <div className='rel-note-head'>
-        <span className='rel-tag'>{String(info?.latestVersion || t('最新版本'))}</span>
-        {/* 旧的 .badge.tag.warn → Badge 的 tag 形态 + warning 语义色 */}
-        {info?.prerelease === true ? <Badge shape='tag' variant='warning'>{t('预发布')}</Badge> : null}
-        {pageUrl ? (
-          <a
-            className='rel-head-link'
-            href={pageUrl}
-            data-external={pageUrl}
-            target='_blank'
-            rel='noopener'
-            title={t('在浏览器中打开 GitHub 发布页')}
-          >
-            {t('在 GitHub 查看完整说明')}
-          </a>
-        ) : null}
-        {published ? <span className='rel-date'>{published}</span> : null}
-      </div>
-      <div className='rel-note-body'>
-        {/* 正文是 wbMarkdown 渲染出来的 HTML（保持调用，不重写）：只能走
-            dangerouslySetInnerHTML。外围标记仍由 React 渲染，版本号 / 日期 / 链接都是
-            文本节点，于是旧实现那几处 esc() 在这里天然不需要。 */}
-        {html ? <HtmlContent className='md-body' html={html} /> : (
-          <div className='md-body'>
-            <Empty className='md-body-empty'>{t('这个版本没有填写发布说明。')}</Empty>
-          </div>
-        )}
-      </div>
-    </div>
+    <span className='inline-flex items-center gap-1.5'>
+      <span>{text}</span>
+      {dot ? <span className='size-1.5 shrink-0 rounded-full bg-[var(--warn)]' aria-hidden='true' /> : null}
+    </span>
   )
 }
 
-/** 面板本体。root 建在 `.settings-pane[data-cat="about"]` 上，渲染出来的根元素就是原来
- *  那个 `.panel` —— 类名与骨架一一对应，只是控件换成了组件库 */
+/** 面板本体。root 建在 `.settings-pane[data-cat="about"]` 上 */
 function UpdatePanel() {
   const snap = React.useSyncExternalStore(subscribe, getSnapshot)
+  const clientSnap = useClientUpdateSnapshot()
   const button = downloadButton(snap)
   // 「更新设置」弹窗的开关：弹窗是本组件条件渲染的（Dialog 自带 Portal 挂 body），
   // 读数在弹窗自己那里现拉（见 update-settings.tsx 的说明），不进模块快照
@@ -1156,193 +1162,230 @@ function UpdatePanel() {
   // （弹窗经 Portal 挂 body，与面板同一棵 React 树即可）
   const [qqGroupOpen, setQqGroupOpen] = React.useState(false)
   const [supportOpen, setSupportOpen] = React.useState(false)
+  const [mobileDownloadOpen, setMobileDownloadOpen] = React.useState(false)
 
   // 面板常驻（root 随应用生命周期），正常不会卸载；万一将来被卸载（骨架变化 / 页面
   // 重载），把进度轮询收掉 —— 悬挂的定时器会一直按 1 秒打后端
   React.useEffect(() => () => { stopPolling() }, [])
-  // 头部那句「GitHub Token 未填写」的首次读数（之后由 load 与弹窗关闭刷新）
-  React.useEffect(() => { void refreshTokenHint() }, [])
 
-  // 作者主页与项目仓库都指向**源码仓库**：安装包放在借来的构建账号下，
-  // 那个账号的主页没有代码也没有 issue，不能拿来当「关于作者」的落点
-  const repo = snap.sourceRepository ? `https://github.com/${snap.sourceRepository}` : ''
-  const owner = snap.sourceRepository ? `https://github.com/${snap.sourceRepository.split('/')[0]}` : ''
   const selfUpdate = isSelfUpdate(snap.info)
-  const latestLabel = snap.info?.latestVersion
-    ? (snap.info.prerelease
-      ? t('{version}（预发布）', { version: snap.info.latestVersion })
-      : snap.info.latestVersion)
-    : '—'
-  const tag = String(snap.info?.latestVersion || '').trim()
-  const logMeta = tag
-    ? `${tag}${snap.checkedAt ? t(' · 检查于 {time}', { time: formatClock(snap.checkedAt) }) : ''}`
+  const latestVersion = String(snap.info?.latestVersion || '').trim() || '—'
+  const notesRaw = String(snap.info?.notes || '').trim()
+  const notesHtml = notesRaw ? markdownHtml(notesRaw) : ''
+  const pageUrl = updatePageUrl(snap.info?.pageUrl)
+  const published = formatDateTime(snap.info?.publishedAt)
+  const notesVersion = String(snap.info?.latestVersion || '').trim()
+  const checkedAtText = snap.checkedAt ? t('检查于 {time}', { time: formatClock(snap.checkedAt) }) : ''
+
+  const remote = target()
+  const remoteName = remote ? displayName(remote) : ''
+  const activeTab = resolveAboutTab(useAboutTab(), Boolean(remote))
+  const serviceTask = serviceUpdateTask(snap.info)
+  const serviceActive = serviceTaskActive(serviceTask)
+  const clientHasUpdate = Boolean(
+    remote && (clientSnap.info?.hasUpdate === true || clientSnap.phase === 'downloading' || clientSnap.phase === 'ready'),
+  )
+  const serverHasUpdate = snap.info?.hasUpdate === true
+    || snap.info?.pendingRestart === true
+    || snap.phase === 'downloading'
+    || snap.phase === 'ready'
+    || serviceActive
+
+  const tabOptions: readonly SegmentedControlOption<AboutTab>[] = remote
+    ? [
+        { value: 'client', label: <AboutTabLabel text={t('桌面客户端')} dot={clientHasUpdate} /> },
+        { value: 'server', label: <AboutTabLabel text={t('远端服务器')} dot={serverHasUpdate} /> },
+        { value: 'feedback', label: t('反馈与需求') },
+      ]
+    : [
+        { value: 'server', label: <AboutTabLabel text={t('软件更新')} dot={serverHasUpdate} /> },
+        { value: 'feedback', label: t('反馈与需求') },
+      ]
+
+  const tipText = snap.info?.updateCapability?.deployment === 'windows-service'
+    ? t('Windows 服务一键更新从官网获取并核验更新包，再由独立升级进程停止服务、备份替换并重新启动。账号与配置保留，确认新版运行后页面自动刷新。')
+    : snap.info?.updateCapability?.deployment === 'systemd'
+      ? t('systemd 一键更新从官网获取并核验更新包，再由受限升级程序备份替换、重启并确认版本。服务运行账号、账号数据与配置均保持不变。')
+      : isManualUpdate(snap.info) ? manualUpdateReason(snap.info) : selfUpdate
+        ? t('容器内更新从官网获取更新包，校验后替换程序与界面并重启服务。账号与配置保留；Compose 镜像标签不变，重建容器时仍使用镜像中的版本。')
+        : t('软件与插件仅通过 Agent2API 官网检查和下载，安装前校验更新包。出网代理在「更新设置」中配置；指定代理失效时不会自动改走直连。')
+
+  const isWarning = !snap.stateError && !serviceActive && snap.phase === 'idle' && Boolean(snap.stateText) && (
+    snap.info?.pendingRestart === true
+    || (snap.info?.hasUpdate === true && (isManualUpdate(snap.info) || !downloadAsset(snap.info)?.url))
+    || (Boolean(snap.info) && snap.info?.checked !== false && snap.info?.hasUpdate == null)
+  )
+
+  const progress: UpdateProgressInfo | null = (() => {
+    if (snap.phase === 'downloading') {
+      return {
+        label: snap.preparing
+          ? t('正在校验更新信息…')
+          : t('正在下载 {name}', { name: snap.downloadName || t('安装包') }),
+        detail: snap.downloadDetail,
+        percent: snap.percent,
+        spinning: snap.preparing || snap.percent === 0,
+      }
+    }
+    if (serviceActive) {
+      return {
+        label: snap.stateText || t('更新进行中'),
+        detail: serviceTask?.phase === 'downloading' && snap.percent > 0 ? `${snap.percent}%` : undefined,
+        percent: serviceTask?.phase === 'downloading' ? snap.percent : undefined,
+        spinning: true,
+      }
+    }
+    if (snap.phase === 'restarting') {
+      return {
+        label: snap.stateText,
+        spinning: true,
+      }
+    }
+    return null
+  })()
+
+  const settingsControl = (
+    <Button
+      id='btn-update-settings'
+      variant='outline'
+      size='sm'
+      title={t('更新设置')}
+      onClick={() => setSettingsOpen(true)}
+    >
+      <SlidersIcon />
+      {t('更新设置')}
+    </Button>
+  )
+
+  const fallbackActions = snap.installFailed && snap.readyPath && !selfUpdate && !remote ? (
+    <>
+      <Button
+        type='button'
+        size='sm'
+        variant='destructive'
+        disabled={snap.actionBusy}
+        onClick={() => void forceInstallReady()}
+      >
+        {t('强制退出并安装')}
+      </Button>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={snap.actionBusy}
+        onClick={() => void openDownloadFolder(snap.readyPath)}
+      >
+        {t('打开安装包目录')}
+      </Button>
+    </>
+  ) : null
+
+  const statusNote = !snap.stateError && !isWarning && !serviceActive && snap.phase !== 'restarting'
+    ? snap.stateText
     : ''
 
   return (
-    <Card render={<section />} className='panel' onClick={handleExternalClick}>
-      <CardHeader className='panel-head'>
-        <h2>{t('软件更新')}</h2>
-        <span
-          className='tip-q'
-          data-tip={snap.info?.updateCapability?.deployment === 'windows-service'
-            ? t('Windows 服务一键更新会核验官方更新包，再由独立升级进程停止服务、备份替换并重新启动。账号与配置保留，确认新版运行后页面自动刷新。')
-            : snap.info?.updateCapability?.deployment === 'systemd'
-            ? t('systemd 一键更新由受限升级程序完成：下载、核验官方校验值、备份替换、重启并确认版本。网关保持普通账号运行，账号与配置不变。')
-            : isManualUpdate(snap.info) ? manualUpdateReason(snap.info) : selfUpdate
-            ? t('容器内更新：更新包从 GitHub 发布页下载，校验 sha256 后由面板替换容器内的程序与界面文件，再重启服务（容器由 restart 策略拉起，页面会自动刷新）。更新的是容器里的文件，compose 里的镜像标签不变 —— 之后执行 docker compose pull && up -d 会使用镜像里的版本。检查更新与下载的出网线路、GitHub 令牌都在「更新设置」里。')
-            : t('更新包从 GitHub Release 获取。自动模式按实际请求选择可用通道，失败后换源；镜像安装包必须匹配官方校验值，取不到时仅使用原始源。加速源、代理和令牌在「更新设置」中配置，指定代理失效不会静默直连。')}
-        ></span>
-        {/* id 保留：app.js 的 renderTopbarStatus 按 id 镜像徽章文案与语义色（配色经
-            data-tone 传；设置页顶栏那枚镜像目前还不读它，保持一致没坏处） */}
-        <Badge id='update-badge' variant={BADGE_VARIANT[snap.badgeTone]} data-tone={snap.badgeTone}>
-          {snap.badgeText}
-        </Badge>
-        <div className='head-actions'>
-          {/* 「未填写 GitHub 令牌」的常驻提示（只在真的没有可用令牌时出现，黄色字体）：
-              匿名限额 60 次/小时、填了 5000，而「检查更新」按钮就在旁边 —— 提示放在这里
-              才有人看见；点开「更新设置」就能填，悬停补一句代价说明。
-              读数来自后端 filled 这一位（口径见 refreshTokenHint），读到与否都不影响
-              其它控件：null（还没读到）不显示，避免首屏闪一下 */}
-          {snap.tokenFilled === false ? (
-            <span
-              className='text-[12px] font-semibold text-warning'
-              title={t('填写后检查限额 60 → 5000 次/小时（创建令牌无需勾选任何权限）')}
-            >
-              {t('GitHub Token 未填写')}
-            </span>
-          ) : null}
-          {/* 「更新设置」：出网线路 + GitHub 令牌都在弹窗里（update-settings.tsx），
-              放「检查更新」左边 —— 先配好线路与令牌再检查，动线才顺 */}
+    <div className='flex flex-col gap-3.5'>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <SegmentedControl<AboutTab>
+          aria-label={t('关于与更新')}
+          value={activeTab}
+          onValueChange={setAboutTab}
+          options={tabOptions}
+        />
+        <div className='flex flex-wrap items-center gap-2'>
           <Button
-            id='btn-update-settings'
+            id='btn-update-mobile-download'
+            type='button'
+            size='sm'
             variant='outline'
-            title={t('更新设置')}
-            onClick={() => setSettingsOpen(true)}
+            title={t('下载 Android / iOS 手机端或扫码直达下载页')}
+            onClick={() => setMobileDownloadOpen(true)}
           >
-            {t('更新设置')}
+            <SmartphoneIcon />
+            {t('手机端下载')}
           </Button>
-          {/* 旧 class="primary" → variant="default"；无 class → variant="outline" */}
-          <Button id='btn-update-check' variant='outline' disabled={snap.checking || snap.phase === 'restarting'} onClick={() => void check()}>
-            {snap.checking ? t('检查中…') : t('检查更新')}
+          <Button
+            id='btn-update-website'
+            type='button'
+            size='sm'
+            variant='outline'
+            title={t('在浏览器中打开 Agent2API 官方网站')}
+            onClick={() => void openExternal(OFFICIAL_WEBSITE_URL)}
+          >
+            <GlobeIcon />
+            {t('访问官网')}
           </Button>
-          {button ? (
-            <Button
-              id='btn-update-download'
-              variant='default'
-              disabled={button.disabled}
-              onClick={() => void downloadOrCancel()}
-            >
-              {button.label}
-            </Button>
-          ) : null}
         </div>
-      </CardHeader>
-      <CardContent className='panel-body'>
-        {/* 当前版本 → 最新版本两个读数同一行，窗口放不下时靠 .update-version 的 wrap 换行 */}
-        <div className='update-version'>
-          <span className='version-pill'>
-            <span className='k'>{t('当前版本')}</span>
-            <span className='v' id='update-current'>{snap.currentVersion || '—'}</span>
-          </span>
-          <span className='version-arrow'>→</span>
-          <span className='version-pill new'>
-            <span className='k'>{t('最新版本')}</span>
-            <span className='v' id='update-latest'>{latestLabel}</span>
-          </span>
-        </div>
+      </div>
 
-        {/* 错误态用行内色（旧实现同样是 style.color）：.detail 是页面排版类，
-            没有语义色工具类可换 */}
-        <div className='detail' id='update-state' style={snap.stateError ? { color: 'var(--danger)' } : undefined}>
-          {snap.stateText}
-        </div>
+      {activeTab === 'client' && remote ? <DesktopClientUpdateCard /> : null}
 
-        {/* 进度条：旧实现只在 0 < percent < 100 时露出，这里同样条件渲染 */}
-        {(snap.phase === 'downloading' || serviceUpdateTask(snap.info)?.phase === 'downloading') && snap.percent > 0 && snap.percent < 100
-          ? <Progress value={snap.percent} />
-          : null}
+      {activeTab === 'server' ? (
+        <UpdateCardView
+          id='update-panel-card'
+          title={remote ? t('远端服务器') : t('软件更新')}
+          envTag={remoteName || localPlatformTag() || undefined}
+          tip={tipText}
+          badgeId='update-badge'
+          badgeText={snap.badgeText}
+          badgeTone={snap.badgeTone}
+          settingsControl={settingsControl}
+          checkButtonId='btn-update-check'
+          checking={snap.checking}
+          checkDisabled={snap.checking || snap.phase === 'restarting' || serviceActive}
+          onCheck={() => void check()}
+          primaryAction={button ? { id: 'btn-update-download', ...button, onClick: () => void downloadOrCancel() } : null}
+          currentVersionId='update-current'
+          latestVersionId='update-latest'
+          currentVersion={snap.currentVersion || '—'}
+          latestVersion={latestVersion}
+          hasUpdate={snap.info?.hasUpdate === true}
+          prerelease={snap.info?.prerelease === true}
+          betaEnabled={snap.info?.channels?.beta === true}
+          statusNote={statusNote}
+          checkedAtText={checkedAtText}
+          stateId='update-state'
+          errorText={snap.stateError ? snap.stateText : ''}
+          warningText={isWarning ? snap.stateText : ''}
+          fallbackActions={fallbackActions}
+          progress={progress}
+          notes={{
+            containerId: 'update-notes',
+            metaId: 'update-log-meta',
+            bodyId: 'update-log-body',
+            version: notesVersion,
+            publishedAt: published,
+            pageUrl,
+            html: notesHtml,
+            hasNotes: Boolean(notesRaw),
+            checked: Boolean(snap.info && snap.info.checked !== false),
+          }}
+          onClick={handleExternalClick}
+        />
+      ) : null}
 
-        <div className='update-author' id='update-author'>
-          <div className='update-author-text'>
-            <strong>{t('关于作者')}</strong>
-            {owner && repo ? (
-              <span>
-                {t('本工具由')}{' '}
-                <a id='update-author-link' href={owner} data-external={owner} target='_blank' rel='noopener'>
-                  {snap.sourceRepository.split('/')[0]}
-                </a>{' '}
-                {t('个人开发并开源维护，免费使用，也不会收集你的账号数据。如果它帮到了你，欢迎到项目仓库点个 Star 支持一下。')}
-              </span>
-            ) : (
-              <span>{t('Agent2API 一直在更新，是因为有人在背后持续投入。如果它帮到了你，欢迎请作者喝杯咖啡。')}</span>
-            )}
-          </div>
-          <div className='update-author-actions'>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              title={t('QQ 群 / Telegram 都在这里')}
-              onClick={() => setQqGroupOpen(true)}
-            >
-              {t('加入交流群')}
-            </Button>
-            {owner && repo ? (
-              <Button
-                id='btn-update-favorite'
-                type='button'
-                size='sm'
-                variant='outline'
-                data-external={repo}
-                title={t('在浏览器中打开项目仓库，点 Star 支持作者')}
-              >
-                {t('收藏项目')}
-              </Button>
-            ) : null}
-            <Button
-              id='btn-update-support'
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={() => setSupportOpen(true)}
-            >
-              <svg viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor' strokeWidth='1.8' strokeLinecap='round' strokeLinejoin='round' aria-hidden='true'>
-                <path d='M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z' />
-              </svg>
-              {t('支持作者')}
-            </Button>
-          </div>
-        </div>
+      {activeTab === 'feedback' ? <FeedbackCard /> : null}
 
-        {/* 更新日志：只展示最新一次发布的说明，数据来自「检查更新」的结果
-            （与上方「最新版本」同源） */}
-        <div className='update-log' id='update-notes'>
-          <div className='update-log-head'>
-            <span className='update-log-title'>{t('更新日志')}</span>
-            <span className='update-log-meta' id='update-log-meta'>{logMeta}</span>
-          </div>
-          <div className='update-log-body' id='update-log-body'>
-            {changelogCard(snap)}
-          </div>
-        </div>
-      </CardContent>
+      <AboutAuthorCard
+        sourceRepository={snap.sourceRepository}
+        onOpenQqGroup={() => setQqGroupOpen(true)}
+        onOpenSupport={() => setSupportOpen(true)}
+        onClick={handleExternalClick}
+      />
 
-      {/* 「更新设置」弹窗：条件渲染（Dialog 自带 Portal 挂 body，放在 section 里
-          只是声明位置，不影响视觉层级）；关闭即卸载，状态在弹窗内部自生自灭。
-          关窗时重读一次令牌状态：令牌只在这个弹窗里保存 / 清除，头部那句提示要跟着变 */}
       {settingsOpen ? (
         <UpdateSettingsDialog
           open
-          onClose={() => {
-            setSettingsOpen(false)
-            void refreshTokenHint()
-          }}
+          title={remoteName ? `${t('更新设置')} · ${remoteName}` : t('更新设置')}
+          onClose={() => setSettingsOpen(false)}
         />
       ) : null}
       {/* 「加入交流群」：QQ 群号（可复制）+ Telegram 外链 */}
       {qqGroupOpen ? <QqGroupDialog open onClose={() => setQqGroupOpen(false)} /> : null}
       {supportOpen ? <SupportDialog open onClose={() => setSupportOpen(false)} /> : null}
-    </Card>
+      {mobileDownloadOpen ? <MobileDownloadDialog open onClose={() => setMobileDownloadOpen(false)} /> : null}
+    </div>
   )
 }
 
@@ -1397,6 +1440,8 @@ declare global {
        *  若仍走 wbApp.updateUpdateBadge，需要在那边改成转发到这里，否则「取消后再弹
        *  一轮」会失效 */
       showUpdateModal(info?: UpdateInfo | null): void
+      /** 切换「关于与更新」内部分段视图 */
+      selectTab(tab: AboutTab): void
     }
   }
 }
@@ -1404,4 +1449,5 @@ declare global {
 window.wbUpdatePanel = {
   load, check, syncFromCache, openAndDownload, applyStatus,
   showUpdateModal: (info) => showUpdateModal(info, openAndDownload),
+  selectTab: setAboutTab,
 }

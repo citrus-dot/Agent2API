@@ -1,0 +1,175 @@
+.sponsor-card {
+  --sponsor-accent: var(--ui-primary);
+  --sponsor-tint: var(--ui-primary-soft);
+  --sponsor-line: var(--ui-border-strong);
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--sponsor-line);
+  background: linear-gradient(120deg, var(--sponsor-tint), var(--ui-surface) 72%);
+  box-shadow: none;
+}
+
+/* 方案 A：纯静态 1.5px 香槟金属渐变边框（padding-box + border-box 双层静态渐变）。
+   完全不创建 ::before/::after 巨型旋转层，无常驻动画、零闲置 GPU 重绘，
+   也避免在嵌套弹窗 backdrop-blur 遮罩下触发整窗逐帧重算。 */
+.sponsor-card--gold,
+.acct-add-dialog .add-provider-card.is-sponsored {
+  --sponsor-accent: #986719;
+  --sponsor-tint: rgba(214, 161, 62, 0.085);
+  --sponsor-tint-hover: rgba(214, 161, 62, 0.14);
+  --sponsor-line: rgba(206, 152, 46, 0.72);
+  --sponsor-fill-top: linear-gradient(120deg, var(--sponsor-tint), var(--ui-surface) 68%);
+  --sponsor-fill-top-hover: linear-gradient(120deg, var(--sponsor-tint-hover), var(--ui-surface) 74%);
+  --sponsor-fill-base: linear-gradient(var(--ui-surface), var(--ui-surface));
+  --sponsor-border-grad: linear-gradient(
+    135deg,
+    #f5d784 0%,
+    #c78f28 26%,
+    #faecba 50%,
+    #bc811e 76%,
+    #efd17c 100%
+  );
+  --sponsor-border-grad-hover: linear-gradient(
+    135deg,
+    #fae197 0%,
+    #d49b30 26%,
+    #fff3ca 50%,
+    #c98c24 76%,
+    #f6da8a 100%
+  );
+  --sponsor-shadow: 0 2px 12px rgba(195, 144, 36, 0.13), inset 0 1px 0 rgba(255, 249, 228, 0.78);
+  --sponsor-shadow-hover: 0 4px 16px rgba(195, 144, 36, 0.2), inset 0 1px 0 rgba(255, 250, 232, 0.9);
+  border: 1.5px solid transparent;
+  background: var(--sponsor-fill-top) padding-box, var(--sponsor-fill-base) padding-box, var(--sponsor-border-grad) border-box;
+  box-shadow: var(--sponsor-shadow);
+  transition: box-shadow 150ms ease, border-color 150ms ease;
+}
+
+.sponsor-card--gold:hover,
+.acct-add-dialog .add-provider-card.is-sponsored:hover {
+  border-color: transparent;
+  background: var(--sponsor-fill-top-hover) padding-box, var(--sponsor-fill-base) padding-box, var(--sponsor-border-grad-hover) border-box;
+  box-shadow: var(--sponsor-shadow-hover);
+}
+
+.sponsor-card--blue {
+  --sponsor-accent: #2568cf;
+  --sponsor-tint: #3478e514;
+  --sponsor-line: #3478e54d;
+}
+
+[data-theme='dark'] .sponsor-card--gold,
+[data-theme='dark'] .acct-add-dialog .add-provider-card.is-sponsored {
+  --sponsor-accent: #f1c86d;
+  --sponsor-tint: rgba(232, 191, 101, 0.105);
+  --sponsor-tint-hover: rgba(232, 191, 101, 0.165);
+  --sponsor-line: rgba(232, 191, 101, 0.52);
+  --sponsor-border-grad: linear-gradient(
+    135deg,
+    rgba(247, 220, 142, 0.86) 0%,
+    rgba(191, 136, 38, 0.64) 28%,
+    rgba(255, 239, 184, 0.92) 52%,
+    rgba(180, 125, 34, 0.62) 78%,
+    rgba(241, 206, 118, 0.82) 100%
+  );
+  --sponsor-border-grad-hover: linear-gradient(
+    135deg,
+    rgba(252, 229, 158, 0.95) 0%,
+    rgba(212, 156, 52, 0.78) 28%,
+    rgba(255, 245, 204, 0.98) 52%,
+    rgba(198, 142, 44, 0.74) 78%,
+    rgba(248, 217, 134, 0.92) 100%
+  );
+  --sponsor-shadow: 0 3px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 244, 204, 0.11);
+  --sponsor-shadow-hover: 0 5px 20px rgba(0, 0, 0, 0.36), 0 0 14px rgba(232, 191, 101, 0.14), inset 0 1px 0 rgba(255, 244, 204, 0.16);
+}
+[data-theme='dark'] .sponsor-card--blue { --sponsor-accent: #8eb8ff; }
+
+.sponsor-card .sponsor-card-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.sponsor-card-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.sponsor-card-logo { display: inline-flex; flex: none; align-items: center; height: 32px; }
+.sponsor-card-logo > img { width: 32px; height: 32px; object-fit: contain; border-radius: 8px; }
+.sponsor-card-logo > picture { display: inline-flex; align-items: center; }
+.sponsor-card-logo .sponsor-wordmark { width: auto; max-width: 100px; max-height: 28px; height: auto; object-fit: contain; border-radius: 0; }
+.sponsor-card-logo .sponsor-logo-dark { display: none; }
+[data-theme='dark'] .sponsor-card-logo .sponsor-logo-light { display: none; }
+[data-theme='dark'] .sponsor-card-logo .sponsor-logo-dark { display: block; }
+
+@media (prefers-color-scheme: dark) {
+  [data-theme='system'] .sponsor-card--gold,
+  [data-theme='system'] .acct-add-dialog .add-provider-card.is-sponsored {
+    --sponsor-accent: #f1c86d;
+    --sponsor-tint: rgba(232, 191, 101, 0.105);
+    --sponsor-tint-hover: rgba(232, 191, 101, 0.165);
+    --sponsor-line: rgba(232, 191, 101, 0.52);
+    --sponsor-border-grad: linear-gradient(
+      135deg,
+      rgba(247, 220, 142, 0.86) 0%,
+      rgba(191, 136, 38, 0.64) 28%,
+      rgba(255, 239, 184, 0.92) 52%,
+      rgba(180, 125, 34, 0.62) 78%,
+      rgba(241, 206, 118, 0.82) 100%
+    );
+    --sponsor-border-grad-hover: linear-gradient(
+      135deg,
+      rgba(252, 229, 158, 0.95) 0%,
+      rgba(212, 156, 52, 0.78) 28%,
+      rgba(255, 245, 204, 0.98) 52%,
+      rgba(198, 142, 44, 0.74) 78%,
+      rgba(248, 217, 134, 0.92) 100%
+    );
+    --sponsor-shadow: 0 3px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 244, 204, 0.11);
+    --sponsor-shadow-hover: 0 5px 20px rgba(0, 0, 0, 0.36), 0 0 14px rgba(232, 191, 101, 0.14), inset 0 1px 0 rgba(255, 244, 204, 0.16);
+  }
+  [data-theme='system'] .sponsor-card--blue { --sponsor-accent: #8eb8ff; }
+  [data-theme='system'] .sponsor-card-logo .sponsor-logo-light { display: none; }
+  [data-theme='system'] .sponsor-card-logo .sponsor-logo-dark { display: block; }
+}
+
+.sponsor-card-title { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.5; color: var(--ui-foreground); }
+.sponsor-card .sponsor-card-label { margin-left: auto; color: var(--sponsor-accent); border-color: var(--sponsor-line); font-size: 10px; }
+.sponsor-card-description { margin: 0; font-size: 12px; line-height: 1.7; color: var(--ui-text-2); }
+.sponsor-card-tags { display: flex; flex-wrap: wrap; gap: 5px 8px; }
+.sponsor-card-tags > span { padding: 2px 7px; border-radius: 5px; background: var(--sponsor-tint); color: var(--sponsor-accent); font-size: 10.5px; line-height: 1.6; }
+.sponsor-card-note { margin: 0; font-size: 11px; line-height: 1.65; color: var(--ui-muted-foreground); }
+.sponsor-card-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+.sponsor-card-link { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; color: var(--sponsor-accent); font-size: 12px; font-weight: 600; text-decoration: none; }
+.sponsor-card-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.sponsor-card-link:focus-visible { outline: 2px solid var(--sponsor-accent); outline-offset: 4px; border-radius: 3px; }
+.sponsor-card-actions > button { border-color: var(--sponsor-line); background: var(--sponsor-tint); color: var(--sponsor-accent); }
+.sponsor-card-actions > button:hover { background: color-mix(in srgb, var(--sponsor-accent) 15%, var(--ui-surface)); }
+
+.sponsor-provider-card { grid-column: 1 / -1; }
+.acct-add-form-dialog [data-slot='dialog-section'] > .sponsor-card { margin: 12px 0; }
+.sponsor-proxy-cards { display: flex; min-width: 0; flex-direction: column; gap: 10px; }
+.sponsor-proxy-cards--compact { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sponsor-proxy-cards--compact .sponsor-card-content { height: 100%; gap: 6px; padding: 10px 12px; }
+.sponsor-proxy-cards--compact .sponsor-card-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; }
+.sponsor-proxy-cards--compact .sponsor-card-logo { height: 20px; }
+.sponsor-proxy-cards--compact .sponsor-wordmark { width: auto; max-width: 88px; max-height: 18px; height: auto; }
+.sponsor-proxy-cards--compact .sponsor-card-title { grid-column: 1 / -1; grid-row: 2; font-size: 12px; }
+.sponsor-proxy-cards--compact .sponsor-card-label { grid-column: 2; grid-row: 1; justify-self: end; }
+.sponsor-proxy-cards--compact .sponsor-card-description { font-size: 11.5px; line-height: 1.6; }
+.sponsor-proxy-cards--compact .sponsor-card-actions { margin-top: auto; }
+.sponsor-proxy-cards--compact .sponsor-card-link { min-height: 24px; font-size: 11.5px; }
+
+@media (max-width: 560px) {
+  .sponsor-proxy-cards--compact { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (forced-colors: active) {
+  .sponsor-card,
+  .sponsor-card--gold,
+  .acct-add-dialog .add-provider-card.is-sponsored {
+    border-color: CanvasText;
+    background: Canvas;
+    box-shadow: none;
+  }
+  .sponsor-card-link { color: LinkText; }
+}

@@ -1,7 +1,7 @@
 //! 软件更新中「壳」这一侧要做的事。
 //!
 //! 检测新版本、下载安装包都放在后端（壳侧 reqwest 为省 TLS 依赖
-//! 关掉了默认特性，发不出 GitHub 的 HTTPS 请求）。这里只负责三件
+//! 关掉了默认特性，不在壳侧执行更新 HTTPS 请求）。这里只负责三件
 //! 壳才能做的事：
 //!   1. 报出当前应用版本（后端不知道自己被哪个壳打包，比较必须有此值）
 //!   2. 校验后端下载好的安装包路径确实落在受控目录内
@@ -300,4 +300,89 @@ fn launch_installer_elevated(path: &Path, silent: bool) -> Result<(), String> {
         );
     }
     Err(format!("启动安装包失败: ShellExecute 返回 {code}"))
+}
+
+/// 在系统文件管理器中打开受控的更新下载目录；若传入已校验的安装包路径，则直接高亮定位该文件。
+/// 绝不打开下载目录之外的任意路径，防止渲染层借此访问或触发其他文件。
+pub fn open_download_dir(selected: Option<&str>) -> Result<PathBuf, String> {
+    let dir = download_dir();
+    if !dir.is_dir() {
+        std::fs::create_dir_all(&dir).map_err(|error| format!("无法访问下载目录: {error}"))?;
+    }
+    let verified = selected
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| verify_installer(value).ok());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const SW_SHOWNORMAL: i32 = 1;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> *mut std::ffi::c_void;
+        }
+        let to_wide = |text: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(text)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let operation = to_wide("open");
+        let (file, parameters) = if let Some(target) = &verified {
+            (
+                to_wide("explorer.exe"),
+                to_wide(&format!("/select,\"{}\"", shell_path(target))),
+            )
+        } else {
+            (to_wide(&shell_path(&dir)), to_wide(""))
+        };
+        let code = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                parameters.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if code <= 32 {
+            return Err(format!("打开安装包目录失败: ShellExecute 返回 {code}"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        if let Some(target) = &verified {
+            command.arg("-R").arg(target);
+        } else {
+            command.arg(&dir);
+        }
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("打开安装包目录失败: {error}"))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("打开安装包目录失败: {error}"))?;
+    }
+
+    Ok(verified.unwrap_or(dir))
 }

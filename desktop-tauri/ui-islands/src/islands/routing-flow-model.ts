@@ -15,7 +15,7 @@ export const clientLabel = (client: string): string => {
   switch (client) {
     case '': return t('未识别客户端')
     case 'other': return t('其他客户端')
-    case 'assistant': return t('AI 助手')
+    case 'assistant': return t('模型对话')
     case 'assistant_images': return t('助手图片工具')
     case 'assistant_title': return t('助手标题总结')
     case 'model_test': return t('模型测试')
@@ -97,6 +97,6 @@ export function accountFlowState(workspace: RoutingWorkspace, account: AccountRe
   if (account.hasCredentials === false) return { state: 'no-credentials', label: t('无凭证'), reason: '', resetAt: 0 }
   if (!accountParticipation(workspace, account)) return { state: 'excluded', label: t('当前配置已排除'), reason: '', resetAt: 0 }
   const state = entry?.state || 'unready'
-  const label = state === 'usable' ? workspace.metrics.accountRunning?.[account.id] ? t('当前承载') : t('可用待命') : state === 'concurrency' ? t('并发已满') : state === 'limiter' ? t('限制器跳过') : state === 'cooldown' ? t('冷却中') : t('未就绪')
+  const label = state === 'usable' ? workspace.metrics.accountRunning?.[account.id] ? t('当前承载') : t('可用待命') : state === 'concurrency' ? t('并发已满') : state === 'rate-limit' ? t('速率已满') : state === 'limiter' ? t('限制器跳过') : state === 'cooldown' ? t('冷却中') : t('未就绪')
   return { state, label, reason: entry?.reason || '', resetAt: entry?.resetAt || 0 }
 }

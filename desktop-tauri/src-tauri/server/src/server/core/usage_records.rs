@@ -19,8 +19,8 @@
 //! ── 请求发出**之前**就记一笔尝试 ─────────────────────────────
 //! 心跳路径在发出查询前先 `mark_attempt`（与 `core::task_state` 的 claim 同一
 //! 硬约束）：「请求途中被杀」不会留下「没跑过」的状态，下一轮仍按间隔来，
-//! 不会因崩溃循环把上游打成高频。代价是「失败的那一次也占用了本轮排期」，
-//! 而这正是要的（失败不退避、照常按间隔重试的用户决策）。
+//! 不会因崩溃循环把上游打成高频。同一轮的额外重试不会写入失败结果，耗尽
+//! 重试次数后才记录本轮失败，下一轮照常按间隔安排。
 //!
 //! ── 双实例共用同一个库 ──────────────────────────────────────
 //! 桌面壳允许开发版与正式版并存。本模块没有跨进程占位（余额查询是只读的，
@@ -33,7 +33,7 @@
 //! 日志一律在闭包之外打。
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -41,6 +41,8 @@ use serde_json::Value;
 use crate::server::core::account_store::store_util::js_truthy;
 use crate::server::db::Db;
 use crate::server::logging;
+
+mod cache;
 
 /// 旧 kv 快照键（全局「定时查询积分」时代的存放处）。
 /// 保留在 `db::schema::RESERVED_KV_KEYS` 里：迁移中断（导入失败不删键）时，
@@ -74,6 +76,7 @@ pub struct UsageRecord {
     pub usage: Option<Value>,
     /// 最近一次失败的原因（成功行清空）。
     pub error: Option<String>,
+    pub diagnostics: Option<Value>,
     /// 失败的机器可识别标记（如「未配置查询凭证」）。
     pub code: Option<String>,
     /// 数值投影（成功时从 usage 提出；失败保留上次成功值；判不出为 NULL）。
@@ -82,6 +85,8 @@ pub struct UsageRecord {
     /// 最近一次成功 / 尝试的时刻（毫秒；0 = 从未）。
     pub last_success_at: i64,
     pub last_attempt_at: i64,
+    pub query_config: String,
+    pub query_request_id: String,
 }
 
 /// 一次查询的**结果**（成功带 usage，失败带 error；两者都不给 = 行为未定义，
@@ -90,6 +95,7 @@ pub struct UsageOutcome {
     pub usage: Option<Value>,
     pub error: Option<String>,
     pub code: Option<String>,
+    pub diagnostics: Option<Value>,
 }
 
 pub fn install(db: Option<Db>) {
@@ -106,30 +112,47 @@ fn database() -> Option<&'static Db> {
 
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
     let usage_text: Option<String> = row.get("usage")?;
+    let diagnostics_text: Option<String> = row.get("diagnostics")?;
+    let usage = usage_text.and_then(|text| serde_json::from_str(&text).ok());
+    let mut remaining = row.get::<_, Option<f64>>("remaining")?;
+    let mut unlimited = row.get::<_, i64>("unlimited").unwrap_or(0) != 0;
+    if remaining.is_none() && !unlimited {
+        if let Some(usage) = usage.as_ref() {
+            let (derived, derived_unlimited) = extract_remaining(usage);
+            remaining = derived;
+            unlimited = derived_unlimited;
+        }
+    }
     Ok(UsageRecord {
-        usage: usage_text.and_then(|text| serde_json::from_str(&text).ok()),
+        usage,
         error: row.get("error")?,
+        diagnostics: diagnostics_text.and_then(|text| serde_json::from_str(&text).ok()),
         code: row.get("code")?,
-        remaining: row.get::<_, Option<f64>>("remaining")?,
-        unlimited: row.get::<_, i64>("unlimited").unwrap_or(0) != 0,
+        remaining,
+        unlimited,
         last_success_at: row.get("last_success_at").unwrap_or(0),
         last_attempt_at: row.get("last_attempt_at").unwrap_or(0),
+        query_config: row.get("query_config").unwrap_or_default(),
+        query_request_id: row.get("query_request_id").unwrap_or_default(),
     })
 }
 
 const RECORD_COLUMNS: &str =
-    "usage, error, code, remaining, unlimited, last_success_at, last_attempt_at";
+    "usage, error, code, diagnostics, remaining, unlimited, last_success_at, last_attempt_at, query_config, query_request_id";
 
 /// 某账号的最近一条记录（没有 = 全缺省：从未查过）。
 pub fn load(account_id: &str) -> UsageRecord {
     let fallback = UsageRecord {
         usage: None,
         error: None,
+        diagnostics: None,
         code: None,
         remaining: None,
         unlimited: false,
         last_success_at: 0,
         last_attempt_at: 0,
+        query_config: String::new(),
+        query_request_id: String::new(),
     };
     let Some(db) = database() else { return fallback };
     db.with(|conn| {
@@ -164,6 +187,43 @@ pub fn load_all() -> HashMap<String, UsageRecord> {
         rows.filter_map(|item| item.ok()).collect::<HashMap<_, _>>()
     })
     .unwrap_or_default()
+}
+
+pub(crate) fn cached_snapshot() -> Arc<HashMap<String, UsageRecord>> {
+    cache::snapshot()
+}
+
+/// 余额记录表的单调修订号（库写入或切库/恢复时都会变化），供余额快照做条件跳过。
+pub(crate) fn revision() -> u64 {
+    let usage_rev = database().map(|db| db.usage_revision()).unwrap_or(0);
+    let db_gen = crate::server::db::query_cache_generation();
+    usage_rev ^ db_gen.rotate_left(32)
+}
+
+/// 投影给前端快照展示的精简余额对象：保留全部界面消费字段，剔除仅作调试留档的
+/// 巨型上游原始报文（`raw`、`subscriptionRaw` 以及非原始标量的 `status` 对象），
+/// 不修改数据库中的原始记录。
+pub(crate) fn compact_for_snapshot(usage: &Value) -> Value {
+    let Some(map) = usage.as_object() else {
+        return usage.clone();
+    };
+    let needs_strip = map.contains_key("raw")
+        || map.contains_key("subscriptionRaw")
+        || map.get("status").is_some_and(|v| v.is_object() || v.is_array());
+    if !needs_strip {
+        return usage.clone();
+    }
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if k == "raw" || k == "subscriptionRaw" {
+            continue;
+        }
+        if k == "status" && (v.is_object() || v.is_array()) {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
 }
 
 /// 选路用的余额事实快照（内存查表，调用方克隆一份小 Map）。
@@ -255,12 +315,9 @@ pub fn mark_attempt(account_id: &str) {
 /// 写入一次查询的结果（成功覆写数值，失败只写原因 —— 见模块头的取舍）。
 /// 内存事实表同步更新：成功且有数字 → 刷新；成功但判不出（unlimited / 形状不认）
 /// → 摘除（不能让一个过期的旧数字把账号永久挡在选路之外）。
-pub fn write_result(account_id: &str, outcome: &UsageOutcome) {
-    if let Some(usage) = &outcome.usage {
-        crate::server::core::limiter::sources::note(account_id, usage);
-    }
+pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str, request_id: &str) -> bool {
     let now = logging::now_ms();
-    let Some(db) = database() else { return };
+    let Some(db) = database() else { return false };
     // 闭包返回 `(是否成功, 成功时提出的数字)`：失败分支只写原因、保留旧数值
     // （SQL 里就不碰 usage / remaining / last_success 三列），事实表按它更新。
     // `with_mut` 本身再包一层 Option（锁中毒 = None），match 前先 flatten。
@@ -272,34 +329,41 @@ pub fn write_result(account_id: &str, outcome: &UsageOutcome) {
                 conn.execute(
                     "INSERT INTO account_usage_records
                        (account_id, usage, error, code, remaining, unlimited,
-                        last_success_at, last_attempt_at, updated_at)
-                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?5, ?5)
+                        last_success_at, last_attempt_at, updated_at, query_config, query_request_id)
+                     VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?5, ?5, ?6, ?7)
                      ON CONFLICT(account_id) DO UPDATE SET
                        usage = excluded.usage,
                        error = NULL,
                        code = NULL,
+                       diagnostics = NULL,
                        remaining = excluded.remaining,
                        unlimited = excluded.unlimited,
                        last_success_at = excluded.last_success_at,
                        last_attempt_at = excluded.last_attempt_at,
-                       updated_at = excluded.updated_at",
-                    params![account_id, usage_text, remaining, unlimited as i64, now],
+                       updated_at = excluded.updated_at,
+                       query_config = excluded.query_config,
+                       query_request_id = excluded.query_request_id",
+                    params![account_id, usage_text, remaining, unlimited as i64, now, query_config, request_id],
                 )
                 .ok()?;
                 Some((true, remaining))
             }
             None => {
-                let error = outcome.error.clone().unwrap_or_else(|| "查询失败".to_string());
+                let error = outcome.error.as_deref().unwrap_or("查询失败");
+                let diagnostics = outcome.diagnostics.as_ref().filter(|value| value.is_object())
+                    .and_then(|value| serde_json::to_string(value).ok());
                 conn.execute(
                     "INSERT INTO account_usage_records
-                       (account_id, error, code, last_attempt_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?4)
+                       (account_id, error, code, last_attempt_at, updated_at, query_request_id, diagnostics)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
                      ON CONFLICT(account_id) DO UPDATE SET
                        error = excluded.error,
                        code = excluded.code,
                        last_attempt_at = excluded.last_attempt_at,
-                       updated_at = excluded.updated_at",
-                    params![account_id, error, outcome.code, now],
+                       updated_at = excluded.updated_at,
+                       query_request_id = excluded.query_request_id,
+                       diagnostics = excluded.diagnostics",
+                    params![account_id, error, outcome.code, now, request_id, diagnostics],
                 )
                 .ok()?;
                 Some((false, None))
@@ -309,7 +373,11 @@ pub fn write_result(account_id: &str, outcome: &UsageOutcome) {
     .flatten();
     if matches!(written, Some((true, _))) {
         if let Some(usage) = &outcome.usage {
-            crate::server::core::account_order::note_usage(account_id, usage);
+            crate::server::core::limiter::sources::note(account_id, usage, query_config);
+            crate::server::core::account_order::note_usage(account_id, usage, query_config);
+            // 积分快照（本地定制）：在 `with_mut` 闭包之外调用，内部自己取库锁，不重入。
+            crate::server::core::credit_snapshots::record(account_id, usage, now);
+            crate::server::core::daily_credit_burn::record(account_id, usage, now);
         }
     }
     match written {
@@ -340,6 +408,7 @@ pub fn write_result(account_id: &str, outcome: &UsageOutcome) {
         // 失败（或库不可用）→ 事实保持不动（上次成功的数字继续生效，见模块头）
         _ => {}
     }
+    written.is_some()
 }
 
 /// 清掉「账号已被删除」的孤儿行（心跳循环每轮顺手一次，一条 SQL）。
@@ -353,18 +422,81 @@ pub fn prune_orphans() {
         )
         .ok()
     });
+    crate::server::core::daily_credit_burn::prune_orphans();
 }
 
 // ─── 余额数字的提取口径（与余额列同源）─────────────────────
 
+fn is_percent_unit(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "%" | "percent" | "percentage"
+    )
+}
+
+fn finite_number(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+        })
+        .filter(|value| value.is_finite())
+}
+
+fn non_local_sources(fields: &serde_json::Map<String, Value>) -> Vec<&serde_json::Map<String, Value>> {
+    fields
+        .get("quotaSources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|source| {
+            source.get("localOnly").and_then(Value::as_bool) != Some(true)
+                && source.get("localEstimate").and_then(Value::as_bool) != Some(true)
+        })
+        .collect()
+}
+
+fn single_scalar_window<'a>(
+    fields: &'a serde_json::Map<String, Value>,
+    top_unit: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    let primary: Vec<&serde_json::Map<String, Value>> = fields
+        .get("windows")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|window| window.get("aside").and_then(Value::as_bool) != Some(true))
+        .collect();
+    if primary.len() != 1 {
+        return None;
+    }
+    let window = primary[0];
+    let unit = window.get("unit").and_then(Value::as_str).unwrap_or(top_unit);
+    let grouped = window
+        .get("group")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    let cycle = window
+        .get("window")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    let has_percent = finite_number(window.get("remainingPercent")).is_some();
+    let rolling = finite_number(window.get("resetsAt")).is_some_and(|at| at > 0.0);
+    if is_percent_unit(unit) || grouped || cycle || has_percent || rolling {
+        return None;
+    }
+    Some(window)
+}
+
 /// 归一化余额 JSON → `(剩余数字, unlimited)`。
 ///
-/// 口径与前端余额列逐字同源（`accounts-panels.tsx` 的 `usageSummary`）：
+/// 口径与前端共用规则（`ui-shared/usage-readings.ts` 的 `usageHeadlineAmountOf`）一致：
 ///   - workbuddy 既有形状认 `totalLeft` 键，`unlimited` 真值 = ∞（判不出数字）；
-///   - 归一化形状认 `available`；
-///   - 两者都判不出（字段缺失 / 非数字）→ `None`，选路按「无法判定」放行。
-/// 「按字段形状探测而不是按 provider 分派」的理由与前端同一句：provider 只
-/// 决定谁去查，不决定查回来长什么样。
+///   - 归一化形状认 `available`（显式为 `null` 时尊重插件声明，不强行兜底）；
+///   - 两者均缺省且非百分比单位时，从明确 `id="account"` 来源、唯一非本地非周期
+///     绝对值来源或唯一非分组非周期绝对值主窗口兜底提取，避免把多时间窗口或重叠分项误加。
 pub fn extract_remaining(usage: &Value) -> (Option<f64>, bool) {
     let Some(fields) = usage.as_object() else { return (None, false) };
     let unlimited = fields.get("unlimited").map(js_truthy).unwrap_or(false);
@@ -372,12 +504,102 @@ pub fn extract_remaining(usage: &Value) -> (Option<f64>, bool) {
         return (None, true);
     }
     if let Some(total_left) = fields.get("totalLeft") {
-        return (total_left.as_f64().filter(|value| value.is_finite()), false);
+        return (finite_number(Some(total_left)), false);
     }
     if let Some(available) = fields.get("available") {
-        return (available.as_f64().filter(|value| value.is_finite()), false);
+        return (finite_number(Some(available)), false);
+    }
+    let top_unit = fields.get("unit").and_then(Value::as_str).unwrap_or("");
+    if is_percent_unit(top_unit) {
+        return (None, false);
+    }
+    let sources = non_local_sources(fields);
+    if let Some(account) = sources
+        .iter()
+        .find(|source| source.get("id").and_then(Value::as_str) == Some("account"))
+    {
+        if account.get("unlimited").map(js_truthy).unwrap_or(false) {
+            return (None, true);
+        }
+        let unit = account.get("unit").and_then(Value::as_str).unwrap_or(top_unit);
+        if is_percent_unit(unit) {
+            return (None, false);
+        }
+        return (finite_number(account.get("remaining")), false);
+    }
+    if sources.len() == 1 {
+        let source = sources[0];
+        if source.get("unlimited").map(js_truthy).unwrap_or(false) {
+            return (None, true);
+        }
+        let unit = source.get("unit").and_then(Value::as_str).unwrap_or(top_unit);
+        let rolling = finite_number(source.get("resetsAt")).is_some_and(|at| at > 0.0);
+        if !is_percent_unit(unit) && !rolling {
+            return (finite_number(source.get("remaining")), false);
+        }
+        return (None, false);
+    }
+    if !sources.is_empty() {
+        return (None, false);
+    }
+    if let Some(window) = single_scalar_window(fields, top_unit) {
+        if window.get("unlimited").map(js_truthy).unwrap_or(false) {
+            return (None, true);
+        }
+        let remaining = finite_number(window.get("remaining"))
+            .or_else(|| finite_number(window.get("balance")));
+        return (remaining, false);
     }
     (None, false)
+}
+
+/// 提取余额主单位：顶层 `unit` > `account` / 兜底单来源 / 单主窗口单位 > `totalLeft` 默认「积分」。
+pub fn extract_unit(usage: &Value) -> String {
+    let Some(fields) = usage.as_object() else { return String::new() };
+    if let Some(unit) = fields
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|unit| !unit.is_empty())
+    {
+        return unit.to_string();
+    }
+    let sources = non_local_sources(fields);
+    if let Some(unit) = sources
+        .iter()
+        .find(|source| source.get("id").and_then(Value::as_str) == Some("account"))
+        .and_then(|source| source.get("unit").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|unit| !unit.is_empty())
+    {
+        return unit.to_string();
+    }
+    if !fields.contains_key("totalLeft") && !fields.contains_key("available") {
+        if sources.len() == 1 {
+            if let Some(unit) = sources[0]
+                .get("unit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|unit| !unit.is_empty())
+            {
+                return unit.to_string();
+            }
+        }
+        if sources.is_empty() {
+            if let Some(unit) = single_scalar_window(fields, "")
+                .and_then(|window| window.get("unit").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|unit| !unit.is_empty())
+            {
+                return unit.to_string();
+            }
+        }
+    }
+    if fields.contains_key("totalLeft") {
+        "积分".to_string()
+    } else {
+        String::new()
+    }
 }
 
 // ─── 账号上的查询配置读取（调度与选路共用的判定口径）─────────
@@ -390,15 +612,57 @@ pub const MAX_QUERY_INTERVAL_SECONDS: i64 = 86_400;
 
 /// 账号记录上**没有** `usageQuery` / `lowBalance` 配置时的缺省口径。
 ///
-/// 「缺省」必须与全局任务时代的行为对齐：那时「定时查询积分」默认开启
-/// （每 10 分钟），账号什么都不配也在查；因此每账号化的缺省同样是**开启**
-/// （间隔取 1 分钟 —— 用户升级反馈指定的值），而不是「未配置 = 不查」——
-/// 否则升级后所有人的余额列都会静默停更。
-///
-/// 余额不足的缺省处理按 provider 区分（见 [`default_low_balance_mode`]）：
-/// 大多数家沿用跳过（阈值 1）—— 全局任务时代没有这个概念，它是最温和的
-/// 兜底；唯独 Cline 免费池缺省**不处理**，原因见那边的文档。
-pub const DEFAULT_QUERY_INTERVAL_SECONDS: i64 = 60;
+/// 缺省开启自动查询，但默认间隔拉长至 10 分钟（600 秒）：既避免升级后静默停更，
+/// 也避免高频全量轮询触发上游风控；发生真实模型调用时由 `usage_query::schedule`
+/// 自动唤醒短冷却补查，空闲与同代理出口账号自动降频错峰。
+pub const DEFAULT_QUERY_INTERVAL_SECONDS: i64 = 600;
+pub const DEFAULT_QUERY_RETRIES: u64 = 3;
+pub const MAX_QUERY_RETRIES: u64 = 10;
+pub const DEFAULT_QUERY_TIMEOUT_SECONDS: u64 = 60;
+pub const MAX_QUERY_TIMEOUT_SECONDS: u64 = 180;
+pub const SCHEDULE_MODE_GLOBAL: &str = "global";
+pub const SCHEDULE_MODE_FIXED: &str = "fixed";
+
+/// 单账号的余额自动查询调度模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageScheduleMode {
+    /// 遵循全局智能调度策略（默认：活跃补查、空闲/禁用降频、同出口错峰）。
+    #[default]
+    Global,
+    /// 严格按账号设定的固定间隔执行，跳过全局补查、降频与同出口错峰。
+    Fixed,
+}
+
+impl UsageScheduleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => SCHEDULE_MODE_GLOBAL,
+            Self::Fixed => SCHEDULE_MODE_FIXED,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            SCHEDULE_MODE_GLOBAL => Some(Self::Global),
+            SCHEDULE_MODE_FIXED => Some(Self::Fixed),
+            _ => None,
+        }
+    }
+}
+
+pub fn query_schedule_mode_of(account: &Value) -> UsageScheduleMode {
+    account
+        .get("usageQuery")
+        .and_then(|config| config.get("scheduleMode"))
+        .and_then(Value::as_str)
+        .and_then(UsageScheduleMode::parse)
+        .unwrap_or(UsageScheduleMode::Global)
+}
+
+pub fn query_timeout_of(config: Option<&Value>) -> u64 {
+    config.and_then(|value| value.get("timeoutSeconds")).and_then(Value::as_u64)
+        .filter(|value| (15..=MAX_QUERY_TIMEOUT_SECONDS).contains(value)).unwrap_or(DEFAULT_QUERY_TIMEOUT_SECONDS)
+}
 pub const DEFAULT_LOW_BALANCE_THRESHOLD: f64 = 1.0;
 
 /// Cline 免费池的 provider id（从注册表推导，与 `account_store::CLINE_FREE_PROVIDER_ID`
@@ -458,7 +722,7 @@ pub fn default_low_balance(provider: &str) -> Value {
 
 /// 账号配置的自动查询间隔（秒）。
 ///
-/// 未配置 → 缺省开启（1 分钟）；显式 `{enabled:false}` → `None`（用户关的
+/// 未配置 → 缺省开启（10 分钟）；显式 `{enabled:false}` → `None`（用户关的
 /// 必须尊重）；开着但间隔缺失 / 越界（DB 里的手工脏值）→ 按缺省间隔跑，
 /// 不因为一个坏数字把整个账号的自动查询停掉。
 pub fn query_interval_of(account: &Value) -> Option<i64> {
@@ -476,6 +740,13 @@ pub fn query_interval_of(account: &Value) -> Option<i64> {
         }
         _ => Some(DEFAULT_QUERY_INTERVAL_SECONDS),
     }
+}
+
+pub fn query_retries_of(config: Option<&Value>) -> u64 {
+    config.and_then(|value| value.get("retries"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= MAX_QUERY_RETRIES)
+        .unwrap_or(DEFAULT_QUERY_RETRIES)
 }
 
 /// 「余额不足自动禁用」档的阈值。判定读**限制器的有效规则**（`core::limiter`）：
@@ -634,5 +905,6 @@ pub(crate) fn reload_facts() {
     if let Ok(mut slot) = facts_slot().lock() {
         *slot = facts;
     }
+    crate::server::core::daily_credit_burn::reload();
 }
 

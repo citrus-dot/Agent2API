@@ -39,6 +39,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::server::api;
+use crate::server::core::upstream::usage::scope_downstream_request_id_from_headers;
 use crate::server::errors;
 use crate::server::logging;
 use crate::server::ServerState;
@@ -68,7 +69,7 @@ const CORS_METHODS: &str = "GET, POST, PUT, PATCH, OPTIONS, DELETE";
 /// `require_api_key` 判；且 `Allow-Origin: *` 下浏览器不会替跨源请求带 cookie，
 /// 凭证只能显式放进请求头 —— 这正是手机端要的形态。
 const CORS_HEADERS: &str =
-    "Content-Type, Authorization, x-api-key, x-panel-token, x-panel-refresh, x-panel-auth-mode, x-agent2api-client, x-title, x-client-type, x-cerebras-3rd-party-integration";
+    "Content-Type, Authorization, x-api-key, x-goog-api-key, x-panel-token, x-panel-refresh, x-panel-auth-mode, x-agent2api-client, x-title, x-client-type, x-cerebras-3rd-party-integration";
 
 /// 组装完整路由（面板 + 网关**同端口**：默认形态与桌面壳）。
 ///
@@ -78,15 +79,26 @@ async fn retired_proxy_feature() -> Response {
     errors::management_error(410, crate::server::core::proxy_pool::RETIRED_HINT)
 }
 
-pub fn router(state: ServerState) -> Router {
-    panel_router(state.clone()).merge(gateway_router(state))
+async fn retired_provider_login() -> Response {
+    errors::management_error(410, "请从添加账号页面选择当前提供商声明的登录方式；旧版默认登录入口已停止支持。")
 }
 
-/// 管理面路由：管理界面（静态文件 fallback）+ `/api/*`。
+pub fn router(state: ServerState) -> Router {
+    // 单端口形态下 /health 由 `gateway_router` 统一登记，避免与 `panel_router`
+    // 合并时触发 axum 重复路径 panic；分端口形态下两者各挂一个监听，
+    // `panel_router` 自己带上 /health 供网页面板、远端桌面与手机端探活。
+    panel_router_inner(state.clone(), false).merge(gateway_router(state))
+}
+
+/// 管理面路由：管理界面（静态文件 fallback）+ `/api/*` + `/health`。
 ///
 /// 分端口形态下它单独监听 `AGENT2API_PANEL_PORT` —— 面板端口可以不暴露
 /// 公网（防火墙 / compose 不映射），管理面就整体留在内网。
 pub fn panel_router(state: ServerState) -> Router {
+    panel_router_inner(state, true)
+}
+
+fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
     // GET /api/session 原本在免鉴权组（「前端首屏在配置 Key 之前也要能读」，
     // 见 session.rs），后来挪进 protected：桌面壳的管理请求由壳自动带第一把
     // Key，不受影响；而 headless/公网形态下它暴露账号昵称、各家健康状态等
@@ -94,7 +106,7 @@ pub fn panel_router(state: ServerState) -> Router {
     //
     // `/api/endpoints`（逆向出的接口清单）随实现搬到提供商插件后已删除：
     // 网关手里不再有那张表，也就没有可展示的东西。
-    let public = Router::new()
+    let mut public = Router::new()
         // 面板登录：调用方此时没有任何凭证，必须挂 public —— 安全由
         // 失败锁定（同 IP 连续 5 次锁 5 分钟）与 bcrypt 校验成本承担
         // （见 api::panel 与 access 的模块头）。未配置管理员的部署
@@ -104,18 +116,26 @@ pub fn panel_router(state: ServerState) -> Router {
         // 凭证（setup / login），要么凭证本身就是它们的主张（refresh 带
         // refresh cookie、logout 撤自己的会话），挂 public 由端点自理。
         .route("/api/panel/status", get(api::panel::panel_status))
+        .route("/api/panel/branding", get(api::branding::get))
+        .route("/api/panel/branding/logo", get(api::branding::logo))
         .route("/api/panel/setup", post(api::panel::panel_setup))
         .route("/api/panel/refresh", post(api::panel::panel_refresh))
         .route("/api/panel/logout", post(api::panel::panel_logout))
         // ALTCHA 领题：与 status / setup 同为「认证边界」端点 —— 领题时
         // 用户还没有任何凭证（开关关闭时回 400，前端跳过校验）
         .route("/api/panel/captcha", get(api::panel::captcha_challenge))
+        .route("/api/panel/turnstile", get(super::panel_captcha::widget))
         // 会话传输探测（登录页连打两发）：同为 public —— 探测在登录之前，
         // 只种/读一枚 60 秒寿命的探针 cookie，不建立会话、不校验值
         // （见 api::panel::cookie_probe）
         // any 而不是 get：探针要与登录**同动词**（POST）—— 有的中转按方法
         // 区别对待 Set-Cookie，只测 GET 会误报「cookie 通道完好」
         .route("/api/panel/cookie-probe", any(api::panel::cookie_probe))
+        .route("/api/panel/oauth/start", get(api::panel_oauth::get_oauth_start))
+        .route("/api/panel/oauth/start-url", post(api::panel_oauth::post_oauth_start_url))
+        .route("/api/panel/oauth/poll", get(api::panel_oauth::get_oauth_poll))
+        .route("/api/panel/oauth/callback", get(api::panel_oauth::get_oauth_callback))
+        .route("/api/panel/oauth/exchange", post(api::panel_oauth::post_oauth_exchange))
         // CatPaw 网页登录的回调路由已随实现搬到插件：它的登录是**双通道**
         // （插件自己 bind 的 loopback 回调 + 上游 poll-token 兜底），回调落在
         // 插件进程的端口上，不再经过网关的 `/api/session/login/*`。
@@ -123,6 +143,8 @@ pub fn panel_router(state: ServerState) -> Router {
         // 浏览器把授权码以 GET 查询串带回当前面板。调用方是上游授权页，不能
         // 携带管理 API Key，因此由一次性任务 state 保护。参数形状不看 provider
         // —— 网关只转发查询串，解释权在插件。
+        .route("/api/session/login/wasm-callback", get(api::plugin_login::callback))
+        .route("/auth/callback-accio", get(api::plugin_login::callback))
         .route(
             "/api/session/login/remote-callback",
             get(api::session::login_remote_callback),
@@ -201,7 +223,11 @@ pub fn panel_router(state: ServerState) -> Router {
         // 挂在 `{pack}` 路由之前：`runtime` 不能被当成包 id（它不含 `/ui/`，
         // 两条路由实际不会冲突，但顺序上先声明更不容易在将来被误改）。
         // 不挂 protected 的理由与上面那条逐字相同。
-        .route("/plugins/runtime/{*rest}", get(api::plugin_theme::serve));
+        .route("/plugins/runtime/{*rest}", get(api::plugin_theme::serve))
+        // 仅按内容摘要提供已缓存图片；公开读取不触发下载，也不接受磁盘路径。
+        .route("/plugins/script-icons/{file}", get(api::plugin_icons::serve))
+        .route("/plugins/pack-icons/{file}", get(api::plugin_icons::serve_pack_icon))
+        .route("/plugins/collector-icons/{pack_id}", get(api::local_collectors::serve_icon));
 
     // 需鉴权：Node 版对这些路径都调用了 checkApiKey
     let protected = Router::new()
@@ -209,6 +235,7 @@ pub fn panel_router(state: ServerState) -> Router {
         // 昵称、各家健康状态、路由中的账号等部署信息（字段清单见 session.rs），
         // 桌面壳的请求由壳带第一把 Key（gateway::request_builder）不受影响。
         .route("/api/session", get(api::session::get_session))
+        .route("/api/panel/events", get(api::panel_events::events))
         .route(
             "/api/config",
             get(api::config_api::get_config)
@@ -236,6 +263,9 @@ pub fn panel_router(state: ServerState) -> Router {
         // 未知 /api/stats/* 子路径返回管理信封 404（照 logs_api::not_found 的做法，
         // 而不是全局兜底的 OpenAI 形状）—— 同一前缀下的 404 形状保持一致。
         .route("/api/stats/summary", get(api::stats_api::stats_summary))
+        // 积分报表（按账号 × 天的实测积分消耗，来自余额快照）。与 summary 同组同鉴权，
+        // 同样必须排在 `/api/stats/{*rest}` 通配之前
+        .route("/api/stats/credits", get(api::stats_api::stats_credits))
         .route(
             "/api/stats/requests",
             get(api::stats_api::stats_requests).delete(api::stats_api::clear_stats_requests),
@@ -246,6 +276,11 @@ pub fn panel_router(state: ServerState) -> Router {
         .route(
             "/api/stats/requests/filters",
             get(api::stats_api::stats_request_filters),
+        )
+        // 单条请求的完整详情（列表页走轻量列，点开详情或悬停标签时按需查完整大字段）。
+        .route(
+            "/api/stats/requests/detail",
+            get(api::stats_api::stats_request_detail),
         )
         // 单条请求的原始正文（预览对话详情弹窗的数据源）。同样要排在通配之前
         .route(
@@ -297,6 +332,11 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/timeouts",
             get(api::timeouts_api::get_timeouts).put(api::timeouts_api::put_timeouts),
         )
+        .route(
+            "/api/stream-keepalive",
+            get(api::stream_keepalive::get_stream_keepalive)
+                .put(api::stream_keepalive::put_stream_keepalive),
+        )
         // 排队等待（次数 / 单次秒数）：走排队制的上游（目前是 Qoder 免费模型）
         // 在模型繁忙时回报「建议 N 秒后再来」，转发层据此退避重发几次。
         // 与 /api/timeouts 同一模式：保存后对下一个请求立即生效。
@@ -311,6 +351,8 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/routing",
             get(api::routing_api::get_routing).put(api::routing_api::put_routing),
         )
+        .route("/api/routing/errors", get(api::routing_errors::get).put(api::routing_errors::put))
+        .route("/api/routing/parallel", get(api::routing_parallel::get).put(api::routing_parallel::put))
         .route("/api/routing/queue", get(api::routing_api::get_routing_queue))
         .route("/api/routing/workspace", get(api::routing_workspace::get_workspace))
         .route("/api/routing/groups", get(api::routing_groups::get_groups).put(api::routing_groups::put_group))
@@ -414,11 +456,26 @@ pub fn panel_router(state: ServerState) -> Router {
         // api::proxies 的模块头 —— 通配段会与 404 兜底互相干扰）。
         // 方法与形状见 api::agents 的模块头。
         .route("/api/agents", get(api::agents::list_agents))
+        .route("/api/agents/gateway-context", get(api::agents::gateway_context))
+        .route("/api/agents/models", get(api::agents::list_models))
         .route("/api/agents/profiles", post(api::agents::save_profiles))
         .route("/api/agents/apply", post(api::agents::apply_profile))
         .route("/api/agents/preview", post(api::agents::preview_profile))
         .route("/api/agents/restore", post(api::agents::restore_client))
         .route("/api/agents/import", post(api::agents::import_client))
+        .route(
+            "/api/agents/local-direct",
+            get(api::agents::get_local_direct).put(api::agents::update_local_direct),
+        )
+        .route("/api/agents/local-direct/sync", post(api::agents::sync_local_direct))
+        .route(
+            "/api/agents/local-direct/ingest",
+            post(api::agents::ingest_client_local_direct),
+        )
+        .route(
+            "/api/agents/local-direct/client-stats",
+            get(api::agents::client_local_direct_stats),
+        )
         .route("/api/agents/{id}/resources", get(api::agent_resources::get))
         .route("/api/agents/{id}/resources/preview", post(api::agent_resources::preview))
         .route("/api/agents/{id}/resources/apply", post(api::agent_resources::apply))
@@ -428,6 +485,28 @@ pub fn panel_router(state: ServerState) -> Router {
         // 见 `gateway_router` 的说明。
         .route("/api/tools/servers", get(api::tools::get_servers))
         .route("/api/tools/servers/{id}", axum::routing::patch(api::tools::patch_server))
+        .route("/api/tools/custom-mcps", post(api::tools_custom::create_mcp))
+        .route(
+            "/api/tools/custom-mcps/{id}",
+            get(api::tools_custom::get_mcp)
+                .put(api::tools_custom::update_mcp)
+                .delete(api::tools_custom::delete_mcp),
+        )
+        .route(
+            "/api/tools/custom-mcps/{id}/install-spec",
+            get(api::tools_custom::get_mcp_install_spec),
+        )
+        .route("/api/tools/custom-skills/inspect", post(api::tools_custom::inspect_skill))
+        .route("/api/tools/custom-skills", post(api::tools_custom::create_skill))
+        .route(
+            "/api/tools/custom-skills/{id}",
+            axum::routing::put(api::tools_custom::update_skill)
+                .delete(api::tools_custom::delete_skill),
+        )
+        .route(
+            "/api/tools/custom-skills/{id}/package",
+            get(api::tools_custom::get_skill_package),
+        )
         .route("/api/tools/providers", get(api::tools::get_providers))
         .route("/api/tools/api-keys", get(api::tools::list_api_keys))
         .route(
@@ -450,6 +529,11 @@ pub fn panel_router(state: ServerState) -> Router {
                 .delete(api::tools::delete_vision_config),
         )
         .route("/api/tools/vision/config/test", post(api::tools::test_vision))
+        .route("/api/tools/image-generation/config", get(api::tool_image_admin::config)
+            .put(api::tool_image_admin::save).delete(api::tool_image_admin::clear))
+        .route("/api/tools/image-generation/jobs", get(api::tool_image_admin::jobs))
+        .route("/api/tools/image-generation/jobs/{id}", axum::routing::delete(api::tool_image_admin::delete))
+        .route("/api/tools/image-generation/files/{id}", get(api::tool_image_admin::download))
         .route("/api/tools/install-targets", get(api::tools::install_targets))
         .route("/api/tools/install-info", get(api::tools::install_info))
         .route("/api/tools/install-skill", post(api::tools::install_skill))
@@ -457,6 +541,7 @@ pub fn panel_router(state: ServerState) -> Router {
         .route("/api/tools/uninstall-skill", post(api::tools::uninstall_skill))
         .route("/api/tools/uninstall-mcp", post(api::tools::uninstall_mcp))
         .route("/api/tools/mcp-bridge/vision.js", get(api::tools::vision_bridge_script))
+        .route("/api/tools/mcp-bridge/image-generation.cjs", get(api::tools::image_bridge_script))
         // ── 侧边栏布局（菜单的分组 / 顺序 / 显隐）──
         // 挂 protected：布局是用户配置，且写操作会改两端共用的那一份。
         // 桌面壳的管理请求由壳自动带 Key，网页端走面板会话，两端都不受影响。
@@ -465,12 +550,13 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/sidebar-layout",
             get(api::sidebar_layout::get_layout).put(api::sidebar_layout::put_layout),
         )
-        // ── 出网代理（Clash Verge 实时读取 + 出口连通性测试 + 代理池）──
+        // ── 出网代理（EasyClash 实时读取 + 出口连通性测试 + 代理池）──
         // /api/proxies 与 /api/proxies/pool* 之外（如 /api/proxies/zzz）不注册
         // → 落到全局 404 兜底，与 Node 版「前缀判定不通过 → 全局兜底」一致。
         // pool 各条都是固定路径（id 走 body / query，不用 {id} 段 ——
         // 理由见 api::proxies 的模块头），方法判定在 proxies_entry 里。
         .route("/api/proxies", any(api::accounts::proxies_entry))
+        .route("/api/proxies/system", any(api::accounts::proxies_entry))
         .route("/api/proxies/test", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/update", any(api::accounts::proxies_entry))
@@ -502,66 +588,30 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/checkin-keepalive",
             get(api::billing::get_keepalive).post(api::billing::save_keepalive),
         )
-        // WorkBuddy 国际版日活任务的手动粒度入口（保活 / 领取 / 保活+领取）
+        // WorkBuddy 国际版日活任务的手动粒度入口（保活 / 领取 / 保活+领取）及详情/解锁
         .route("/api/checkin-activity", post(api::billing::run_activity))
+        .route("/api/checkin-activity/status", get(api::billing::activity_status))
+        .route("/api/checkin-activity/reset", post(api::billing::reset_activity))
         // ── 会话与登录 ──
         // 只读动态登录元数据也必须走管理面鉴权；不是任意 admin.action 通道。
         .route("/api/session/login/methods", get(api::session::login_methods))
         .route("/api/session/login/start", post(api::session::login_start))
         .route("/api/session/login/wait", get(api::session::login_wait))
+        .route("/api/session/login/interaction", get(api::plugin_login::get).post(api::plugin_login::submit))
         .route("/api/session/login/cancel", post(api::session::login_cancel))
           // 网页登录的回调入口：壳侧登录窗口或远程网页面板把回调地址原样
           // POST 到这里（Tauri 不能像 Electron 那样在会话里注册协议处理器，
           // 见 api::session::login_callback 的说明）。与其他 login/* 一样在
           // protected 组 —— 它写账号库，必须过 API Key。
         .route("/api/session/login/callback", post(api::session::login_callback))
-        // AutoClaw 的手机号验证码登录（**不是**网页登录，见 api::session 模块头）：
-        // 上游没有授权码 / 回调这条路，登录就是「发码 → 用码换 token」两次请求，
-        // 因此不需要登录窗口与轮询。两条都挂 protected —— 它们都写账号库，
-        // 与上面 callback 同一判据。
-        .route(
-            "/api/session/login/sms/send",
-            post(api::session::login_sms_send),
-        )
-        .route(
-            "/api/session/login/sms/verify",
-            post(api::session::login_sms_verify),
-        )
-        // Loomy 的手机号验证码登录（同样两段、同样 protected：都写账号库）。
-        // 与上面那对分开挂是刻意的：两条链路的签名 / 站点 / 错误码完全不同，
-        // 合成一个端点会需要在 handler 里按 provider 分叉。
-        .route(
-            "/api/session/login/loomy/sms/send",
-            post(api::session::login_loomy_sms_send),
-        )
-        .route(
-            "/api/session/login/loomy/sms/verify",
-            post(api::session::login_loomy_sms_verify),
-        )
-        // Tabbit 国内站的手机号验证码登录（同样两段、同样 protected）。
-        // 国际站不支持短信登录，插件只开了国内站的 `login.sms-*` 动作。
-        .route(
-            "/api/session/login/tabbit/sms/send",
-            post(api::session::login_tabbit_sms_send),
-        )
-        .route(
-            "/api/session/login/tabbit/sms/verify",
-            post(api::session::login_tabbit_sms_verify),
-        )
-        // AutoClaw OAuth 网页登录（**国际版**的官方主方式）。两段都挂 protected
-        // —— 它们要带验证码参数去打上游、并往任务表里登记一次登录，与 sms/*
-        // 同级敏感。第三段（loopback 回调）**不再经过网关**：插件自己借 z.ai
-        // 登记的端口收下它，网关按 `pollIntervalMs` 问 `login.poll`
-        // （见插件 `autoclaw/web_login.rs`）。
-        .route(
-            "/api/session/login/oauth/captcha-config",
-            get(api::session::login_oauth_captcha_config)
-                .post(api::session::login_oauth_captcha_config),
-        )
-        .route(
-            "/api/session/login/oauth/start",
-            post(api::session::login_oauth_start),
-        )
+        .route("/api/session/login/sms/send", any(retired_provider_login))
+        .route("/api/session/login/sms/verify", any(retired_provider_login))
+        .route("/api/session/login/loomy/sms/send", any(retired_provider_login))
+        .route("/api/session/login/loomy/sms/verify", any(retired_provider_login))
+        .route("/api/session/login/tabbit/sms/send", any(retired_provider_login))
+        .route("/api/session/login/tabbit/sms/verify", any(retired_provider_login))
+        .route("/api/session/login/oauth/captcha-config", any(retired_provider_login))
+        .route("/api/session/login/oauth/start", any(retired_provider_login))
         .route("/api/session/refresh", post(api::session::session_refresh))
         .route("/api/session/logout", post(api::session::session_logout))
         .route("/auth/login", post(api::session::auth_login))
@@ -579,6 +629,7 @@ pub fn panel_router(state: ServerState) -> Router {
         // 模型管理（启停 / 隐藏 / 映射）与网关 Key 列表：都是写配置的管理接口，挂 protected
         .route("/api/models/manage", get(api::model_manage::get_manage))
         .route("/api/models/compact-routes", get(api::compact_routes::get_routes).put(api::compact_routes::put_routes))
+        .route("/api/models/title-routes", get(api::title_routes::get_routes).put(api::title_routes::put_routes))
         .route("/api/models/state", post(api::model_manage::set_state))
         .route("/api/models/mappings", post(api::model_manage::add_mapping))
         .route("/api/models/mappings/remove", post(api::model_manage::remove_mapping))
@@ -601,6 +652,12 @@ pub fn panel_router(state: ServerState) -> Router {
         // 结论失败也返回 2xx（上游的错误放在响应体的 status / error 里，
         // 理由见 api::model_test 模块头）
         .route("/api/models/test", post(api::model_test::run_model_test))
+        .route("/api/models/test/images/{id}", get(api::images::download))
+        // 模型行为指纹检测（模型测试弹窗「指纹检测」模式）：参考库状态/更新、探针生成与本地评分
+        .route("/api/models/fingerprint/status", get(api::model_fingerprint::get_status))
+        .route("/api/models/fingerprint/refresh", post(api::model_fingerprint::refresh_bank))
+        .route("/api/models/fingerprint/challenges", post(api::model_fingerprint::generate_challenges))
+        .route("/api/models/fingerprint/analyze", post(api::model_fingerprint::analyze))
         // ── AI 助手（侧边栏「AI 助手」页：对话 + 会话 + 页面内设置抽屉）──
         // 对话那条会**真打上游、消耗额度**（与 /v1/chat/completions、
         // /api/models/test 同一量级），设置那条写配置，三条一起挂 protected。
@@ -657,6 +714,11 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/import/cc-switch",
             get(api::import_sources::scan_cc_switch),
         )
+        .route(
+            "/api/import/zcode-switch",
+            get(api::zcode_switch_import::scan_zcode_switch)
+                .post(api::zcode_switch_import::import_zcode_switch),
+        )
         // 模型清单的两条（第二阶段）：整表保存 / 服务端代理拉取上游清单。
         // 挂 protected 的理由与上面的管理四条相同；fetch-models 还会真打上游
         // （一次 GET {baseUrl}/models），与 /api/models/refresh 同级敏感。
@@ -668,17 +730,86 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/custom-providers/fetch-models",
             post(api::custom_providers::fetch_custom_models),
         )
+        .route("/api/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
+        .route("/api/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
         .route("/api/model-access/models", get(api::model_access::models))
         .route("/api/model-access/keys", get(api::model_access::list_keys))
         .route("/api/keys", get(api::keys_api::list_keys).post(api::keys_api::create_key))
         .route("/api/keys/{id}", patch(api::keys_api::update_key).delete(api::keys_api::delete_key))
+        .route("/api/keys/{id}/reset-usage", post(api::keys_api::reset_key_usage))
         // ── 提供商插件包（一级菜单「提供商插件」）──
         // 各家 provider 的转发与账号实现都在用户安装的插件里。这些管理接口
         // **全部挂 protected**：装插件等于允许本机跑任意代码，与备份导入同级敏感。
         // 安装的 Bytes 提取器读取最终扩展：局部有限上限后写覆盖外层 32 MiB。
         .route("/api/plugins", get(api::plugins::list))
+        .route("/api/plugins/startup", get(api::plugins::startup))
+        .route("/api/plugins/tasks", get(api::plugin_tasks::list).patch(api::plugin_tasks::configure))
+        .route("/api/plugins/tasks/run", post(api::plugin_tasks::run))
+        .route("/api/task-plugins", get(api::task_plugins::list).post(api::task_plugins::create))
+        .route("/api/task-plugins/import", post(api::task_plugins::import_plugin))
+        .route("/api/task-plugins/install-store", post(api::task_plugins::install_store))
+        .route("/api/task-plugins/parse", post(api::task_plugins::parse_script))
+        .route("/api/task-plugins/preview", post(api::task_plugins::preview))
+        .route(
+            "/api/task-plugins/{id}",
+            axum::routing::put(api::task_plugins::update)
+                .patch(api::task_plugins::patch)
+                .post(api::task_plugins::patch)
+                .delete(api::task_plugins::remove),
+        )
+        .route("/api/task-plugins/{id}/export", get(api::task_plugins::export_single))
+        .route("/api/task-plugins/{id}/permissions", post(api::task_plugins::patch))
+        .route("/api/local-collectors", get(api::local_collectors::list))
+        .route("/api/local-collectors/install-store", post(api::local_collectors::install_store))
+        .route("/api/local-collectors/enable", post(api::local_collectors::set_enabled))
+        .route("/api/local-collectors/uninstall", post(api::local_collectors::uninstall))
+        .route("/api/task-jobs", get(api::task_jobs::list).post(api::task_jobs::create))
+        .route("/api/task-jobs/validate-cron", post(api::task_jobs::validate_cron))
+        .route("/api/task-jobs/cron-preview", post(api::task_jobs::cron_preview))
+        .route(
+            "/api/task-jobs/{id}",
+            axum::routing::put(api::task_jobs::update)
+                .patch(api::task_jobs::patch)
+                .post(api::task_jobs::patch)
+                .delete(api::task_jobs::remove),
+        )
+        .route("/api/task-jobs/{id}/run", post(api::task_jobs::run_now))
+        .route("/api/task-jobs/{id}/stop", post(api::task_jobs::stop_now))
+        .route("/api/task-jobs/{id}/duplicate", post(api::task_jobs::duplicate))
+        .route("/api/task-jobs/{id}/action", post(api::task_jobs::trigger_action))
+        .route(
+            "/api/task-jobs/{id}/runs",
+            get(api::task_jobs::list_runs).delete(api::task_jobs::clear_runs),
+        )
+        .route("/api/plugins/helpers", get(api::plugin_helpers::list).patch(api::plugin_helpers::configure))
+        .route("/api/plugins/desktop-launch/pending", get(api::plugin_desktop_launch::pending))
+        .route("/api/plugins/desktop-launch/recovery-prepare", post(api::plugin_desktop_launch::recovery_prepare))
+        .route("/api/plugins/desktop-launch/prepare", post(api::plugin_desktop_launch::prepare))
+        .route("/api/plugins/desktop-launch/confirm", post(api::plugin_desktop_launch::confirm))
+        .route("/api/plugins/desktop-launch/status", get(api::plugin_desktop_launch::status))
+        .route("/api/plugins/desktop-launch/cancel", post(api::plugin_desktop_launch::cancel))
+        .route("/api/plugins/desktop-launch/retry-start", post(api::plugin_desktop_launch::retry_start))
+        .route("/api/plugins/desktop-launch/restore", post(api::plugin_desktop_launch::restore))
+        .route("/api/plugins/desktop-launch/settings", post(api::plugin_desktop_launch::settings).patch(api::plugin_desktop_launch::configure))
+        .route("/api/plugins/desktop-launch/remote-spec", post(api::plugin_desktop_launch::remote_spec))
+        .route("/api/plugins/desktop-launch/remote-check", post(api::plugin_desktop_launch::remote_check))
+        .route("/api/plugins/desktop-launch/remote-prepare", post(api::plugin_desktop_launch::remote_prepare))
+        .route("/api/plugins/desktop-import/chatglm/prepare", post(api::plugin_desktop_import::prepare))
+        .route("/api/plugins/desktop-import/chatglm/confirm", post(api::plugin_desktop_import::confirm))
+        .route("/api/plugins/desktop-import/chatglm/cancel", post(api::plugin_desktop_import::cancel))
+        .route("/api/plugins/desktop-import/chatglm/status", get(api::plugin_desktop_import::status))
+        .route("/api/plugins/permissions", get(api::plugin_permissions::list).patch(api::plugin_permissions::configure))
         .route("/api/plugins/settings", get(api::plugins::settings).patch(api::plugins::save_settings))
+        .route("/api/plugins/capacity", get(api::runtime_capacity::get).patch(api::runtime_capacity::save))
+        .route("/api/plugins/provider-settings", get(api::plugin_provider_settings::list).patch(api::plugin_provider_settings::configure))
+        .route("/api/plugins/provider-settings/upstream-sync", post(api::plugin_provider_settings::sync_upstream))
         .route("/api/plugins/progress", get(api::plugins::progress))
+        .route("/api/plugins/scripts/install", post(api::plugins::install_script))
+        .route("/api/plugins/scripts/change", post(api::plugins::change_script))
+        .route("/api/plugins/scripts/settings", post(api::plugins::script_settings))
+        .route("/api/plugins/scripts/prompts", post(api::plugins::script_prompts))
+        .route("/api/plugins/scripts/check", get(api::plugins::check_script_updates))
+        .route("/api/plugins/scripts/catalog/refresh", post(api::plugins::refresh_script_catalog))
         .route(
             "/api/plugins/install",
             post(api::plugins::install).route_layer(axum::extract::DefaultBodyLimit::max(
@@ -686,6 +817,7 @@ pub fn panel_router(state: ServerState) -> Router {
             )),
         )
         .route("/api/plugins/uninstall", post(api::plugins::uninstall))
+        .route("/api/plugins/reload", post(api::plugins::reload))
         .route("/api/plugins/enable", post(api::plugins::set_enabled))
         .route("/api/plugins/provider", post(api::plugins::set_provider))
         // 应用内更新：查插件仓库的最新版 / 一键升级。同样挂 protected ——
@@ -695,11 +827,27 @@ pub fn panel_router(state: ServerState) -> Router {
         // 「安装」同样能 spawn 任意二进制，敏感度与 /api/plugins/install 同级。
         .route("/api/plugins/release", get(api::plugins::release))
         .route("/api/plugins/install-from-release", post(api::plugins::install_from_release))
+        .route(
+            "/api/plugins/sources",
+            get(api::plugin_third_party::list_sources)
+                .post(api::plugin_third_party::add_source)
+                .patch(api::plugin_third_party::update_source)
+                .delete(api::plugin_third_party::delete_source),
+        )
+        .route("/api/plugins/sources/refresh", post(api::plugin_third_party::refresh_sources))
+        .route("/api/plugins/third-party/prepare", post(api::plugin_third_party::prepare_install))
+        .route("/api/plugins/third-party/confirm", post(api::plugin_third_party::confirm_install))
         // 出站词表与提供商范围修改请求正文，必须沿用管理面鉴权。
         .route(
             "/api/sanitize",
             get(api::sanitize::get_sanitize).put(api::sanitize::put_sanitize),
         )
+        // 隐私脱敏配置与实时预览：敏感配置同样挂 protected。
+        .route(
+            "/api/privacy",
+            get(api::privacy::get_privacy).put(api::privacy::put_privacy),
+        )
+        .route("/api/privacy/test", post(api::privacy::test_privacy))
         // ── 开发者角色兼容开关 ──
         // 与 /api/debug 同形的单开关端点（GET 读 / PUT 写），挂 protected：
         // 它决定出站请求里 developer 角色消息要不要归一成 system（改的是发给
@@ -708,6 +856,16 @@ pub fn panel_router(state: ServerState) -> Router {
         .route(
             "/api/developer-role-compat",
             get(api::role_compat::get_role_compat).put(api::role_compat::put_role_compat),
+        )
+        // ── 第三方模型回答完自动折叠过程开关 ──
+        // 与 /api/developer-role-compat 同形的单开关端点（GET 读 / PUT 写），
+        // 挂 protected：它决定下发给客户端的 Responses 事件里要不要补阶段标记
+        // （改的是协议字节，敏感度与角色归一同一级）。实施点见
+        // `core::protocol::responses` 的 Responses 事件重建层。
+        .route(
+            "/api/reasoning-collapse",
+            get(api::reasoning_collapse::get_reasoning_collapse)
+                .put(api::reasoning_collapse::put_reasoning_collapse),
         )
         // ── Cline 伪装头的逐键覆盖 ──
         // 与 /api/sanitize 同形（GET 读 / PUT 写，响应体就是新状态），挂
@@ -753,6 +911,8 @@ pub fn panel_router(state: ServerState) -> Router {
         // 字节）：开关 + 长边 / 质量 / 阈值三项一起挂在同一条端点上。挂 protected
         // 的理由与 /api/sanitize 相同 —— 它改写的是发给上游的请求体（本功能只作用
         // 在对话链路，生图 / 图片编辑走独立分支、不经过压缩）。
+        .route("/api/web-tool-emulation", get(api::web_tools::get_settings).put(api::web_tools::put_settings))
+        .route("/api/vision-compatibility", get(api::vision_compat::get_settings).put(api::vision_compat::put_settings))
         .route("/api/client-identification", get(api::client_identification::get_settings).put(api::client_identification::put_settings))
         .route("/api/client-identification/preview", post(api::client_identification::preview_settings))
         .route(
@@ -760,12 +920,46 @@ pub fn panel_router(state: ServerState) -> Router {
             get(api::image_compress::get_image_compress)
                 .put(api::image_compress::put_image_compress),
         )
+        .route(
+            "/api/usage-schedule",
+            get(api::usage_schedule::get_usage_schedule)
+                .put(api::usage_schedule::put_usage_schedule),
+        )
+        .route(
+            "/api/branding",
+            get(api::branding::get).put(api::branding::put)
+                .layer(axum::extract::DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         // ── 机器人校验开关 ──
         // 与 /api/debug 同形的单开关端点（GET 读 / PUT 写），挂 protected：
         // 它决定登录 / 注册是否要求 ALTCHA proof-of-work，敏感度同级。
         .route(
             "/api/captcha",
             get(api::captcha::get_captcha).put(api::captcha::put_captcha),
+        )
+        .route(
+            "/api/notifications",
+            get(api::notifications::get_notifications).put(api::notifications::put_notifications),
+        )
+        .route(
+            "/api/notifications/test",
+            post(api::notifications::test_notification),
+        )
+        .route(
+            "/api/panel/oauth/settings",
+            get(api::panel_oauth::get_oauth_settings).put(api::panel_oauth::put_oauth_settings),
+        )
+        .route(
+            "/api/panel/oauth/bind-url",
+            post(api::panel_oauth::post_oauth_bind_url),
+        )
+        .route(
+            "/api/model-pricing",
+            get(api::model_pricing::get_model_pricing).put(api::model_pricing::put_model_pricing),
+        )
+        .route(
+            "/api/model-pricing/fx/refresh",
+            post(api::model_pricing::post_refresh_fx),
         )
         // ── 活动套餐通道的人机验证令牌池 ──
         // 与上面那条**不是一回事**：上面是网关自己的登录门槛（ALTCHA），这条是
@@ -789,10 +983,7 @@ pub fn panel_router(state: ServerState) -> Router {
             get(api::zcode_captcha_pool::get_captcha_pool)
                 .put(api::zcode_captcha_pool::put_captcha_pool),
         )
-        // ── ZCode 客户端版本号（设置页可改）──
-        // 上游按这个版本号决定活动套餐下不下发，而**落后时的症状是静默
-        // 空列表**（不是报错）—— 所以给用户一格自己能改的值，见
-        // `api::zcode_version` 的模块头。挂 protected：它改变出站请求形态。
+        // 兼容旧设置页；所有校验与保存均转入通用插件设置通道。
         .route(
             "/api/zcode/version",
             get(api::zcode_version::get_version).put(api::zcode_version::put_version),
@@ -805,6 +996,8 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/prompt",
             get(api::prompt::get_prompt).put(api::prompt::put_prompt),
         )
+        .route("/api/prompt/rules", get(api::prompt_rules::get_settings).put(api::prompt_rules::put_settings))
+        .route("/api/prompt/rules/preview", post(api::prompt_rules::preview_settings))
         // ── 定时签到（对照 server.mjs 726-746 行）──
         // 三条都在 Node 的最外层大 try 里，失败走 OpenAI 风格 body（含 run 的
         // 「签到正在执行中，请稍候」）—— 形状由 api::auto_checkin 自己保证。
@@ -873,6 +1066,8 @@ pub fn panel_router(state: ServerState) -> Router {
         // 「已注册路径 + 未注册方法」变成 405 兜底，而这个前缀下希望统一给 404。
         // 单独登记尾斜杠形态：`/api/scheduled-tasks/` 在 `{*rest}` 里匹配不上
         // （通配要求至少一个非空段），不登记就会落到全局 404。
+        .route("/api/maintenance", get(api::maintenance::overview))
+        .route("/api/maintenance/{*rest}", any(api::maintenance::entry))
         .route("/api/scheduled-tasks", any(api::scheduled_tasks::entry))
         .route("/api/scheduled-tasks/", any(api::scheduled_tasks::entry))
         .route(
@@ -886,6 +1081,9 @@ pub fn panel_router(state: ServerState) -> Router {
         // 变成 405，与 Node 分叉）。
         // 注意：`/api/update`（没有尾斜杠）在 Node 里不命中前缀判定 → 全局 404，
         // 这里同样只注册 `{*rest}`（它要求至少一个非空段），行为一致。
+        .route("/api/advertisements", get(api::advertisements::get))
+        .route("/api/docs", get(api::docs::get))
+        .route("/api/docs/refresh", post(api::docs::refresh))
         .route("/api/update/{*rest}", any(api::update::entry))
         // ── 切片 7 收尾时要知道的事 ─────────────────────────────
         // 管理 API 到此**全部就位**（切片 1-6 覆盖了 health/session/config/logs/
@@ -900,25 +1098,37 @@ pub fn panel_router(state: ServerState) -> Router {
         //      要与 update 的 pickInstaller 规则相符：带 setup 的 .exe 优先）。
         .layer(middleware::from_fn(require_api_key));
 
-    // 静态托管只在 headless 打开（set_ui_dir）：桌面形态的界面由 Tauri 壳出，
-    // 网关的未知路径保持纯 404。ui_dir 是启动即定值，克隆进闭包。
+    if include_health {
+        public = public.route("/health", get(api::health::handle));
+    }
+
+    // 静态托管：headless 走磁盘 `ui_dir`，桌面形态发布版走随壳内嵌的 `ui_assets`
+    // （避免安装包里额外带第二份 `ui/`）。两者都未设置时网关未知路径保持纯 404。
     let ui_dir = state.ui_dir().cloned();
+    let ui_assets = state.ui_assets().cloned();
     Router::new()
         .merge(public)
         .merge(protected)
         .fallback(move |request: Request| {
             let ui_dir = ui_dir.clone();
+            let ui_assets = ui_assets.clone();
             async move {
-                let Some(dir) = ui_dir else {
+                if ui_dir.is_none() && ui_assets.is_none() {
                     return not_found(request).await;
-                };
+                }
                 // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
                 // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
                 // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
                 if let Some(response) = panel_boot_redirect(&request) {
                     return response;
                 }
-                super::static_files::serve(request, dir).await
+                if let Some(dir) = ui_dir {
+                    super::static_files::serve(request, dir).await
+                } else if let Some(assets) = ui_assets {
+                    super::static_files::serve_embedded(request, assets).await
+                } else {
+                    not_found(request).await
+                }
             }
         })
         // 方法不匹配的兜底：Node 版没有 405 概念，一律落到 404 分支，
@@ -928,9 +1138,11 @@ pub fn panel_router(state: ServerState) -> Router {
         // 不压会让远程打开面板等上几十秒（见 compression 模块头）。只挂管理面 ——
         // 网关面的 /v1/* 是 SSE 流，不能在这里压。
         .layer(middleware::from_fn(super::compression::gzip))
+        .layer(middleware::from_fn_with_state(state.clone(), panel_drain_guard))
         // CORS 与 body 限制必须在最外层：404 与错误响应也要带 CORS 头
         .layer(middleware::from_fn(cors))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_SIZE))
+        .layer(middleware::from_fn(capture_inbound_request_id))
         .with_state(state)
 }
 
@@ -959,15 +1171,28 @@ pub fn gateway_router(state: ServerState) -> Router {
 
     let open = Router::new()
         .route("/v1/models", get(api::chat::list_models))
+        .route("/v1beta/models", get(api::gemini::list_models))
         .route("/v1/images/files/{id}", get(api::images::download))
         // 工具服务的元数据与 REST 端点：GET 是免鉴权的服务说明；POST 由 handler
         // 自己校验网关 Key（与 /skill、/mcp 同一口径），所以放在不挂统一中间件的
         // 这一组 —— 放进 guarded 反而会被 `require_api_key` 的「/api/ 需面板会话
         // 或不受限 Key」判据挡住（工具服务不承载模型请求，Key 的模型白名单无关）。
         .route("/api/web-search", get(api::tool_runtime::api_metadata))
-        .route("/api/web-search/search", post(api::tool_runtime::api_search))
-        .route("/api/web-search/fetch", post(api::tool_runtime::api_fetch))
         .route("/skill/web-search", get(api::tool_runtime::skill_metadata))
+        // 两条 REST 搜索端点不挂 `require_api_key`，所以三样东西要自己带：请求体
+        // 上限、Key 校验、容量准入。Key 校验排在准入之外：无效 Key 的请求不取
+        // 并发票、也不进排队（handler 自己的 Key 校验排在 `Bytes` 提取之后，等不到
+        // 它）。准入与 /skill、/mcp 取同一张并发票。
+        .merge(
+            Router::new()
+                .route("/api/web-search/search", post(api::tool_runtime::api_search))
+                .route("/api/web-search/fetch", post(api::tool_runtime::api_fetch))
+                .route_layer(middleware::from_fn_with_state(state.clone(), api::capacity_admission::admit))
+                .route_layer(middleware::from_fn(api::tool_runtime::require_tool_key))
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                )),
+        )
         .with_state(state.clone());
     // 三条协议入口 + Anthropic 的 token 计数端点：都查 API Key。
     // 与 chat/completions 完全同构：都走同一套转发链路，差异只在出入口的
@@ -978,24 +1203,71 @@ pub fn gateway_router(state: ServerState) -> Router {
     // 会让客户端按「网关不支持」处理，比一个粗略数字更糟。
     let guarded = Router::new()
         .route("/v1/chat/completions", post(api::chat::chat_completions))
-        .route("/v1/responses", post(api::protocol::responses_endpoint))
+        // GET 是 Responses 的 WebSocket 传输（Codex 会先试 wss），POST 仍是
+        // 普通 HTTP 流式入口；两者共用同一套协议与转发链路。
+        .route(
+            "/v1/responses",
+            get(api::responses_ws::responses_ws).post(api::protocol::responses_endpoint),
+        )
         .route("/v1/messages", post(api::protocol::messages_endpoint))
-        .route("/v1/messages/count_tokens", post(api::chat::count_tokens))
+        // GET /v1beta/models/{*spec} 与 POST /v1beta/models/{*spec} 共享同一通配路径，
+        // 必须登记在同一个 Router 的同一条 route 上避免 matchit 合并冲突；
+        // GET 在 require_api_key 中免拦截，由 get_model 自行做可选 KeyScope 鉴权。
+        .route(
+            "/v1beta/models/{*spec}",
+            get(api::gemini::get_model).post(api::gemini::dispatch_model_action),
+        )
+        // count_tokens 与下面的工具端点不转发上游：请求体多大没有谁替它们表达，
+        // 各自在路由上挂明确上限。这一层比函数末尾的 disable 更靠近 handler，
+        // 按 axum 的扩展覆盖规则（内层后写胜出）生效；对话入口保持不设上限。
+        .route(
+            "/v1/messages/count_tokens",
+            post(api::chat::count_tokens)
+                .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
+        )
         .route("/v1/images/generations", post(api::images::generations))
         .route("/v1/images/edits", post(api::images::edits))
+        .route("/v1/embeddings", post(api::embeddings::create))
+        .route("/v1/rerank", post(api::rerank::create))
+        .route("/v1/decisions", post(api::decisions::create_decisions))
+        .route("/v1/systemone", post(api::decisions::create_systemone))
         // 工具服务的既有协议入口：/skill 与 /mcp 不在 /v1 也不在 /api 下，
         // `require_api_key` 对它们不做任何判定（见该中间件的分支），所以鉴权
         // 必须由 handler 自己做 —— 这正是 `api::tool_runtime` 的做法。
-        .route("/skill/web-search/search", post(api::tool_runtime::skill_search))
-        .route("/skill/web-search/fetch", post(api::tool_runtime::skill_fetch))
+        .route(
+            "/skill/web-search/search",
+            post(api::tool_runtime::skill_search)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                )),
+        )
+        .route(
+            "/skill/web-search/fetch",
+            post(api::tool_runtime::skill_fetch)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                )),
+        )
         .route(
             "/mcp/web-search",
-            post(api::tool_runtime::mcp_web_search).get(api::tool_runtime::mcp_unsupported),
+            post(api::tool_runtime::mcp_web_search)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                ))
+                .get(api::tool_runtime::mcp_unsupported),
         )
         .route(
             "/mcp/vision",
-            post(api::tool_runtime::mcp_vision).get(api::tool_runtime::mcp_unsupported),
+            post(api::tool_runtime::mcp_vision)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_VISION_REQUEST_BYTES,
+                ))
+                .get(api::tool_runtime::mcp_unsupported),
         )
+        .route("/mcp/image-generation", post(api::tool_runtime::mcp_image_generation)
+            .get(api::tool_runtime::mcp_unsupported).delete(api::tool_runtime::mcp_unsupported))
+        .route("/mcp/image-generation/files/{id}", get(api::tool_images::download))
+        .layer(middleware::from_fn_with_state(state.clone(), api::capacity_admission::admit))
         .layer(middleware::from_fn(require_api_key))
         .with_state(state);
     health.merge(open.merge(guarded))
@@ -1007,8 +1279,11 @@ pub fn gateway_router(state: ServerState) -> Router {
         // 2MB（axum-core Request::with_limited_body），长上下文 + base64 图片
         // 的大请求体会被先拒成 413，客户端重试原样请求体只会白打转。这里的
         // disable 在合并形态下也压得过面板路由外层的 max —— 扩展是逐层 insert，
-        // 内层后写覆盖外层先写。上限交给上游自己表达。
+        // 内层后写覆盖外层先写。上限交给上游自己表达；没有上游可问的那几条
+        // （count_tokens、工具端点）在各自的路由上挂了明确上限，同一条规则让
+        // 它们压得过这里的 disable。
         .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(middleware::from_fn(capture_inbound_request_id))
 }
 
 /// 未匹配路由：文案照抄 Node 版 `Not found: <METHOD> <path>`。
@@ -1017,6 +1292,12 @@ async fn not_found(request: Request) -> Response {
     let method = request.method().as_str().to_string();
     let path = request.uri().path().to_string();
     logging::verbose("[HTTP]", &format!("← 404 {method} {path}"));
+    if path.starts_with("/v1beta/") {
+        return api::gemini::gemini_error_response(&errors::GatewayError::with_status(
+            404,
+            format!("Not found: {method} {path}"),
+        ));
+    }
     errors::not_found_response(&method, &path)
 }
 
@@ -1024,6 +1305,23 @@ async fn not_found(request: Request) -> Response {
 /// Node 版会走 404 分支，这里保持同样文案。
 async fn method_not_allowed(request: Request) -> Response {
     not_found(request).await
+}
+
+async fn panel_drain_guard(
+    axum::extract::State(state): axum::extract::State<ServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.panel_events_stop.is_cancelled() {
+        return errors::management_error(503, "网关正在关闭，请稍后重试");
+    }
+    tokio::select! {
+        biased;
+        _ = state.drain_cutoff.cancelled() => {
+            errors::management_error(503, "网关正在关闭，已中断未完成操作")
+        }
+        response = next.run(request) => response,
+    }
 }
 
 /// CORS 中间件。
@@ -1044,7 +1342,7 @@ async fn cors(request: Request, next: Next) -> Response {
     // 详细模式下记录每个入站请求（对应 Node 版 `if (opts.verbose && !path.startsWith('/v1/'))`）
     // ——只有开了 AGENT2API_VERBOSE=1（旧名 WORKBUDDY_VERBOSE 仍可读）才入库，
     // 普通启动只是控制台多一行
-    if logging::is_verbose() && !path.starts_with("/v1/") {
+    if logging::is_verbose() && !path.starts_with("/v1/") && !path.starts_with("/v1beta/") {
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
         logging::verbose("[HTTP]", &format!("← {method} {path}{query}"));
     }
@@ -1074,6 +1372,11 @@ async fn cors_gateway(request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     cors(request, next).await
+}
+
+async fn capture_inbound_request_id(request: Request, next: Next) -> Response {
+    let headers = request.headers().clone();
+    scope_downstream_request_id_from_headers(&headers, next.run(request)).await
 }
 
 /// 未登录打开面板首页时，先送去登录页（`None` = 照常出静态文件）。
@@ -1174,11 +1477,52 @@ fn attach_cors(headers: &mut axum::http::HeaderMap) {
 async fn require_api_key(mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     if path.starts_with("/v1/") {
-        let access = match api::model_access::authenticate(request.headers(), "") {
+        // `GET /v1/responses` 是 WebSocket 握手入口（或返回 426 的普通探针），
+        // 握手阶段只验 Key 有效性，不预占单次调用的用量租约；每轮真实
+        // `response.create` 对话由 `responses_ws` 逐轮执行 `authenticate_call`。
+        let is_responses_ws_handshake =
+            path == "/v1/responses" && *request.method() == Method::GET;
+        let access = if path == "/v1/messages/count_tokens" || is_responses_ws_handshake {
+            api::model_access::authenticate(request.headers(), "")
+        } else {
+            api::model_access::authenticate_call(request.headers(), "")
+        };
+        let access = match access {
             Ok(access) => access,
             Err(error) => return error.payload_response(),
         };
         request.extensions_mut().insert(access.source.api_key);
+        if let Some(source) = access.key_source { request.extensions_mut().insert(source); }
+        if let Some(lease) = access.usage_lease { request.extensions_mut().insert(lease); }
+        if let Some(scope) = access.scope {
+            crate::server::core::key_scope::attach(&mut request, scope);
+        }
+        return next.run(request).await;
+    }
+    if path.starts_with("/v1beta/") {
+        if *request.method() == Method::GET {
+            return next.run(request).await;
+        }
+        let is_generate_call = *request.method() == Method::POST
+            && (path.ends_with(":generateContent")
+                || path.ends_with(":streamGenerateContent")
+                || path.ends_with("%3AgenerateContent")
+                || path.ends_with("%3agenerateContent")
+                || path.ends_with("%3AstreamGenerateContent")
+                || path.ends_with("%3astreamGenerateContent"));
+        let query = request.uri().query();
+        let access = if is_generate_call {
+            api::model_access::authenticate_gemini_call(request.headers(), query, "")
+        } else {
+            api::model_access::authenticate_gemini(request.headers(), query, "")
+        };
+        let access = match access {
+            Ok(access) => access,
+            Err(error) => return api::gemini::gemini_error_response(&error),
+        };
+        request.extensions_mut().insert(access.source.api_key);
+        if let Some(source) = access.key_source { request.extensions_mut().insert(source); }
+        if let Some(lease) = access.usage_lease { request.extensions_mut().insert(lease); }
         if let Some(scope) = access.scope {
             crate::server::core::key_scope::attach(&mut request, scope);
         }
@@ -1188,7 +1532,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     let panel_session = crate::server::access::session_valid(request.headers());
     if !panel_session {
         if let Some(access) = &model_access {
-            let restricted = access.scope.as_ref().is_some_and(|scope| scope.restricts_models() || scope.restricts_providers());
+            let restricted = access.scope.as_ref().is_some_and(crate::server::core::key_scope::KeyScope::is_restricted);
             if restricted && !api::model_access::is_model_endpoint(&path) {
                 return errors::GatewayError::with_status(403, "受限 API Key 不能访问管理接口，请使用管理员会话登录")
                     .with_code("management_access_denied").payload_response();
@@ -1251,6 +1595,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
 
     if let Some(access) = model_access {
         request.extensions_mut().insert(access.source.api_key);
+        if let Some(source) = access.key_source { request.extensions_mut().insert(source); }
         if let Some(scope) = access.scope {
             crate::server::core::key_scope::attach(&mut request, scope);
         }
@@ -1445,8 +1790,15 @@ mod cors_tests {
     ///
     /// 两种状态写在同一个用例里：开关是进程级全局状态，拆成两个 `#[tokio::test]`
     /// 会被并行执行互相干扰（一个置 true、另一个正在断言 false）。
-    #[tokio::test]
-    async fn gateway_cors_follows_switch() {
+    #[test]
+    fn gateway_cors_follows_switch() {
+        crate::test_support::isolated(concat!(module_path!(), "::gateway_cors_follows_switch"), || {
+            crate::test_support::runtime().block_on(gateway_cors_cases());
+        });
+    }
+
+    async fn gateway_cors_cases() {
+        crate::server::config::init(None);
         // ── 关闭（默认）：行为与修复前逐字一致 ──
         crate::server::config::set_cors_enabled(false);
         let router = probe_router();
@@ -1512,6 +1864,574 @@ mod cors_tests {
         assert_eq!(
             headers.get(header::ACCESS_CONTROL_ALLOW_HEADERS).unwrap(),
             CORS_HEADERS
+        );
+    }
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+    //! 网关面按端点的请求体上限与容量准入的回归用例。
+    //!
+    //! ── 为什么要钉住这组行为（回归背景）────────────────────────
+    //! 网关面整体 `DefaultBodyLimit::disable()`（对话入口的大请求体是刻意的），
+    //! 而 `count_tokens` 与工具端点此前既没有自己的上限、也不在容量准入的路径
+    //! 表里：一把有效 Key 就能把任意大的请求体整包读进内存。这里用真实的
+    //! `gateway_router` 把行为钉住：这几条路由各有明确上限（超限 413、临界值
+    //! 照常处理），并且读请求体期间占着一张并发票 —— `/mcp/vision` 除外，见
+    //! `capacity_admission::admit` 路径表里的说明。
+    //!
+    //! 配置快照（网关 Key）是进程级状态，每个用例都跑在 `test_support::isolated`
+    //! 起的独立进程里。用例最远只走到 handler 的入参校验，不碰账号与上游。
+
+    use super::*;
+    use axum::body::{Body, Bytes};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    use crate::server::{
+        config,
+        core::{
+            account_store::AccountStore,
+            auth::AuthService,
+            auto_checkin::AutoCheckin,
+            billing::BillingService,
+            login::LoginService,
+            runtime_capacity,
+            update::UpdateManager,
+            upstream::UpstreamService,
+        },
+        db::Db,
+        request_stats::{RequestStats, Retention},
+    };
+
+    const KEY: &str = "sk-body-limit-test";
+
+    fn test_state() -> (ServerState, tempfile::TempDir) {
+        let directory = tempfile::tempdir().expect("创建临时目录失败");
+        let db = Db::open(&directory.path().join("agent2api.db")).expect("打开库失败");
+        config::init(Some(db.clone()));
+        assert!(
+            config::replace_api_keys(json!([{
+                "id": "body-limit",
+                "name": "body-limit",
+                "key": KEY,
+                "enabled": true,
+                "allowedProviders": [],
+                "allowedModels": [],
+            }])),
+            "注册测试 Key 失败"
+        );
+        let store = AccountStore::with_db(Some(db.clone()));
+        let auth = AuthService::new(store.clone());
+        let billing = BillingService::new(auth.clone());
+        let state = ServerState {
+            port: 0,
+            panel_port: None,
+            host: "127.0.0.1".parse().unwrap(),
+            local_panel: false,
+            config_dir: directory.path().to_path_buf(),
+            ui_dir: None,
+            ui_assets: None,
+            login: LoginService::new(store.clone()),
+            upstream: UpstreamService::new(store.clone(), auth.clone()),
+            auto_checkin: AutoCheckin::new(store.clone(), billing.clone()),
+            update: UpdateManager::new(directory.path().join("updates")),
+            store,
+            auth,
+            billing,
+            request_stats: Arc::new(RequestStats::with_db(Some(db.clone()), Retention::default)),
+            advertisements: crate::server::core::advertisements::AdvertisementCache::new(Some(db.clone())),
+            docs: crate::server::core::docs::DocsCache::new(Some(db.clone())),
+            panel_events_stop: tokio_util::sync::CancellationToken::new(),
+            drain_cutoff: tokio_util::sync::CancellationToken::new(),
+            db: Some(db),
+            upgrade_pending: Arc::new(AtomicBool::new(false)),
+            startup_maintenance: Arc::new(AtomicBool::new(false)),
+        };
+        (state, directory)
+    }
+
+    /// 一份最小的 `ServerState` 与网关路由（照 `keys_api` / `native_gateway_tests`
+    /// 的写法搭），并注册一把不受限的网关 Key。
+    fn gateway() -> (Router, tempfile::TempDir) {
+        let (state, directory) = test_state();
+        (gateway_router(state), directory)
+    }
+
+    async fn post(router: &Router, path: &str, body: impl Into<Body>) -> Response {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header("x-api-key", KEY)
+                    .body(body.into())
+                    .expect("请求构造不应失败"),
+            )
+            .await
+            .expect("Router 的错误类型是 Infallible")
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("读取响应体失败");
+        serde_json::from_slice(&bytes).expect("响应体应是 JSON")
+    }
+
+    /// 一份正好 `len` 字节的合法 count_tokens 请求：一条用户消息，内容用 `a` 填充
+    fn count_tokens_body(len: usize) -> Vec<u8> {
+        const HEAD: &str = r#"{"model":"m","messages":[{"role":"user","content":""#;
+        const TAIL: &str = r#""}]}"#;
+        let mut body = String::with_capacity(len);
+        body.push_str(HEAD);
+        body.extend(std::iter::repeat('a').take(len - HEAD.len() - TAIL.len()));
+        body.push_str(TAIL);
+        assert_eq!(body.len(), len);
+        body.into_bytes()
+    }
+
+    /// 工具端点、各自的请求体上限，以及「正好到上限但缺入参」的请求体会得到的
+    /// handler 响应（与 `gateway_router` 的登记逐条对应）
+    fn tool_routes() -> [(&'static str, usize, StatusCode); 6] {
+        [
+            (
+                "/skill/web-search/search",
+                api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/skill/web-search/fetch",
+                api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/web-search/search",
+                api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/web-search/fetch",
+                api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/mcp/web-search",
+                api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                StatusCode::OK,
+            ),
+            (
+                "/mcp/vision",
+                api::tool_runtime::MAX_VISION_REQUEST_BYTES,
+                StatusCode::OK,
+            ),
+        ]
+    }
+
+    /// 当前占着的网关并发票数（`Class::Request`）
+    fn request_tickets() -> u64 {
+        runtime_capacity::snapshot()["usage"]["requests"]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    /// count_tokens 的请求体比上限多 1 字节：413，不再解析
+    #[test]
+    fn body_limits_count_tokens_rejects_oversized_request() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_count_tokens_rejects_oversized_request"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    let body = count_tokens_body(api::chat::MAX_COUNT_TOKENS_BYTES + 1);
+                    let response = post(&router, "/v1/messages/count_tokens", body).await;
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                });
+            },
+        );
+    }
+
+    /// count_tokens 的请求体正好等于上限：照常估算
+    #[test]
+    fn body_limits_count_tokens_allows_request_at_limit() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_count_tokens_allows_request_at_limit"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    let body = count_tokens_body(api::chat::MAX_COUNT_TOKENS_BYTES);
+                    let response = post(&router, "/v1/messages/count_tokens", body).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let payload = json_body(response).await;
+                    assert_eq!(payload["estimated"], json!(true));
+                    assert!(payload["input_tokens"].as_u64().unwrap_or(0) > 0);
+                });
+            },
+        );
+    }
+
+    /// 工具端点的请求体比上限多 1 字节：413，不进 handler
+    #[test]
+    fn body_limits_tool_endpoints_reject_oversized_requests() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_tool_endpoints_reject_oversized_requests"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    for (path, limit, _) in tool_routes() {
+                        let response = post(&router, path, vec![b' '; limit + 1]).await;
+                        assert_eq!(
+                            response.status(),
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "{path} 超过 {limit} 字节应被拒"
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    /// 工具端点的请求体正好等于上限：照常进到 handler，由各自的入参校验应答
+    #[test]
+    fn body_limits_tool_endpoints_allow_requests_at_limit() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_tool_endpoints_allow_requests_at_limit"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    for (path, limit, expected) in tool_routes() {
+                        // `{}` 再用空白补到正好等于上限：合法 JSON，但缺入参，handler 不会打上游
+                        let mut body = String::from("{}");
+                        body.push_str(&" ".repeat(limit - 2));
+                        assert_eq!(body.len(), limit);
+                        let response = post(&router, path, body).await;
+                        assert_eq!(
+                            response.status(),
+                            expected,
+                            "{path} 正好 {limit} 字节应照常处理"
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    /// 工具端点收到无效 Key：在读请求体之前就回 401。
+    ///
+    /// 请求体扣住永远不发完 —— handler 若先把 body 读进来才校验 Key，这个请求就完不成。
+    /// `/api/web-search/*` 不挂 `require_api_key`，这条对它们尤其要紧：读 body 期间
+    /// 正占着容量准入的并发票。
+    #[test]
+    fn body_limits_tool_endpoints_reject_invalid_key_before_reading_body() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_tool_endpoints_reject_invalid_key_before_reading_body"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    for path in [
+                        "/api/web-search/search",
+                        "/api/web-search/fetch",
+                        "/skill/web-search/search",
+                        "/mcp/web-search",
+                    ] {
+                        let body = Body::from_stream(futures::stream::once(
+                            std::future::pending::<Result<Bytes, std::io::Error>>(),
+                        ));
+                        let request = Request::builder()
+                            .method(Method::POST)
+                            .uri(path)
+                            .header("x-api-key", "not-a-valid-key")
+                            .body(body)
+                            .expect("请求构造不应失败");
+                        let response =
+                            tokio::time::timeout(Duration::from_secs(10), router.clone().oneshot(request))
+                                .await
+                                .unwrap_or_else(|_| panic!("{path} 无效 Key 不应等到读完请求体才拒绝"))
+                                .expect("Router 的错误类型是 Infallible");
+                        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+                    }
+                });
+            },
+        );
+    }
+
+    /// 探针：向 `path` 发一个扣住不发的请求体，等 handler 开始读它（鉴权与准入都已
+    /// 走完）时读一次容量快照；随后放行并读完响应。返回（读之前，读取期间，响应
+    /// 结束之后）三时刻的并发票数。
+    async fn request_tickets_around_body_read(router: &Router, path: &str) -> (u64, u64, u64) {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let signal = started.clone();
+        let gate = release.clone();
+        let body = Body::from_stream(futures::stream::once(async move {
+            signal.notify_one();
+            gate.notified().await;
+            Ok::<_, std::io::Error>(Bytes::from_static(b"{}"))
+        }));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("x-api-key", KEY)
+            .body(body)
+            .expect("请求构造不应失败");
+        let before = request_tickets();
+        let task = tokio::spawn(router.clone().oneshot(request));
+        tokio::time::timeout(Duration::from_secs(30), started.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{path} 迟迟没有开始读请求体"));
+        let during = request_tickets();
+        release.notify_one();
+        let response = task
+            .await
+            .expect("请求任务不应 panic")
+            .expect("Router 的错误类型是 Infallible");
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("读取响应体失败");
+        (before, during, request_tickets())
+    }
+
+    /// 读请求体期间占并发票的路径：`tool_routes` 里除 `/mcp/vision` 之外的全部
+    /// （它为什么不占，见 `body_limits_vision_endpoint_is_not_admitted_twice`）。
+    fn admitted_paths() -> Vec<&'static str> {
+        let mut paths = vec!["/v1/chat/completions", "/v1/messages/count_tokens"];
+        paths.extend(
+            tool_routes()
+                .iter()
+                .filter(|(path, _, _)| *path != "/mcp/vision")
+                .map(|(path, _, _)| *path),
+        );
+        paths
+    }
+
+    /// 容量准入：读请求体期间占着一张并发票，响应结束后释放。
+    ///
+    /// `/v1/chat/completions` 排在第一个：它是既有行为，用来确认探针本身没问题。
+    #[test]
+    fn body_limits_bounded_endpoints_hold_request_ticket() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_bounded_endpoints_hold_request_ticket"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    for path in admitted_paths() {
+                        let (before, during, after) = request_tickets_around_body_read(&router, path).await;
+                        assert_eq!(during, before + 1, "{path} 读请求体期间应占一张并发票");
+                        assert_eq!(after, before, "{path} 响应结束后应释放并发票");
+                    }
+                });
+            },
+        );
+    }
+
+    /// `/mcp/vision` 不进容量准入的路径表：它内部用 HTTP 回调本机的
+    /// `/v1/chat/completions` 做视觉分析，那一跳已经过容量准入（占并发票、按请求体
+    /// 记内存预算）。外层再占一张，一次视觉分析就要两张并发票 —— `对话并发` 设为 1
+    /// 时它会等到排队超时。外层只挂请求体上限（见 `tool_routes`）。
+    #[test]
+    fn body_limits_vision_endpoint_is_not_admitted_twice() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::body_limits_vision_endpoint_is_not_admitted_twice"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    let (before, during, after) =
+                        request_tickets_around_body_read(&router, "/mcp/vision").await;
+                    assert_eq!(
+                        during, before,
+                        "/mcp/vision 读请求体期间不该再占并发票：内部的模型调用已经占过"
+                    );
+                    assert_eq!(after, before, "没有占过就不该有残留");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn gemini_v1beta_routes_auth_count_tokens_and_error_envelope() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::gemini_v1beta_routes_auth_count_tokens_and_error_envelope"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+
+                    // 1. GET /v1beta/models 无 Key 返回 { models: [...] }
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1beta/models")
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = json_body(resp).await;
+                    assert!(body["models"].is_array());
+
+                    // 1b. GET /v1beta/models/{*spec} 无 Key 放行（不存在时返回 Gemini 404），带无效 Key 返回 401
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1beta/models/nonexistent-gemini-model")
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+                    let body = json_body(resp).await;
+                    assert_eq!(body["error"]["code"], 404);
+                    assert_eq!(body["error"]["status"], "NOT_FOUND");
+
+                    let req = Request::builder()
+                        .method(Method::GET)
+                        .uri("/v1beta/models/gemini-2.5-pro?key=bad-key")
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    let body = json_body(resp).await;
+                    assert_eq!(body["error"]["code"], 401);
+                    assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+
+                    // 2. POST /v1beta/models/... 无效 Key 返回 Gemini 错误信封（401 UNAUTHENTICATED）
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1beta/models/gemini-2.5-pro:countTokens?key=bad-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#))
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    let body = json_body(resp).await;
+                    assert_eq!(body["error"]["code"], 401);
+                    assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+
+                    // 3. POST :countTokens 支持 x-goog-api-key 与 ?key= 鉴权，并返回 { totalTokens }
+                    for (uri, use_header) in [
+                        ("/v1beta/models/gemini-2.5-pro:countTokens", true),
+                        (&format!("/v1beta/models/google/gemini-2.5-pro:countTokens?key={KEY}"), false),
+                    ] {
+                        let mut builder = Request::builder()
+                            .method(Method::POST)
+                            .uri(uri)
+                            .header("content-type", "application/json");
+                        if use_header {
+                            builder = builder.header("x-goog-api-key", KEY);
+                        }
+                        let req = builder
+                            .body(Body::from(r#"{"contents":[{"role":"user","parts":[{"text":"hello world"}]}]}"#))
+                            .unwrap();
+                        let resp = router.clone().oneshot(req).await.unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+                        let body = json_body(resp).await;
+                        assert!(body["totalTokens"].as_i64().unwrap_or(0) > 0);
+                    }
+
+                    // 4. 未知动作返回 Gemini 404 NOT_FOUND 错误信封
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1beta/models/gemini-2.5-pro:unknownAction")
+                        .header("x-goog-api-key", KEY)
+                        .body(Body::from("{}"))
+                        .unwrap();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+                    let body = json_body(resp).await;
+                    assert_eq!(body["error"]["code"], 404);
+                    assert_eq!(body["error"]["status"], "NOT_FOUND");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn split_port_panel_and_combined_routers_serve_health() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::split_port_panel_and_combined_routers_serve_health"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (mut state, directory) = test_state();
+                    // 模拟 headless 分端口托管静态 UI 目录，确保 /health 命中路由而非静态兜底 404。
+                    state.set_ui_dir(directory.path().to_path_buf());
+
+                    let panel = panel_router(state.clone());
+                    let gateway = gateway_router(state.clone());
+                    let combined = router(state);
+
+                    for (label, target) in [("panel", &panel), ("gateway", &gateway), ("combined", &combined)] {
+                        let resp = target
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .method(Method::GET)
+                                    .uri("/health")
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK, "{label} router GET /health 应返回 200");
+                        assert_eq!(
+                            resp.headers()
+                                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                                .and_then(|value| value.to_str().ok()),
+                            Some("*"),
+                            "{label} router /health 应带无条件 CORS 头"
+                        );
+                        let body = json_body(resp).await;
+                        assert!(
+                            body["status"].is_string(),
+                            "{label} router /health 应返回带字符串 status 的 JSON: {body}"
+                        );
+                    }
+
+                    // 面板端口 OPTIONS /health 应正常走 CORS 预检，POST /health 仍按 404 处理，且不暴露 /v1/models。
+                    let preflight = panel
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(Method::OPTIONS)
+                                .uri("/health")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+                    assert_eq!(
+                        preflight
+                            .headers()
+                            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("*")
+                    );
+
+                    let bad_method = panel
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(Method::POST)
+                                .uri("/health")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(bad_method.status(), StatusCode::NOT_FOUND);
+
+                    let gateway_only = panel
+                        .oneshot(
+                            Request::builder()
+                                .method(Method::GET)
+                                .uri("/v1/models")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(gateway_only.status(), StatusCode::NOT_FOUND);
+                });
+            },
         );
     }
 }

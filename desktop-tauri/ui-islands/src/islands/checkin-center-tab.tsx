@@ -1,26 +1,30 @@
 import * as React from 'react'
-import { Badge, Button, Card, CardHeader, Empty, Progress, SegmentedControl, Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from '@ui'
 import {
-  growthOf, loadCenter, patch, queryGrowth, runAllCheckin, runGrowth,
-  runSchool, runTravelOnce, signSingle, store,
+  Button, Card, CardAction, CardFooter, CardHeader, CardTitle, Empty, SegmentedControl,
+} from '@ui'
+import {
+  growthOf, loadCenter, runAllCheckin, store,
 } from './checkin-store'
 import {
-  CHECKIN_SECTION_OPTIONS, MODE_LABEL, MODE_TITLE, formatTime, modesOf,
-  type CheckinAccount, type CheckinCenter, type GrowthEntry, type OnboardingEntry,
-  type PlanEntry, type ProviderGroup,
+  formatTime,
+  type BenefitKind, type CheckinCenter, type GrowthEntry, type OnboardingEntry,
 } from './checkin-types'
-import { CheckinRow, ProviderLogo } from './checkin-row'
 import { CheckinUmid } from './checkin-umid'
-import { claimOnboarding, onboardingOf, queryOnboarding } from './checkin-onboarding'
+import { type PlansCounts } from './checkin-plans-section'
+import { BenefitsPanel, type BenefitsSlices } from './checkin-benefits-panel'
+import { ProviderRail, type ProviderOption } from './checkin-provider-rail'
+import { DailyAccountList } from './checkin-daily-panel'
+import { byStatus, filterOptions, type StatusFilter } from './checkin-shared'
+import { onboardingOf } from './checkin-onboarding'
+import { onboardingSummary } from './checkin-onboarding-cache'
+import { TableFooter, useClientPaging } from './table-shell'
 import { t } from '../i18n'
 import { growthTaskCompleted, growthTaskRunnable } from '../../../ui-shared/checkin'
-import {
-  accountCheckinStatus, checkinActionLabel, checkinPlanProgress, checkinStatusLabel, checkinStatusTone,
-  type AccountCheckinStatus,
-} from '../../../ui-shared/checkin-result'
+import { accountCheckinStatus } from '../../../ui-shared/checkin-result'
+import { CheckinPluginTasks } from './checkin-plugin-tasks'
 
 /**
- * 「签到中心」标签页：总览卡 + 每日签到 + 新手福利 + 活动套餐 + 成长任务。
+ * 「签到中心」标签页：总览卡 + 每日签到 + 福利与任务（新手福利、限时活动、体验套餐、成长任务）。
  *
  * ── 数据全部来自快照 ────────────────────────────────────────
  * 分组、已签判定、范围外原因都在网关算好（`api::checkin_center`）。这里只画。
@@ -76,622 +80,513 @@ function EmptyState(): React.ReactElement {
   )
 }
 
-/* ─── 总览卡 ───────────────────────────────── */
-
-function StatCard({ label, value, foot, extra, onClick }: {
-  label: string
-  value: React.ReactNode
-  foot?: React.ReactNode
-  extra?: React.ReactNode
-  onClick?: () => void
-}): React.ReactElement {
-  const className = onClick ? 'ck-stat ck-stat-link' : 'ck-stat'
-  return (
-    <Card
-      render={onClick ? <Button variant='outline' nativeButton={false} render={<div />} /> : undefined}
-      className={`${className} block h-auto w-full whitespace-normal text-left font-normal`}
-      onClick={onClick}
-    >
-      <div className="ck-stat-label">{label}</div>
-      <div className="ck-stat-value">{value}</div>
-      {foot ? <div className="ck-stat-foot">{foot}</div> : null}
-      {extra}
-    </Card>
-  )
-}
+/* ─── 总览指标 ─────────────────────────────── */
 
 /**
- * 总览卡（四张，与旧实现逐项一致）。
+ * 总览指标（一条紧凑横条，四格）。
  *
- * 旧版是：今日签到（带进度条）/ 定时签到（可点进「定时签到」页）/
- * 待领新手福利 / 累计签到记录（可点进「签到记录」页）。
- * 点卡切页走自定义事件，理由见 `checkin-page.tsx` 的 `wb:checkin-tab`。
+ * 点击行为：今日签到 → 切到「每日签到」；定时签到 → 切到「定时签到」页；
+ * 福利与任务 → 切到「福利与任务」；累计记录 → 切到「签到记录」页。
  */
-function StatsGrid({ center }: { center: CheckinCenter }): React.ReactElement {
+function MetricCell({ label, value, unit, foot, onClick }: {
+  label: string
+  value: React.ReactNode
+  unit?: React.ReactNode
+  foot?: React.ReactNode
+  onClick?: () => void
+}): React.ReactElement {
+  const content = <>
+    <span className='ck-metric-label'>{label}</span>
+    <span className='ck-metric-value'>{value}{unit ? <small>{unit}</small> : null}</span>
+    {foot ? <span className='ck-metric-foot'>{foot}</span> : null}
+  </>
+  return onClick
+    ? <button type='button' className='ck-metric ck-metric-link' onClick={onClick}>{content}</button>
+    : <div className='ck-metric'>{content}</div>
+}
+
+export function CheckinStats({ center }: { center: CheckinCenter }): React.ReactElement | null {
   const { daily, extras } = center
+  const hasAnything = daily.providers.length > 0 || daily.outOfScope.length > 0
+    || extras.onboarding.length > 0 || extras.plans.length > 0 || extras.growth.length > 0
+    || (extras.campaigns?.length ?? 0) > 0
+    || (center.pluginTasks?.length ?? 0) > 0
+  if (!hasAnything) return null
   const auto = center.auto
-  const percent = daily.todayEligible > 0
-    ? (daily.todayDone / daily.todayEligible) * 100
-    : 0
   const outCount = daily.outOfScope.reduce((sum, item) => sum + item.count, 0)
 
-  // 定时签到卡：启用的条目数与下一条的执行时刻
+  // 定时签到：启用的条目数与下一条的执行时刻
   const enabledEntries = (auto?.schedules ?? []).filter(entry => entry.enabled)
   const nextRun = enabledEntries
     .map(entry => Number(entry.nextRunAt))
     .filter(stamp => Number.isFinite(stamp) && stamp > 0)
     .sort((a, b) => a - b)[0]
 
-  // 新手福利卡：已查到的账号里有几项待领
-  let onboardingChecked = 0
+  // 新手福利：已查到的账号里有几项待领
   let onboardingPending = 0
   for (const row of extras.onboarding) {
-    const cache = store.onboarding.get(row.id)
-    if (cache?.status !== 'loaded') continue
-    onboardingChecked += 1
-    if (!cache.settled) onboardingPending += cache.tasks.filter(task => !task.done && !task.blocked).length
+    onboardingPending += onboardingSummary(onboardingOf(row.id)).pending
   }
+
+  // 福利与任务：去重账号总数 + 各分类简报
+  const benefitAccountIds = new Set<string>([
+    ...extras.onboarding.map(row => row.id),
+    ...(extras.campaigns ?? []).map(row => row.id),
+    ...extras.plans.map(row => row.id),
+    ...extras.growth.map(row => row.id),
+  ])
+  const benefitAccounts = benefitAccountIds.size
+  const activityCount = (extras.campaigns?.length ?? 0) + extras.plans.length
+  const benefitTasks = (center.pluginTasks ?? []).filter(
+    row => row.category === 'rewards' || row.category === 'growth',
+  ).length
+  const benefitFootParts: string[] = []
+  if (onboardingPending > 0) benefitFootParts.push(t('新手待领 {n} 项', { n: onboardingPending }))
+  else if (extras.onboarding.length > 0) benefitFootParts.push(t('新手 {n}', { n: extras.onboarding.length }))
+  if (activityCount > 0) benefitFootParts.push(t('活动 {n}', { n: activityCount }))
+  if (extras.growth.length > 0) benefitFootParts.push(t('成长 {n}', { n: extras.growth.length }))
+  if (benefitTasks > 0 && benefitAccounts === 0) benefitFootParts.push(t('自动任务 {n} 项', { n: benefitTasks }))
 
   const goTab = (tab: string) => window.dispatchEvent(new CustomEvent('wb:checkin-tab', { detail: { tab } }))
 
   return (
-    <div className="ck-stats">
-      <StatCard
-        label="今日签到"
-        value={daily.todayEligible > 0
-          ? <>{daily.todayDone}<small> / {daily.todayEligible}</small></>
-          : <span className="ck-pending">—</span>}
-        extra={daily.todayEligible > 0
-          ? <Progress className="ck-stat-bar" value={percent} />
-          : null}
-        foot={outCount > 0 ? `另有 ${outCount} 个账号不参与每日签到` : '全部账号均可签到'}
+    <div className='ck-metrics'>
+      <MetricCell
+        label={t('今日签到')}
+        value={daily.todayEligible > 0 ? daily.todayDone : <span className='ck-pending'>—</span>}
+        unit={daily.todayEligible > 0 ? `/ ${daily.todayEligible}` : undefined}
+        foot={outCount > 0
+          ? t('另有 {n} 个账号不参与', { n: outCount })
+          : t('全部账号均可签到')}
+        onClick={() => goTab('daily')}
       />
-      <StatCard
-        label="定时签到"
-        value={enabledEntries.length > 0
-          ? <>{enabledEntries.length}<small> / {auto?.schedules?.length ?? 0} 条启用</small></>
-          : <span className="ck-pending">—</span>}
+      <MetricCell
+        label={t('定时签到')}
+        value={enabledEntries.length > 0 ? enabledEntries.length : <span className='ck-pending'>—</span>}
+        unit={enabledEntries.length > 0 ? `/ ${auto?.schedules?.length ?? 0} 条启用` : undefined}
         foot={auto?.enabled !== true
-          ? '总开关已关闭 · 在「定时签到」页打开'
-          : nextRun
-            ? `下次 ${formatTime(nextRun)} · 点此管理条目`
-            : '暂无启用的条目 · 点此添加'}
+          ? t('总开关已关闭')
+          : nextRun ? t('下次 {time}', { time: formatTime(nextRun) }) : t('暂无启用的条目')}
         onClick={() => goTab('schedule')}
       />
-      <StatCard
-        label="待领新手福利"
-        value={extras.onboarding.length > 0
-          ? onboardingChecked > 0
-            ? <>{onboardingPending}<small> 项</small></>
-            : <span className="ck-pending">—</span>
-          : <span className="ck-pending">无</span>}
-        foot={extras.onboarding.length > 0
-          ? `已有结果 ${onboardingChecked} / 共 ${extras.onboarding.length} 个账号`
-          : '没有支持新手福利的账号'}
-        onClick={() => patch({ centerSection: 'onboarding' })}
+      <MetricCell
+        label={t('福利与任务')}
+        value={benefitAccounts > 0
+          ? benefitAccounts
+          : benefitTasks > 0 ? benefitTasks : <span className='ck-pending'>{t('无')}</span>}
+        unit={benefitAccounts > 0 ? t('个账号') : benefitTasks > 0 ? t('项任务') : undefined}
+        foot={benefitFootParts.length > 0 ? benefitFootParts.join(' · ') : t('暂无可用的福利与任务')}
+        onClick={() => goTab('benefits')}
       />
-      <StatCard
-        label="累计签到记录"
-        value={store.recordsLoaded ? store.recordsTotal : <span className="ck-pending">—</span>}
-        foot="每账号一条明细 · 点此查看「签到记录」"
+      <MetricCell
+        label={t('累计签到记录')}
+        value={typeof center.recordsTotal === 'number'
+          ? center.recordsTotal
+          : store.recordsLoaded ? store.recordsTotal : <span className='ck-pending'>—</span>}
+        foot={t('每账号一条明细')}
         onClick={() => goTab('records')}
       />
     </div>
   )
 }
 
-/**
- * 范围外账号的说明（**卡内的一行**，不是独立卡片）。
- *
- * 旧实现就是把它挂在「每日签到」卡底部的 `ck-fold-note` 里：它是那张卡的
- * **脚注**（解释「为什么这些账号没出现在上面的列表里」），独立成卡会显得
- * 它们是另一类功能。这是我早先迁移时漏掉的一处。
- */
-function OutOfScopeNote({ items }: { items: { label: string; reason: string; count: number }[] }): React.ReactElement {
-  const list = items
-    .map(item => `${item.label} ×${item.count}（${item.reason}）`)
-    .join('；')
-  return (
-    <div className="ck-fold-note">
-      {t('不参与每日签到')}：{list}。
-    </div>
-  )
-}
-
-/* ─── 每日签到 ─────────────────────────────── */
-
-function StatusBadge({ status }: { status: AccountCheckinStatus }): React.ReactElement {
-  const variants = { ok: 'success', warn: 'warning', bad: 'destructive', mute: 'outline', brand: 'brand' } as const
-  return <Badge variant={variants[checkinStatusTone(status)]} shape='tag'>{t(checkinStatusLabel(status))}</Badge>
-}
-
-/** 同类未完成状态明确显示；混合状态仍保留“部分 / 待签”汇总。 */
-function GroupBadge({ group }: { group: ProviderGroup }): React.ReactElement {
-  if (!group.totalCount) return <Badge variant="outline" shape="tag">无账号</Badge>
-  if (group.doneCount >= group.totalCount) return <StatusBadge status='done' />
-  const states = group.accounts.map(accountCheckinStatus)
-  if (states.includes('confirming')) return <StatusBadge status='confirming' />
-  if (states.includes('failed')) return <StatusBadge status='failed' />
-  if (states.includes('captcha')) return <StatusBadge status='captcha' />
-  if (states.every(status => status === 'inactive')) return <StatusBadge status='inactive' />
-  if (states.every(status => status === 'ineligible')) return <StatusBadge status='ineligible' />
-  if (group.doneCount > 0) return <Badge variant="warning" shape="tag">部分</Badge>
-  return <StatusBadge status='pending' />
-}
-
-/** 账号明细表（展开区） */
-function AccountTable({ group }: { group: ProviderGroup }): React.ReactElement {
-  const modes = modesOf(group)
-  // 分档执行由插件申报：keepalive / claim / full 各一颗按钮 —— 领取才加积分、
-  // 保活只维持活跃，分开是刻意的
-  const dailyActivity = modes.some(mode => mode === 'keepalive' || mode === 'claim' || mode === 'full')
-  return (
-    <Table container={false} className="ck-table">
-      <TableHeader>
-        <TableRow>
-          <TableHead>账号</TableHead>
-          <TableHead>今日签到</TableHead>
-          <TableHead>上次签到时间</TableHead>
-          <TableHead />
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {group.accounts.map(account => (
-          <AccountRow key={account.id} account={account} modes={modes} dailyActivity={dailyActivity} manualPlans={group.manualPlans === true} />
-        ))}
-      </TableBody>
-    </Table>
-  )
-}
-
-function AccountRow({ account, modes, dailyActivity, manualPlans }: {
-  account: CheckinAccount
-  modes: string[]
-  dailyActivity: boolean
-  manualPlans: boolean
-}): React.ReactElement {
-  const busy = (mode: string) => store.signing.has(`${account.id}:${mode}`)
-  const status = accountCheckinStatus(account)
-  const daily = account.dailyCheckin
-  return (
-    <TableRow>
-      <TableCell>
-        {account.name}
-        {/* 连登天数：0 = 还没读到过，不显示成「连登 0 天」 */}
-        {account.streakDays > 0
-          ? <span className="ck-sub"> · 连登 {account.streakDays} 天</span>
-          : null}
-        {account.available ? null : <Badge variant="outline" shape="tag">凭据不可用</Badge>}
-      </TableCell>
-      <TableCell>
-        <StatusBadge status={status} />
-        {checkinPlanProgress(daily) && daily
-          ? <span className="ck-sub"> · {t('已领 {done} / {total} 份套餐', {
-            done: daily.completedCount, total: daily.totalCount,
-          })}</span> : null}
-        {daily?.message && status !== 'done'
-          ? <div className='ck-sub max-w-[420px] whitespace-normal break-words'>{t(daily.message)}</div> : null}
-      </TableCell>
-      <TableCell className="ck-sub">{formatTime(account.checkinAt)}</TableCell>
-      <TableCell className="ck-right">
-        <span className="ck-inline">
-          {dailyActivity
-            ? modes.map(mode => (
-              <Button
-                key={mode}
-                size="sm"
-                variant="ghost"
-                disabled={busy(mode) || !account.available}
-                title={MODE_TITLE[mode]}
-                onClick={() => void signSingle(account.id, mode)}
-              >
-                {busy(mode) ? `${MODE_LABEL[mode] ?? mode}中…` : (MODE_LABEL[mode] ?? mode)}
-              </Button>
-            ))
-            : (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy('checkin') || !account.available}
-                onClick={() => {
-                  if (manualPlans && window.wbZcodePlans?.open) {
-                    window.wbZcodePlans.open({ id: account.id, name: account.name })
-                  } else {
-                    void signSingle(account.id, 'checkin')
-                  }
-                }}
-              >
-                {manualPlans ? t('套餐明细') : busy('checkin')
-                  ? t(daily?.queryOnly ? '查询中…' : '签到中…') : t(checkinActionLabel(account))}
-              </Button>
-            )}
-        </span>
-      </TableCell>
-    </TableRow>
-  )
-}
-
-function ProviderRow({ group }: { group: ProviderGroup }): React.ReactElement {
-  const [expanded, setExpanded] = React.useState(false)
-  const hasAccounts = group.totalCount > 0
-  return (
-    <CheckinRow provider={group.id} name={group.label} description={group.description}
-      note={group.uiHooks?.includes('umid_component') ? <CheckinUmid /> : undefined}
-      expandable={hasAccounts} expanded={expanded} onExpandedChange={setExpanded}
-      summary={<>
-        <span className="ck-row-count">
-          {hasAccounts ? `${group.totalCount} 账号 · ${group.doneCount} 已签` : '—'}
-        </span>
-        <GroupBadge group={group} />
-      </>}>
-      <AccountTable group={group} />
-    </CheckinRow>
-  )
-}
-
-/* ─── 新手福利 ─────────────────────────────── */
-
-/**
- * 新手福利行。
- *
- * 明细要打上游，快照不带 —— 所以这里的按钮是「查询任务」，点了才查。
- * 状态缓存在 `store.onboarding`（跨标签页保留，切走再回来不用重查）。
- */
-function OnboardingRow({ row }: { row: OnboardingEntry }): React.ReactElement {
-  const cache = onboardingOf(row.id)
-  const [expanded, setExpanded] = React.useState(false)
-  const tasks = cache.tasks
-  const unclaimed = cache.settled ? 0 : tasks.filter(task => !task.done && !task.blocked).length
-  const status = cache.status
-
-  return (
-    <CheckinRow provider={row.provider} name={row.name}
-      expandable={tasks.length > 0} expanded={expanded} onExpandedChange={setExpanded}
-      description={<>
-        {cache.settled
-          ? t('一次性福利已结清，无需重复查询')
-          : status === 'loaded'
-            ? `已领 ${tasks.filter(task => task.done).length}/${tasks.length} · 累计 ${cache.earned} 积分`
-            : status === 'loading' ? '正在查询…' : '尚未查询任务状态'}
-        {cache.settledAt ? ` · ${t('结算于 {time}', { time: formatTime(cache.settledAt) })}`
-          : cache.checkedAt ? ` · 查询于 ${formatTime(cache.checkedAt)}` : ''}
-      </>}
-      summary={cache.settled
-        ? <Badge variant="success" shape="tag">已领取</Badge>
-        : status === 'loaded' && unclaimed > 0
-          ? <Badge variant="warning" shape="tag">{unclaimed} 项待领</Badge>
-          : status === 'loaded'
-            ? <Badge variant="outline" shape="tag">{t('暂无可领取福利')}</Badge>
-            : status === 'error'
-              ? <Badge variant="destructive" shape="tag">查询失败</Badge>
-              : null}
-      note={status === 'error' && cache?.error ? `查询失败：${cache.error}` : undefined}
-      actions={<>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={status === 'loading' || cache?.claiming === true}
-          onClick={() => void queryOnboarding(row.id, true)}
-        >
-          {status === 'loading' ? '查询中…' : '查询任务'}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={status !== 'loaded' || cache.claiming || cache.settled || (row.provider !== 'officeace' && unclaimed === 0)}
-          onClick={() => void claimOnboarding(row.id)}
-        >
-          {cache?.claiming ? '领取中…' : unclaimed > 0 ? `一键领取（${unclaimed}）` : '领取'}
-        </Button>
-      </>}>
-      {tasks.map(task => (
-        <div className="ck-task-line" key={task.key}>
-          <span className={task.done ? 'ck-task-tick done' : 'ck-task-tick'}>{task.done ? '✓' : '·'}</span>
-          <span className="ck-task-title">{task.title}</span>
-          <span className="ck-task-pts">+{task.points}</span>
-          <span className="ck-task-st">
-            {task.claiming
-              ? <Badge variant="warning" shape="tag">领取中</Badge>
-              : task.done
-                ? <Badge variant="success" shape="tag">已领取</Badge>
-                : task.blocked
-                  ? <Badge variant="outline" shape="tag">暂不可领</Badge>
-                  : task.error
-                    ? <Badge variant="destructive" shape="tag">{task.error}</Badge>
-                    : <Badge variant="brand" shape="tag">可领取</Badge>}
-          </span>
-        </div>
-      ))}
-    </CheckinRow>
-  )
-}
-
-/* ─── 活动福利（ZCode 套餐）────────────────── */
-
-/**
- * 今天（北京时间）在本地台账里领过的套餐 id。
- *
- * 上游按北京判「今天」，所以日界也按北京算 —— 与宿主 `claimedPlanIdsToday`
- * 同一口径（跟本机时区走会在海外的部署上把「今天」判错）。
- */
-function claimedPlansToday(claimPlans: Record<string, number> | null | undefined): string[] {
-  if (!claimPlans || typeof claimPlans !== 'object') return []
-  const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
-  return Object.entries(claimPlans)
-    .filter(([, at]) => {
-      const stamp = Number(at)
-      if (!Number.isFinite(stamp) || stamp <= 0) return false
-      return new Date(stamp + 8 * 3600 * 1000).toISOString().slice(0, 10) === today
-    })
-    .map(([planId]) => planId)
-}
-
-/**
- * 活动福利的一行（ZCode 限时体验套餐）。
- *
- * 这一行只提供**入口**：套餐明细与逐份领取在宿主那个弹窗里（`wbZcodePlans`）。
- * 迁到客户端之后可以直接调它 —— 早先页面在 iframe 里拿不到那个岛，只能靠
- * postMessage 请宿主代开，宿主没响应时就退化成一句「去账号页操作」。
- */
-function PlanRow({ row }: { row: PlanEntry }): React.ReactElement {
-  const claimed = claimedPlansToday(row.claimPlans)
-  const hasClaimed = claimed.length > 0
-  const desc = hasClaimed
-    ? '点「套餐明细」看领到了哪几份、什么时候生效；活动期内每天可再领'
-    : row.claimAt
-      ? `上次领取 ${formatTime(row.claimAt)} · 领取需通过滑块验证码`
-      : '限时体验套餐（start-plan），活动期内每天一份 · 领取需滑块验证码'
-  return (
-    <div className="ck-welfare-row">
-      <ProviderLogo id={row.provider || 'zcode'} label="ZCode" />
-      <div className="ck-prov-info">
-        <div className="ck-prov-name">
-          {row.name || row.id}
-          {hasClaimed
-            ? (
-              <Badge
-                variant="success"
-                shape="tag"
-                title={`本地台账里今天（北京时间）领过的套餐：${claimed.join('、')}`}
-              >
-                今天已领 {claimed.length} 份
-              </Badge>
-            )
-            : <Badge variant="outline" shape="tag" title="本地台账里今天还没领过；活动期内每天发一份新套餐">今天未领</Badge>}
-        </div>
-        <div className="ck-prov-desc">{desc}</div>
-      </div>
-      <div className="ck-prov-right">
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => window.wbZcodePlans?.open?.({ id: row.id, name: row.name })}
-        >
-          {hasClaimed ? '套餐明细' : '去领取'}
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-/* ─── 成长任务（WorkBuddy 国内版）────────────── */
-
-/**
- * 成长任务的一行。
- *
- * 三块内容：任务树（逐条点亮 / 领奖）、开学季（任务 + 抽奖）、猫猫旅行。
- * 明细要打一次上游，所以行上是「查询任务」按钮，点了才查。
- *
- * 「一键完成」逐条调用单任务端点（见 `runGrowth` 的说明）：全量一次请求会
- * 超过管理 API 的 60 秒转发超时。
- */
-function GrowthRow({ row }: { row: GrowthEntry }): React.ReactElement {
-  const cache = growthOf(row.id)
-  const tasks = cache.tasks ?? []
-  const runnable = tasks.filter(task => growthTaskRunnable(task, 'full'))
-  const pending = runnable.filter(task => !growthTaskCompleted(task))
-  const loaded = cache.status === 'loaded' && tasks.length > 0
-  const [expanded, setExpanded] = React.useState(false)
-  const running = cache.running || cache.runningSchool
-
-  return (
-    <CheckinRow provider={row.provider || 'workbuddy'} name={row.name || row.id}
-      expandable={loaded} expanded={expanded} onExpandedChange={setExpanded}
-      description={<>
-        {cache.status === 'loaded'
-          ? `${runnable.length} 项任务 · ${pending.length} 项可完成`
-          : '查询任务树并一键点亮 / 领奖（含开学季与猫猫旅行）'}
-        {cache.checkedAt ? ` · 查询于 ${formatTime(cache.checkedAt)}` : ''}
-      </>}
-      summary={cache.status === 'loaded'
-        ? pending.length > 0
-          ? <Badge variant="warning" shape="tag">{pending.length} 项可完成</Badge>
-          : <Badge variant="success" shape="tag">全部完成</Badge>
-        : cache.status === 'error'
-          ? <Badge variant="destructive" shape="tag">查询失败</Badge>
-          : null}
-      note={cache.status === 'error' ? `查询失败：${cache.error}` : undefined}
-      actions={<>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={cache.status === 'loading' || running}
-          onClick={() => void queryGrowth(row.id)}
-        >
-          {cache.status === 'loading' ? '查询中…' : '查询任务'}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={cache.status !== 'loaded' || running}
-          title="接单 + 点亮 + 领奖（只处理已实测沉淀的任务）"
-          onClick={() => void runGrowth(row.id, 'full')}
-        >
-          {cache.running ? '执行中…' : '一键完成'}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={cache.status !== 'loaded' || running}
-          title="只领取已完成任务的奖励（幂等，重复点不会重复入账）"
-          onClick={() => void runGrowth(row.id, 'claim')}
-        >
-          领取
-        </Button>
-      </>}>
-      <div className="ck-fold-note">
-        {cache.energy !== null && cache.energy !== undefined ? `能量 ${cache.energy}` : ''}
-        {cache.streak !== null && cache.streak !== undefined ? ` · 连登 ${cache.streak} 天` : ''}
-        {cache.energy === null && cache.streak === null ? '（能量 / 连登读数本次未取到）' : ''}
-      </div>
-      {tasks.map(task => {
-        const result = cache.results.find(item => item.code === task.code)
-        return (
-          <div className="ck-task-line" key={task.code}>
-            <span className={task.status === 'claimed' ? 'ck-task-tick done' : 'ck-task-tick'}>
-              {task.status === 'claimed' ? '✓' : '·'}
-            </span>
-            <span title={task.description || task.source || task.code}>
-              {task.title || task.code}
-              {task.target > 1 ? ` (${task.current}/${task.target})` : ''}
-            </span>
-            {result ? <span className="ck-task-pts">{result.message}</span> : null}
-            <span className="ck-task-st">
-              {task.status === 'claimed'
-                ? <Badge variant="success" shape="tag">已领取</Badge>
-                : growthTaskRunnable(task, 'claim')
-                  ? <Badge variant="brand" shape="tag">可领取</Badge>
-                  : task.unforgeable
-                    ? <Badge variant="outline" shape="tag">需真实操作</Badge>
-                    : !task.supported
-                      ? <Badge variant="outline" shape="tag">不支持</Badge>
-                      : task.locked
-                        ? <Badge variant="outline" shape="tag">未解锁</Badge>
-                        : <Badge variant="warning" shape="tag">待完成</Badge>}
-            </span>
-          </div>
-        )
-      })}
-      {/* 开学季与猫猫旅行：各自一个动作按钮（不走任务树的逐条执行） */}
-      <div className="ck-grow-extra">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={running}
-          onClick={() => void runSchool(row.id, false)}
-        >
-          {cache.runningSchool ? '执行中…' : '开学季任务'}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={running}
-          onClick={() => void runSchool(row.id, true)}
-        >
-          开学季 + 抽奖
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={running}
-          onClick={() => void runTravelOnce(row.id)}
-        >
-          猫猫旅行一趟
-        </Button>
-      </div>
-    </CheckinRow>
-  )
-}
-
 /* ─── 主体 ─────────────────────────────────── */
+
+/** provider id → 展示名（快照只给 id 时用共享目录兜底，取不到就原样显示 id） */
+function providerLabel(id: string): string {
+  return window.wbProviders?.labelOf?.(id) || id
+}
 
 export function CenterTab({ center }: { center: CheckinCenter }): React.ReactElement {
   const { daily, extras } = center
-  const hasAnything = daily.providers.length > 0 || daily.outOfScope.length > 0
-    || extras.onboarding.length > 0 || extras.plans.length > 0 || extras.growth.length > 0
   const section = store.centerSection
   const runningAll = store.runningAll || center.auto?.running === true
 
+  // 两个档位各有一枚状态筛选与一个「选中的提供商」，互不影响
+  const [filters, setFilters] = React.useState<Record<string, StatusFilter>>({
+    daily: 'all', benefits: 'all',
+  })
+  const [providerIds, setProviderIds] = React.useState<Record<string, string>>({
+    daily: '', benefits: '',
+  })
+  const [benefitKind, setBenefitKind] = React.useState<BenefitKind>('all')
+  // 活动福利的「已领 / 总数 / 可见数」由行内查询结果决定，所以由 PlansSection 上报
+  const [plansCounts, setPlansCounts] = React.useState<PlansCounts>({
+    claimed: 0, total: 0, visible: 0, campaignVisible: 0, planVisible: 0, claimable: 0, busy: false, byProvider: {},
+  })
+  const [plansReported, setPlansReported] = React.useState(false)
+  const reportPlansCounts = React.useCallback((counts: PlansCounts) => {
+    setPlansReported(true)
+    setPlansCounts(current => current.claimed === counts.claimed && current.total === counts.total
+      && current.visible === counts.visible
+      && current.campaignVisible === counts.campaignVisible
+      && current.planVisible === counts.planVisible
+      && current.claimable === counts.claimable && current.busy === counts.busy
+      && JSON.stringify(current.byProvider) === JSON.stringify(counts.byProvider) ? current : counts)
+  }, [])
+  const scrollRef = React.useRef<HTMLDivElement | null>(null)
+  const filter = filters[section] ?? 'all'
+  const rawProviderId = providerIds[section] ?? ''
+  const setFilter = (next: StatusFilter) => setFilters(current => ({ ...current, [section]: next }))
+  const setProviderId = (next: string) => setProviderIds(current => ({ ...current, [section]: next }))
+
+  // 新手福利：还有几项待领（明细要打上游，没查过的算不出来）
+  let onboardingPending = 0
+  for (const row of extras.onboarding) {
+    onboardingPending += onboardingSummary(onboardingOf(row.id)).pending
+  }
+
+  /* ── 左栏：当前档位里的提供商 ── */
+
+  const campaignRows = extras.campaigns ?? []
+  const plansRows = extras.plans
+
+  const benefitAccountMap = new Map<string, Set<string>>()
+  const addBenefitAccount = (provider: string, id: string) => {
+    const key = provider || ''
+    let set = benefitAccountMap.get(key)
+    if (!set) {
+      set = new Set()
+      benefitAccountMap.set(key, set)
+    }
+    set.add(id)
+  }
+  for (const row of extras.onboarding) addBenefitAccount(row.provider, row.id)
+  for (const row of campaignRows) addBenefitAccount(row.provider, row.id)
+  for (const row of plansRows) addBenefitAccount(row.provider, row.id)
+  for (const row of extras.growth) addBenefitAccount(row.provider, row.id)
+
+  const uniqueBenefitIds = new Set<string>([
+    ...extras.onboarding.map(row => row.id),
+    ...campaignRows.map(row => row.id),
+    ...plansRows.map(row => row.id),
+    ...extras.growth.map(row => row.id),
+  ])
+
+  const railOptions: ProviderOption[] = section === 'daily'
+    ? daily.providers.map(group => ({ id: group.id, label: group.label, done: group.doneCount, total: group.totalCount }))
+    : [...benefitAccountMap].map(([id, ids]) => ({
+      id,
+      label: providerLabel(id),
+      done: null,
+      total: ids.size,
+    }))
+
+  const railTaskCategories = section === 'daily' ? ['checkin'] : ['rewards', 'growth']
+  for (const row of center.pluginTasks ?? []) {
+    if (!railTaskCategories.includes(row.category) || railOptions.some(option => option.id === row.provider)) continue
+    railOptions.push({ id: row.provider, label: row.providerLabel || providerLabel(row.provider), done: null, total: 0, isTask: true })
+  }
+
+  const providerId = rawProviderId && railOptions.some(option => option.id === rawProviderId) ? rawProviderId : ''
+
+  const railTotal = section === 'daily'
+    ? railOptions.reduce<{ done: number; all: number }>((sum, option) => ({
+      done: sum.done + (option.done ?? 0), all: sum.all + option.total,
+    }), { done: 0, all: 0 })
+    : { done: null, all: uniqueBenefitIds.size }
+
+  /* ── 每日签到判据 ── */
+
+  const dutyTotal = daily.providers.reduce((sum, group) => sum + group.totalCount, 0)
+  const dutyDone = daily.providers.reduce((sum, group) => sum + group.doneCount, 0)
+  const dutyEntries = daily.providers
+    .filter(group => !providerId || group.id === providerId)
+    .map(group => ({
+      group,
+      accounts: byStatus(group.accounts, filter, account => accountCheckinStatus(account) === 'done'),
+    }))
+    .filter(entry => entry.accounts.length > 0)
+
+  /* ── 福利与任务判据 ── */
+
+  const onboardingDone = (row: OnboardingEntry) => onboardingSummary(onboardingOf(row.id)).claimed
+  const scopedOnboarding = providerId ? extras.onboarding.filter(row => (row.provider || '') === providerId) : extras.onboarding
+  const onboardingRows = byStatus(scopedOnboarding, filter, onboardingDone)
+  const onboardingBusy = store.onboardingBatch !== null || onboardingRows.some(row => {
+    const cache = onboardingOf(row.id)
+    return cache.status === 'loading' || cache.claiming
+  })
+
+  /** 成长任务：任务树查过、且手上没有还能完成的 = 已完成 */
+  const growthDone = (row: GrowthEntry) => {
+    const cache = growthOf(row.id)
+    if (cache?.status !== 'loaded' || cache.tasks.length === 0) return false
+    return cache.tasks.filter(task => growthTaskRunnable(task, 'full'))
+      .every(task => growthTaskCompleted(task))
+  }
+  const scopedGrowth = providerId ? extras.growth.filter(row => (row.provider || '') === providerId) : extras.growth
+  const growthRows = byStatus(scopedGrowth, filter, growthDone)
+  const growthBusy = store.growthBatch !== null || growthRows.some(row => {
+    const cache = growthOf(row.id)
+    return cache.status === 'loading' || cache.running || cache.runningSchool
+  })
+
+  const scopedCampaigns = providerId ? campaignRows.filter(row => (row.provider || '') === providerId) : campaignRows
+  const scopedPlans = providerId ? plansRows.filter(row => (row.provider || '') === providerId) : plansRows
+  const scopedRewardsTasks = (center.pluginTasks ?? []).filter(
+    row => (!providerId || row.provider === providerId) && row.category === 'rewards',
+  )
+  const scopedGrowthTasks = (center.pluginTasks ?? []).filter(
+    row => (!providerId || row.provider === providerId) && row.category === 'growth',
+  )
+
+  const availableBenefitKinds: Array<Exclude<BenefitKind, 'all'>> = []
+  if (scopedOnboarding.length > 0) availableBenefitKinds.push('onboarding')
+  if (scopedCampaigns.length > 0 || scopedPlans.length > 0 || scopedRewardsTasks.length > 0) availableBenefitKinds.push('activity')
+  if (scopedGrowth.length > 0 || scopedGrowthTasks.length > 0) availableBenefitKinds.push('growth')
+
+  const activeBenefitKind: BenefitKind = availableBenefitKinds.includes(benefitKind as Exclude<BenefitKind, 'all'>)
+    ? benefitKind
+    : 'all'
+
+  const showOnboarding = activeBenefitKind === 'all' || activeBenefitKind === 'onboarding'
+  const showActivity = activeBenefitKind === 'all' || activeBenefitKind === 'activity'
+  const showGrowth = activeBenefitKind === 'all' || activeBenefitKind === 'growth'
+
+  let benefitsTotal = 0
+  let benefitsDone = 0
+  if (showOnboarding) {
+    benefitsTotal += scopedOnboarding.length
+    benefitsDone += scopedOnboarding.filter(onboardingDone).length
+  }
+  if (showActivity) {
+    const activityTotal = providerId
+      ? plansCounts.byProvider[providerId]?.total ?? (scopedCampaigns.length + scopedPlans.length)
+      : plansCounts.total || (campaignRows.length + plansRows.length)
+    const activityDone = providerId
+      ? plansCounts.byProvider[providerId]?.claimed ?? 0
+      : plansCounts.claimed
+    benefitsTotal += activityTotal
+    benefitsDone += activityDone
+  }
+  if (showGrowth) {
+    benefitsTotal += scopedGrowth.length
+    benefitsDone += scopedGrowth.filter(growthDone).length
+  }
+
+  /* ── 标题与状态 ── */
+
+  const dailyScopedTotal = providerId ? (railOptions.find(o => o.id === providerId)?.total ?? 0) : dutyTotal
+  const dailyScopedDone = providerId
+    ? daily.providers.find(group => group.id === providerId)?.doneCount ?? 0
+    : dutyDone
+
+  const headerTitle = section === 'daily' ? t('每日签到') : t('福利与任务')
+  const headerSummary = section === 'daily'
+    ? (daily.todayEligible > 0
+      ? t('{done} / {total} 个账号已签', { done: daily.todayDone, total: daily.todayEligible })
+      : t('今天没有需要签到的账号'))
+    : (onboardingPending > 0
+      ? t('新手福利、活动套餐与成长任务 · {n} 项待领', { n: onboardingPending })
+      : t('新手福利、活动套餐与成长任务'))
+
+  const dailyEmptyText = dailyScopedTotal === 0
+    ? t('没有可签到的账号')
+    : filter === 'done'
+      ? t('今天还没有账号签到，切到「全部」看看哪些还没签。')
+      : t('今天的账号都签完了。')
+
+  const dailyAccountCount = dutyEntries.reduce((sum, entry) => sum + entry.accounts.length, 0)
+  const dailyPaging = useClientPaging(dailyAccountCount, 'checkin-daily')
+  const pagedDutyEntries = (() => {
+    if (!dailyPaging.paged) return dutyEntries
+    const out: Array<{ group: typeof dutyEntries[number]['group']; accounts: typeof dutyEntries[number]['accounts']; continued?: boolean }> = []
+    let cursor = 0
+    for (const entry of dutyEntries) {
+      const from = Math.max(0, dailyPaging.rangeStart - 1 - cursor)
+      const to = Math.min(entry.accounts.length, dailyPaging.rangeEnd - cursor)
+      if (from < to) {
+        out.push({ group: entry.group, accounts: entry.accounts.slice(from, to), continued: from > 0 })
+      }
+      cursor += entry.accounts.length
+    }
+    return out
+  })()
+
+  const onboardingCount = showOnboarding ? onboardingRows.length : 0
+  const campaignVisibleCount = showActivity
+    ? (plansReported ? plansCounts.campaignVisible : scopedCampaigns.length)
+    : 0
+  const planVisibleCount = showActivity
+    ? (plansReported ? plansCounts.planVisible : scopedPlans.length)
+    : 0
+  const growthCount = showGrowth ? growthRows.length : 0
+  const benefitAccountCount = onboardingCount + campaignVisibleCount + planVisibleCount + growthCount
+  const benefitsPaging = useClientPaging(benefitAccountCount, 'checkin-benefits')
+  const benefitSlices: BenefitsSlices | undefined = benefitsPaging.paged ? (() => {
+    const winStart = Math.max(0, benefitsPaging.rangeStart - 1)
+    const winEnd = Math.max(winStart, benefitsPaging.rangeEnd)
+    const sliceOf = (offset: number, length: number) => {
+      const start = Math.max(0, Math.min(length, winStart - offset))
+      const end = Math.max(start, Math.min(length, winEnd - offset))
+      return { start, end }
+    }
+    const onboarding = sliceOf(0, onboardingCount)
+    const campaigns = sliceOf(onboardingCount, campaignVisibleCount)
+    const plans = sliceOf(onboardingCount + campaignVisibleCount, planVisibleCount)
+    const growth = sliceOf(onboardingCount + campaignVisibleCount + planVisibleCount, growthCount)
+    return { onboarding, campaigns, plans, growth }
+  })() : undefined
+
+  React.useEffect(() => {
+    dailyPaging.goto(1)
+  }, [providerIds.daily, filters.daily])
+  React.useEffect(() => {
+    benefitsPaging.goto(1)
+  }, [providerIds.benefits, filters.benefits, activeBenefitKind])
+  React.useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [section, providerId, filter, activeBenefitKind, dailyPaging.page, dailyPaging.size, benefitsPaging.page, benefitsPaging.size])
+
+  const railVisible = railOptions.length > 0
+
   return (
-    <div className="ck-main">
-      {hasAnything ? <StatsGrid center={center} /> : null}
-      <div className="ck-tabs">
-        <SegmentedControl
-          options={CHECKIN_SECTION_OPTIONS}
-          value={section}
-          onValueChange={centerSection => patch({ centerSection })}
-          aria-label={t('签到功能分类')}
-          className="max-w-full flex-wrap"
-        />
-      </div>
+    <div className="ck-center">
       {section === 'daily' && daily.providers.length === 0 ? <EmptyState /> : null}
 
-      {section === 'daily' && daily.providers.length > 0 ? (
-        <Card render={<section />} className="panel">
-          <CardHeader className="panel-head">
-            <h2>每日签到</h2>
-            <span className="panel-sub">点击行展开账号明细 · 单账号签到不受范围限制</span>
-            <Button
-              size="sm"
-              variant="default"
-              className="ml-auto flex-none"
-              disabled={runningAll}
-              onClick={() => void runAllCheckin()}
-            >
-              {runningAll ? '签到中…' : '立即全部签到'}
-            </Button>
+      {/* 这个档位没有任何账号与任务：不给左栏（空的分类列表比一句空态更让人困惑） */}
+      {railVisible || (section === 'daily' && daily.providers.length === 0) ? null : (
+        <Card render={<section />} className="panel ck-task-panel">
+          <CardHeader className="ck-task-head">
+            <CardTitle>{headerTitle}</CardTitle>
+            <span className="text-[11.5px] text-muted-foreground">{headerSummary}</span>
           </CardHeader>
-          <div>
-            {daily.providers.map(group => <ProviderRow key={group.id} group={group} />)}
-            {/* 范围外账号是这张卡的**脚注**（见 OutOfScopeNote 的说明） */}
-            {daily.outOfScope.length > 0 ? <OutOfScopeNote items={daily.outOfScope} /> : null}
-          </div>
+          <Empty className="ck-empty">
+            {section === 'daily' ? dailyEmptyText : t('没有支持福利与任务的账号，请添加账号并更新提供商插件。')}
+          </Empty>
         </Card>
+      )}
+
+      {railVisible ? (
+        <div className="ck-split">
+          <ProviderRail
+            options={railOptions}
+            selected={providerId}
+            total={railTotal}
+            onSelect={setProviderId}
+          />
+
+          <Card render={<section />} className="panel ck-task-panel">
+            <CardHeader className="ck-task-head">
+              <CardTitle>{headerTitle}</CardTitle>
+              <span className="text-[11.5px] text-muted-foreground">{headerSummary}</span>
+              <CardAction>
+                {section === 'daily' ? (
+                  <>
+                    <Button size="sm" disabled={runningAll} onClick={() => void runAllCheckin()}>
+                      {runningAll ? t('签到中…') : t('全部签到')}
+                    </Button>
+                    <SegmentedControl
+                      aria-label={t('按签到状态筛选')}
+                      options={filterOptions(['全部', '已签到', '未签到'], dailyScopedTotal, dailyScopedDone)}
+                      value={filter}
+                      onValueChange={setFilter}
+                    />
+                  </>
+                ) : (
+                  <>
+                    {availableBenefitKinds.length > 1 ? (
+                      <SegmentedControl
+                        aria-label={t('按福利类型筛选')}
+                        options={[
+                          { value: 'all' as const, label: t('全部') },
+                          ...availableBenefitKinds.map(kind => ({
+                            value: kind,
+                            label: kind === 'onboarding' ? t('新手') : kind === 'activity' ? t('活动') : t('成长'),
+                          })),
+                        ]}
+                        value={activeBenefitKind}
+                        onValueChange={next => setBenefitKind(next as BenefitKind)}
+                      />
+                    ) : null}
+                    {benefitsTotal > 0 ? (
+                      <SegmentedControl
+                        aria-label={t('按状态筛选')}
+                        options={filterOptions(['全部', '已完成', '未完成'], benefitsTotal, benefitsDone)}
+                        value={filter}
+                        onValueChange={setFilter}
+                      />
+                    ) : null}
+                  </>
+                )}
+              </CardAction>
+            </CardHeader>
+
+            {/* 选中某一家时，把这家插件申报的说明与 UMID 面板挂出来 */}
+            {section === 'daily' && providerId ? (() => {
+              const group = daily.providers.find(item => item.id === providerId)
+              if (!group) return null
+              const hasUmid = group.uiHooks?.includes('umid_component') === true
+              if (!group.description && !hasUmid) return null
+              return <div className='ck-provider-note-row'>
+                {group.description ? <p>{t(group.description)}</p> : null}
+                {hasUmid ? <CheckinUmid /> : null}
+              </div>
+            })() : null}
+
+            {/* 只有这一块滚动：页头、指标、分类与左栏都固定 */}
+            <div className="ck-task-scroll" ref={scrollRef}>
+              {section === 'daily' ? (
+                <>
+                  <DailyAccountList entries={pagedDutyEntries} showProvider={!providerId} />
+                  <div className='px-4 pt-3'>
+                    <CheckinPluginTasks center={center} provider={providerId} categories={['checkin']} />
+                  </div>
+                  {dutyEntries.length === 0 ? <Empty className="ck-empty">{dailyEmptyText}</Empty> : null}
+                </>
+              ) : (
+                <BenefitsPanel
+                  center={center}
+                  providerId={providerId}
+                  filter={filter}
+                  onFilterChange={setFilter}
+                  benefitKind={activeBenefitKind}
+                  onboardingRows={onboardingRows}
+                  onboardingBusy={onboardingBusy}
+                  growthRows={growthRows}
+                  growthBusy={growthBusy}
+                  plansCounts={plansCounts}
+                  onPlansCountsChange={reportPlansCounts}
+                  slices={benefitSlices}
+                />
+              )}
+            </div>
+
+            {section === 'daily' && dailyAccountCount > 0 ? (
+              <TableFooter
+                className="ck-task-foot"
+                leading={<span>{t('单账号签到不受范围限制')}</span>}
+                total={dailyAccountCount}
+                range={dailyPaging.paged ? { start: dailyPaging.rangeStart, end: dailyPaging.rangeEnd } : null}
+                page={dailyPaging.page}
+                pageCount={dailyPaging.pageCount}
+                size={dailyPaging.size}
+                onSizeChange={dailyPaging.setSize}
+                onPageChange={dailyPaging.goto}
+              />
+            ) : section === 'benefits' && benefitAccountCount > 0 ? (
+              <TableFooter
+                className="ck-task-foot"
+                leading={<span>{t('点击账号行展开明细 · 资格、额度与有效期以官方返回为准，不会购买或订阅套餐')}</span>}
+                total={benefitAccountCount}
+                range={benefitsPaging.paged ? { start: benefitsPaging.rangeStart, end: benefitsPaging.rangeEnd } : null}
+                page={benefitsPaging.page}
+                pageCount={benefitsPaging.pageCount}
+                size={benefitsPaging.size}
+                onSizeChange={benefitsPaging.setSize}
+                onPageChange={benefitsPaging.goto}
+              />
+            ) : (
+              <CardFooter className="ck-task-foot">
+                {section === 'daily'
+                  ? t('单账号签到不受范围限制')
+                  : t('点击账号行展开明细 · 资格、额度与有效期以官方返回为准，不会购买或订阅套餐')}
+              </CardFooter>
+            )}
+          </Card>
+        </div>
       ) : null}
-
-      {section === 'onboarding' ? <Card render={<section />} className="panel">
-        <CardHeader className="panel-head">
-          <h2>新手福利</h2>
-          <span className="panel-sub">{t('一次性福利 · 已领取状态保存在网关，领完无需重复查询 · 点击行展开任务清单')}</span>
-          {extras.onboarding.length > 0 ? (
-            <Button
-              size="sm"
-              variant="outline"
-              className="ml-auto flex-none"
-              onClick={() => {
-                for (const row of extras.onboarding) {
-                  void queryOnboarding(row.id)
-                }
-              }}
-            >
-              全部查询
-            </Button>
-          ) : null}
-        </CardHeader>
-        {extras.onboarding.length > 0
-          ? <div>{extras.onboarding.map(row => <OnboardingRow key={row.id} row={row} />)}</div>
-          : <Empty className="ck-empty">没有支持新手福利的账号。</Empty>}
-      </Card> : null}
-
-      {section === 'plans' ? <Card render={<section />} className="panel">
-        <CardHeader className="panel-head">
-          <h2>活动福利</h2>
-          <span className="panel-sub">限时体验套餐 · 领取需滑块验证码 · 逐份查看与领取</span>
-        </CardHeader>
-        {extras.plans.length > 0
-          ? <div>{extras.plans.map(row => <PlanRow key={row.id} row={row} />)}</div>
-          : <Empty className="ck-empty">没有可领套餐的账号（ZCode 未添加）。</Empty>}
-      </Card> : null}
-
-      {section === 'growth' ? <Card render={<section />} className="panel">
-        <CardHeader className="panel-head">
-          <h2>成长任务</h2>
-          <span className="panel-sub">WorkBuddy 国内版 · 查询任务树后一键点亮 / 领奖 · 含开学季与猫猫旅行 · 点击行展开明细</span>
-        </CardHeader>
-        {extras.growth.length > 0
-          ? <div>{extras.growth.map(row => <GrowthRow key={row.id} row={row} />)}</div>
-          : <Empty className="ck-empty">没有支持成长任务的账号（需要 WorkBuddy 国内版）。</Empty>}
-      </Card> : null}
     </div>
   )
 }

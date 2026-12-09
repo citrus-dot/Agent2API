@@ -33,12 +33,16 @@
  * （模型测试的候选清单、⋯ 菜单的「已在第一位」判定）。
  */
 
+import type { AccountListGroup } from '../../../ui-shared/accounts-list'
 import { shared, formatTime, type AccountRecord, type AccountsSnapshot, type AccountSorting, type GroupSortRule, type LimiterRule, type RateLimitInfo, type TokenReading, type UsageEntry } from './accounts-shared'
 import { providerFeatures, type ProviderFeatures } from './accounts-features'
 import { t } from '../i18n'
-import { limiterHit } from './accounts-limiter-model'
+import { limiterHit, limiterStatesOf } from './accounts-limiter-model'
 import { accountReloginText } from './accounts-authorization'
 import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-shared/account-upstream-state'
+import { accountSortBalanceOf, balanceSortStateOf, comparableBalance, creditExpiryReadingOf, hasCreditExpiryReading } from '../../../ui-shared/account-sorting'
+import { usageHeadlineAmountOf } from '../../../ui-shared/usage-readings'
+export { hasCreditExpiryReading }
 
 // 能力表与插件申报的读取在 accounts-features.ts（那边的模块头说明了查询顺序）。
 // 这里转出去，是因为域层的既有调用点（`providerFeatures` 被 app.js / report.js /
@@ -260,19 +264,10 @@ export function supportsUsage(account: AccountRecord | null | undefined): boolea
   return providerFeatures(provider).usage
 }
 
-/* ─── 每账号的余额查询设置（账号设置弹窗「查询设置」段共用）─── */
-
-/** 自动查询间隔的边界（秒）—— 与后端 `usage_records` 的常量同一对数值 */
-export const USAGE_QUERY_MIN_SECONDS = 30
-export const USAGE_QUERY_MAX_SECONDS = 86_400
-
-/**
- * 缺省口径（记录上没有 usageQuery 字段时）—— 与后端
- * `usage_records::DEFAULT_QUERY_INTERVAL_SECONDS` 同值：自动查询**开启**、
- * 1 分钟。缺省必须对齐全局任务时代「默认就在查」的行为，否则升级后所有人的
- * 余额列会静默停更。
- */
-export const DEFAULT_USAGE_INTERVAL_SECONDS = 60
+export {
+  DEFAULT_USAGE_INTERVAL_SECONDS, DEFAULT_USAGE_RETRIES, USAGE_QUERY_MAX_RETRIES,
+  USAGE_QUERY_MAX_SECONDS, USAGE_QUERY_MIN_SECONDS, usageQueryOf,
+} from '../../../ui-shared/usage-query-settings'
 
 /* ─── 限制器（余额 / Token 规则列表）─────────────────────────
  *
@@ -308,25 +303,6 @@ export function defaultLimiters(provider: string | undefined | null): LimiterRul
   if (declared && (provider !== 'codearts' || declared.every(rule => rule.type === 'balance'))) return declared.slice()
   if (provider === 'cline-free') return []
   return [{ type: 'balance', action: 'skip', threshold: DEFAULT_LOW_BALANCE_THRESHOLD, enabled: true }]
-}
-
-/**
- * 自动余额查询设置的规范化读取。缺省（字段缺失）= 开启、1 分钟；显式
- * `{enabled:false}` 才是关；开着但间隔缺失 / 越界按缺省间隔跑（脏值不把
- * 自动查询停掉）。调用方拿到的一定是完整形状，不必判「键缺失」。
- */
-export function usageQueryOf(account: AccountRecord | null | undefined): {
-  enabled: boolean
-  interval: number
-} {
-  const config = account?.usageQuery
-  if (!config || typeof config !== 'object') {
-    return { enabled: true, interval: DEFAULT_USAGE_INTERVAL_SECONDS }
-  }
-  const enabled = config.enabled === undefined ? true : config.enabled === true
-  const interval = Number(config.interval) || 0
-  const valid = interval >= USAGE_QUERY_MIN_SECONDS && interval <= USAGE_QUERY_MAX_SECONDS
-  return { enabled, interval: enabled && !valid ? DEFAULT_USAGE_INTERVAL_SECONDS : interval }
 }
 
 /** 一条限制规则是否完整可用（容错读取的过滤判据；与后端解析同一套口径） */
@@ -429,22 +405,15 @@ export function balanceBlockedOf(
   account: AccountRecord | null | undefined,
   entry: UsageEntry,
 ): boolean {
+  if (entry && typeof entry === 'object' && entry.stale) return false
   if (Array.isArray(account?.limiterGroups)) return limiterHit(account, 'balance')
   const rules = limitersOf(account).filter(rule =>
     rule.type === 'balance' && rule.action === 'skip' && rule.enabled !== false && rule.threshold > 0)
   if (!rules.length) return false
   if (!entry || typeof entry !== 'object') return false
-  const data = entry as Record<string, unknown>
-  if (data.unlimited) return false
-  // 数字口径与余额列同源：workbuddy 既有形状 totalLeft，其余 available。
-  // **null/undefined 必须显式拦下**：`Number(null)` 是 0（不是 NaN），照直转会把
-  // 「没有积分类读数」（CodeArts 免费版账号的统计里没有积分类计量表、available
-  // 为 null，额度全在福利 token 池）判成「余额为 0」—— 徽章亮起来、用户去查一个
-  // 不存在的问题，而它恰恰违反了上面「拿不出证据就不亮徽章」的口径。
-  const raw = data.totalLeft ?? data.available
-  if (raw === null || raw === undefined || raw === '') return false
-  const remaining = Number(raw)
-  return Number.isFinite(remaining) && rules.some(rule => remaining < rule.threshold)
+  const headline = usageHeadlineAmountOf(entry)
+  if (!headline || headline.unlimited || headline.value === null) return false
+  return rules.some(rule => headline.value! < rule.threshold)
 }
 
 /**
@@ -720,22 +689,7 @@ export function supportsCreditDetail(account: AccountRecord | null | undefined):
  * 两处问的是同一件事：这份包现在还值不值得关心。
  */
 export function creditExpiryOf(entry: UsageEntry, now = Date.now()): number | null {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
-  const data = entry as Record<string, unknown>
-  const packs = Array.isArray(data.credits) ? data.credits as Array<Record<string, unknown>> : []
-  let best: number | null = null
-  for (const pack of packs) {
-    if (!pack || typeof pack !== 'object') continue
-    if (pack.snapshot === true || pack.record === true || pack.daily === true || pack.unlimited === true) continue
-    const expire = Number(pack.expireAt)
-    if (!Number.isFinite(expire) || expire <= 0 || expire <= now) continue
-    const remain = pack.remain
-    // 剩余读到 0 就是花完了；读不到（缺键）时不猜 —— 与 creditRowsOf 的 exhausted
-    // 判据同一取向：两侧都读不到就不下结论，宁可让它参与排序
-    if (remain !== null && remain !== undefined && remain !== '' && Number(remain) <= 0) continue
-    if (best === null || expire < best) best = expire
-  }
-  return best
+  return creditExpiryReadingOf(entry, now)
 }
 
 /**
@@ -903,6 +857,10 @@ export function isLimitedNow(
   entry?: UsageEntry,
   tokenReadings?: TokenReading[],
 ): boolean {
+  if (typeof account?.listLimited === 'boolean') {
+    const states = limiterStatesOf(account)
+    if (!states || !Array.isArray(account.limiterGroups)) return account.listLimited
+  }
   return isRateLimited(account)
     || balanceBlockedOf(account, entry)
     || tokenBlockedOf(account, tokenReadings)
@@ -1042,8 +1000,7 @@ export function positionMap(all: AccountRecord[] | null | undefined, sorting?: A
  * 组内排序规则的一项。**按数组顺序比较**（第一项相同才看第二项），
  * 与设置弹窗里从上到下的优先级是同一个东西。
  *
- * 只登记「可比较的字段」这两项：`manual` 不是一条规则，它是所有规则都相等时的
- * 兜底（保持拖出来的顺序），所以不在这里出现。
+ * 手动顺序不在规则数组中，它是所有启用规则都相同时的兜底。
  */
 export type { GroupSortRule } from './accounts-shared'
 
@@ -1051,11 +1008,13 @@ export type { GroupSortRule } from './accounts-shared'
 export function defaultGroupSortRules(provider: string): GroupSortRule[] {
   return [
     { key: 'credit', on: supportsCreditExpiry(provider), dir: 'soon' },
+    { key: 'balance', on: false, dir: 'high' },
     { key: 'added', on: false, dir: 'new' },
   ]
 }
 
 export type AccountGroup = {
+  summary?: AccountListGroup
   /** 这一组的家（provider id） */
   provider: string
   /** 家名（后端注册表的 label，取不到回落 id） */
@@ -1095,14 +1054,20 @@ export function sortGroupMembers(
   if (!active.length) return members.slice()
   const indexed = members.map((account, index) => ({ account, index }))
   const expiry = new Map<string, number | null>()
+  const balances = new Map(members.map(account => [account.id, accountSortBalanceOf(usageOf?.(account))]))
+  const balanceReady = balanceSortStateOf([...balances.values()]) === 'ready'
   for (const { account } of indexed) {
     expiry.set(account.id, creditExpiryOf(usageOf?.(account), now))
   }
   indexed.sort((left, right) => {
     for (const rule of active) {
-      const diff = rule.key === 'added'
-        ? compareAdded(rule.dir, left.account, right.account)
-        : compareExpiry(rule.dir, expiry.get(left.account.id) ?? null, expiry.get(right.account.id) ?? null)
+      let diff = 0
+      if (rule.key === 'added') diff = compareAdded(rule.dir, left.account, right.account)
+      else if (rule.key === 'credit') diff = compareExpiry(rule.dir, expiry.get(left.account.id) ?? null, expiry.get(right.account.id) ?? null)
+      else if (rule.key === 'balance' && balanceReady) {
+        diff = compareExpiry(rule.dir === 'high' ? 'late' : 'soon',
+          comparableBalance(balances.get(left.account.id)), comparableBalance(balances.get(right.account.id)))
+      }
       if (diff !== 0) return diff
     }
     return left.index - right.index
@@ -1221,7 +1186,7 @@ export function formatResetText(resetAt: unknown): string {
   const time = Number(resetAt)
   if (!Number.isFinite(time) || time <= 0 || time <= Date.now()) return RESET_UNKNOWN
   const date = new Date(time)
-  const clock = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const clock = date.toLocaleTimeString(typeof document === 'undefined' ? undefined : document.documentElement.lang || undefined, { hour: '2-digit', minute: '2-digit', hour12: false })
   // 按自然日求差而不是按 24 小时：今晚 23:50 到明天 00:10 只差 20 分钟，但用户嘴里
   // 它就是「明天」，按毫秒差算会显示成「今天」，与直觉相反
   const days = Math.round((startOfDay(date) - startOfDay(new Date())) / 86400e3)
@@ -1253,7 +1218,7 @@ export function editionSuffix(account: AccountRecord | null | undefined): string
 }
 
 /** 健康标签（结构化；原来由 accountTags 直接拼 HTML，现在交给 React 渲染成 Badge） */
-export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
+export type AccountTag = { text: string; kind: 'plain' | 'bad' | 'warn'; title: string }
 
 /**
  * 状态标签集合：这一区只表达**健康状态**。
@@ -1265,12 +1230,25 @@ export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
  */
 export function accountTags(account: AccountRecord): AccountTag[] {
   const suspendedReason = upstreamSuspendedReasonOf(account)
+  const breakerUntil = Number(account.breakerUntil) || 0
+  const breakerRemaining = breakerUntil > Date.now()
+    ? Math.max(1, Math.ceil((breakerUntil - Date.now()) / 1000))
+    : 0
   return [
     suspendedReason
       ? {
         text: t('上游限制 · 已禁用'),
         kind: 'bad' as const,
         title: suspendedReason,
+      }
+      : null,
+    breakerRemaining > 0
+      ? {
+        text: t('熔断中 · 剩余 {seconds} 秒', { seconds: breakerRemaining }),
+        kind: 'warn' as const,
+        title: Number(account.breakerFailures) > 0
+          ? t('连续失败 {count} 次触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。', { count: Number(account.breakerFailures) })
+          : t('连续失败触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。'),
       }
       : null,
     account.needsRelogin
@@ -1301,12 +1279,12 @@ export function accountTags(account: AccountRecord): AccountTag[] {
         title: t('这条自定义账号既没有 API Key，也没有勾选「无需鉴权」：转发时会被跳过，该提供商下的模型也不会出现在模型列表里。去账号「设置」里补上 Key，或勾选「该上游无需鉴权」'),
       }
       : null,
-    // 代理配了解析不出来时明确标出：转发会回退直连，属于需要留意的情况
+    // 代理解析失败时明确标出，不能让用户以为仍在使用指定出口。
     account.proxy?.error
       ? {
         text: t('代理异常'),
         kind: 'bad' as const,
-        title: t('{error}（转发时会回退直连）', { error: account.proxy.error }),
+        title: t('{error}（不会自动改为直连）', { error: account.proxy.error }),
       }
       : null,
     // 走套餐池（Start Plan）通道时标出来：它不是默认值，而「这条请求到底花的

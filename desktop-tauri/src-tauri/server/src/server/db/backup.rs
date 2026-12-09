@@ -31,6 +31,10 @@ mod sql_import;
 mod stream;
 mod temp;
 
+#[cfg(test)]
+#[path = "backup/tests.rs"]
+mod tests;
+
 pub use archive::{BACKUP_EXTENSION, MAX_BACKUP_BYTES};
 pub use temp::transfer_file;
 use temp::TempRestoreDb;
@@ -65,6 +69,8 @@ const LOG_TABLES: &[&str] = &[
     "request_daily",
     "debug_traffic",
     "request_raw",
+    "local_direct_refs",
+    "local_direct_files",
 ];
 
 /// 暂存库执行完外部 SQL 后必须存在的表。只卡业务底线两张：精简备份合法地
@@ -661,11 +667,18 @@ fn table_row_counts(conn: &Connection, skip: &[&str]) -> Vec<Value> {
         "request_daily",
         "debug_traffic",
         "request_raw",
+        "local_direct_refs",
+        "local_direct_files",
         "account_usage_records",
         "account_limiter_events",
+        "api_key_usage_events",
         "checkin_records",
+        "maintenance_runs",
+        "maintenance_items",
         "assistant_sessions",
         "assistant_images",
+        "tool_image_jobs",
+        "tool_image_files",
     ];
     known
         .iter()

@@ -1,16 +1,17 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
 import { createRoot } from 'react-dom/client'
-import { SegmentedControl, Spinner , Button } from '@ui'
+import { Badge, Button, SegmentedControl, Spinner } from '@ui'
 import {
-  loadCenter, loadRecords, store, subscribe,
+  invalidateCenter, loadCenter, loadCenterIfStale, loadRecords, patch, store, subscribe,
 } from './checkin-store'
-import { CenterTab } from './checkin-center-tab'
+import { CenterTab, CheckinStats } from './checkin-center-tab'
+import { CHECKIN_SECTION_OPTIONS, type CheckinSection } from './checkin-types'
 import { ScheduleTab } from './checkin-schedule-tab'
 import { MakeupTab } from './checkin-makeup-tab'
 import { t } from '../i18n'
 import { RecordsTab } from './checkin-records-tab'
-import { Badge } from '@ui'
+import { pluginTaskRunning } from '../../../ui-shared/plugin-task-types'
 
 /**
  * Agent2API · 签到中心（页面岛）。
@@ -31,7 +32,7 @@ import { Badge } from '@ui'
  * 签到是产品的一个功能，不是某个插件的附属品。没装插件时页面显示空态，告诉
  * 用户去哪儿装，而不是让整个菜单项凭空不见（那会让人以为功能被砍了）。
  *
- * 四个标签页共用快照；定时签到与定时补签分别管理各自的设置。
+ * 每日签到、福利、成长任务、定时签到、定时补签和记录共用一条导航与聚合快照。
  * 保活模型链和猫猫旅行由插件申报决定是否显示。
  *
  * ── 数据流 ──────────────────────────────────────────────────
@@ -41,13 +42,14 @@ import { Badge } from '@ui'
 
 const TABS = ['center', 'schedule', 'makeup', 'records'] as const
 type Tab = typeof TABS[number]
+type CheckinView = CheckinSection | Exclude<Tab, 'center'>
 
 function tabOptions() {
   return [
-    { value: 'center', label: t('签到中心') },
-    { value: 'schedule', label: t('定时签到') },
-    { value: 'makeup', label: t('定时补签') },
-    { value: 'records', label: t('签到记录') },
+    ...CHECKIN_SECTION_OPTIONS.map(option => ({ ...option, label: t(option.label) })),
+    { value: 'schedule' as const, label: t('定时签到') },
+    { value: 'makeup' as const, label: t('定时补签') },
+    { value: 'records' as const, label: t('签到记录') },
   ]
 }
 
@@ -69,26 +71,80 @@ function CheckinPage(): React.ReactElement {
   useStore()
   const [tab, setTab] = React.useState<Tab>(activeTab)
 
-  // 首屏拉快照 + 记录（记录页要显示总数，进页面就拉一次）
+  // 首屏只拉聚合快照；「签到记录」总数已随快照返回，明细切到记录标签再按需加载
   React.useEffect(() => {
     if (!store.loaded) void loadCenter()
-    if (!store.recordsLoaded) void loadRecords()
   }, [])
 
-  // 自动签到执行中短轮询：那是唯一「后台会自己变」的场景（与旧实现同一取舍）
+  // 有任务执行中保持 3 秒短轮询；空闲停留在「定时签到」页时仅在接近计划到期点
+  // 捕获启动或每 60 秒低频刷新一次，避免无任务执行时持续空转抢库锁。
   React.useEffect(() => {
+    const ACTIVE_POLL_MS = 3_000
+    const IDLE_SCHEDULE_POLL_MS = 60_000
+    let lastIdlePollAt = Date.now()
+    let triggeredDueAt = 0
+
+    const earliestDueAt = (): number => {
+      const center = store.center
+      if (!center) return 0
+      let earliest = 0
+      const consider = (value: unknown) => {
+        const stamp = Number(value)
+        if (!Number.isFinite(stamp) || stamp <= 0) return
+        if (earliest === 0 || stamp < earliest) earliest = stamp
+      }
+      if (center.auto?.enabled) {
+        for (const entry of center.auto.schedules ?? []) {
+          if (entry.enabled) consider(entry.nextRunAt)
+        }
+      }
+      for (const row of center.pluginTasks ?? []) {
+        if (!row.task.enabled) continue
+        for (const run of row.runs ?? []) consider(run.nextRunAt)
+      }
+      return earliest
+    }
+
     const timer = window.setInterval(() => {
       const page = (window as unknown as { wbApp?: { currentPage?: string } }).wbApp?.currentPage
-      if (document.hidden || page !== 'checkin') return
-      if (store.center?.auto?.running || activeTab === 'schedule' && store.center?.auto?.enabled) void loadCenter()
-    }, 3000)
+      if (document.hidden || page !== 'checkin' || store.saving) return
+      const center = store.center
+      const running = Boolean(
+        center?.auto?.running
+        || center?.travel?.running
+        || center?.pluginTasks?.some(pluginTaskRunning),
+      )
+      const now = Date.now()
+      if (running) {
+        lastIdlePollAt = now
+        void loadCenter()
+        return
+      }
+      if (activeTab !== 'schedule') return
+      const hasScheduled = Boolean(
+        center?.auto?.enabled
+        || center?.pluginTasks?.some(row => row.task.enabled),
+      )
+      if (!hasScheduled) return
+      const dueAt = earliestDueAt()
+      const hitDue = dueAt > 0 && now >= dueAt && dueAt !== triggeredDueAt
+      if (hitDue || now - lastIdlePollAt >= IDLE_SCHEDULE_POLL_MS) {
+        lastIdlePollAt = now
+        if (hitDue) triggeredDueAt = dueAt
+        void loadCenter()
+      }
+    }, ACTIVE_POLL_MS)
     return () => window.clearInterval(timer)
   }, [])
 
   const switchTab = (next: string) => {
-    const value = (TABS as readonly string[]).includes(next) ? next as Tab : 'center'
+    const normalized = next === 'onboarding' || next === 'plans' || next === 'growth' ? 'benefits' : next
+    const section = CHECKIN_SECTION_OPTIONS.find(option => option.value === normalized)
+    const value: Tab = section ? 'center'
+      : (TABS as readonly string[]).includes(normalized) ? normalized as Tab : 'center'
     activeTab = value
     setTab(value)
+    if (section) patch({ centerSection: section.value })
   }
 
   // 总览卡点「累计签到记录」要切到记录页。走自定义事件而不是把 switchTab
@@ -105,27 +161,38 @@ function CheckinPage(): React.ReactElement {
 
   const center = store.center
   const error = store.loadError
+  const view: CheckinView = tab === 'center' ? store.centerSection : tab
+  const refreshActive = () => {
+    void loadCenter(true)
+    if (tab === 'records') void loadRecords()
+    else patch({ recordsStale: true })
+  }
 
   return (
     <div className={`ck-page${tab === 'records' ? ' ck-page-records' : ''}`}>
-      <div className="ck-tabs">
-        <SegmentedControl
-          options={tabOptions()}
-          value={tab}
-          onValueChange={switchTab}
-          aria-label="签到中心标签页"
-        />
-        <span className="ck-tabs-spacer" />
-        <AutoBadge />
-        <Button size='default' variant='ghost' type="button" className="ck-refresh" onClick={() => { void loadCenter(); void loadRecords() }}>
-          刷新
-        </Button>
+      {store.loaded && center ? <CheckinStats center={center} /> : null}
+      <div className="ck-task-row">
+        <div className="ck-task-nav">
+          <SegmentedControl
+            options={tabOptions()}
+            value={view}
+            onValueChange={switchTab}
+            aria-label={t('签到功能分类')}
+            className="shrink-0"
+          />
+        </div>
+        <div className="ck-task-actions">
+          <AutoBadge />
+          <Button size='default' variant='ghost' type="button" className="ck-refresh" onClick={refreshActive}>
+            刷新
+          </Button>
+        </div>
       </div>
 
       {error ? (
         <div className="ck-page-error">
           <span>{error}</span>
-          <Button size='default' variant='ghost' type="button" className="ck-error-retry" onClick={() => { void loadCenter(); void loadRecords() }}>
+          <Button size='default' variant='ghost' type="button" className="ck-error-retry" onClick={refreshActive}>
             重试
           </Button>
         </div>
@@ -194,12 +261,20 @@ declare global {
      */
     wbCheckin?: {
       load(): Promise<void>
+      enter(): Promise<void>
+      invalidate(): void
       refresh(): void
     }
   }
 }
 
 window.wbCheckin = {
-  load: loadCenter,
-  refresh: () => { void loadCenter(); void loadRecords() },
+  load: () => loadCenter(true),
+  enter: loadCenterIfStale,
+  invalidate: invalidateCenter,
+  refresh: () => {
+    void loadCenter(true)
+    if (activeTab === 'records') void loadRecords()
+    else patch({ recordsStale: true })
+  },
 }

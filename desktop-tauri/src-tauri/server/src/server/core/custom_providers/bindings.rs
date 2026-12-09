@@ -14,8 +14,7 @@ pub(super) fn normalize(models: &mut [Value], mappings: &mut Vec<Value>) {
     for model in models.iter_mut() {
         let id = model_id(model);
         if let Some(legacy) = mappings.iter().find(|mapping| {
-            text(mapping, "alias").eq_ignore_ascii_case(&id)
-                && text(mapping, "target").eq_ignore_ascii_case(&id)
+            text(mapping, "alias") == id && text(mapping, "target").eq_ignore_ascii_case(&id)
         }) {
             model["enabled"] = Value::Bool(enabled(model) && enabled(legacy));
             if !text(legacy, "reasoning").is_empty() {
@@ -24,10 +23,10 @@ pub(super) fn normalize(models: &mut [Value], mappings: &mut Vec<Value>) {
         }
     }
     mappings.retain(|mapping| {
-        !(text(mapping, "alias").eq_ignore_ascii_case(text(mapping, "target"))
-            && models
-                .iter()
-                .any(|model| model_id(model).eq_ignore_ascii_case(text(mapping, "target"))))
+        !(models.iter().any(|model| {
+            let id = model_id(model);
+            text(mapping, "alias") == id && text(mapping, "target").eq_ignore_ascii_case(&id)
+        }))
     });
     let mut claimed = models
         .iter()
@@ -59,20 +58,20 @@ fn enabled(value: &Value) -> bool {
         .unwrap_or(true)
 }
 
-fn bindings(models: &[Value], mappings: &[Value]) -> Vec<(String, String, bool)> {
+fn bindings(models: &[Value], mappings: &[Value]) -> Vec<(String, String, String, bool)> {
     models
         .iter()
         .map(|model| {
             let id = model_id(model);
-            (
-                id.to_ascii_lowercase(),
-                id.to_ascii_lowercase(),
-                enabled(model),
-            )
+            let lower = id.to_ascii_lowercase();
+            (id, lower.clone(), lower, enabled(model))
         })
         .chain(mappings.iter().map(|mapping| {
+            let alias = text(mapping, "alias").to_string();
+            let lower_alias = alias.to_ascii_lowercase();
             (
-                text(mapping, "alias").to_ascii_lowercase(),
+                alias,
+                lower_alias,
                 text(mapping, "target").to_ascii_lowercase(),
                 enabled(mapping),
             )
@@ -97,23 +96,21 @@ pub(super) fn validate_change(
         .unwrap_or(&[]);
     let previous = bindings(old_models, old_mappings);
     let mut active = HashMap::new();
-    for (alias, target, enabled) in bindings(models, mappings) {
-        if !previous
-            .iter()
-            .any(|(old_alias, old_target, _)| old_alias == &alias && old_target == &target)
-            && previous
-                .iter()
-                .any(|(old_alias, _, enabled)| old_alias == &alias && *enabled)
-        {
+    for (raw_alias, alias, target, enabled) in bindings(models, mappings) {
+        if !previous.iter().any(|(old_raw, _, old_target, _)| {
+            old_raw == &raw_alias && old_target == &target
+        }) && previous.iter().any(|(_, old_alias, old_target, enabled)| {
+            old_alias == &alias && old_target != &target && *enabled
+        }) {
             return Err(GatewayError::with_status(
                 409,
-                format!("模型 ID「{alias}」在该提供商已有启用绑定，请先关闭它再添加"),
+                format!("模型 ID「{raw_alias}」在该提供商已有启用绑定，请先关闭它再添加"),
             ));
         }
         if enabled && active.insert(alias.clone(), target).is_some() {
             return Err(GatewayError::with_status(
                 409,
-                format!("模型 ID「{alias}」不能同时启用多个绑定"),
+                format!("模型 ID「{raw_alias}」不能同时启用多个绑定"),
             ));
         }
     }
@@ -123,7 +120,7 @@ pub(super) fn validate_change(
             .any(|model| model_id(model).eq_ignore_ascii_case(text(mapping, "target")))
         {
             let previous = old_mappings.iter().find(|old| {
-                text(old, "alias").eq_ignore_ascii_case(text(mapping, "alias"))
+                text(old, "alias") == text(mapping, "alias")
                     && text(old, "target").eq_ignore_ascii_case(text(mapping, "target"))
             });
             if previous.is_none()
@@ -165,15 +162,16 @@ pub fn resolve(provider: &Value, requested: &str) -> Option<(String, Option<Stri
         .iter()
         .find(|model| model_id(model).eq_ignore_ascii_case(requested))
     {
+        let native_id = model_id(model);
         let default = mappings.iter().find(|mapping| {
             mapping
                 .get("alias")
                 .and_then(Value::as_str)
-                .is_some_and(|alias| alias.eq_ignore_ascii_case(requested))
+                .is_some_and(|alias| alias == native_id)
                 && mapping
                     .get("target")
                     .and_then(Value::as_str)
-                    .is_some_and(|target| target.eq_ignore_ascii_case(requested))
+                    .is_some_and(|target| target.eq_ignore_ascii_case(&native_id))
         });
         if model
             .get("enabled")
@@ -187,7 +185,7 @@ pub fn resolve(provider: &Value, requested: &str) -> Option<(String, Option<Stri
             })
         {
             return Some((
-                model_id(model),
+                native_id,
                 default.and_then(level).or_else(|| level(model)),
             ));
         }
@@ -196,7 +194,6 @@ pub fn resolve(provider: &Value, requested: &str) -> Option<(String, Option<Stri
         let alias = mapping.get("alias")?.as_str()?;
         let target = mapping.get("target")?.as_str()?;
         if !alias.eq_ignore_ascii_case(requested)
-            || alias.eq_ignore_ascii_case(target)
             || !mapping
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -204,29 +201,44 @@ pub fn resolve(provider: &Value, requested: &str) -> Option<(String, Option<Stri
         {
             return None;
         }
-        // target 的 enabled 只控制原始 ID，不能阻止别名调用它。
+        // target 的 enabled 只控制原始 ID，不能阻止别名（含仅大小写不同的别名）调用它。
         let model = models
             .iter()
             .find(|model| model_id(model).eq_ignore_ascii_case(target))?;
-        Some((model_id(model), level(mapping)))
+        let native_id = model_id(model);
+        if alias == native_id {
+            return None;
+        }
+        Some((native_id, level(mapping)))
     })
+}
+
+/// 把一条自定义提供商模型条目补齐 `models.dev` 元数据并叠加用户能力覆盖。
+///
+/// 优先级与内置提供商一致：**用户覆盖 > models.dev > 未声明**。
+/// 顺序必须为：先对上游真名运行 `model_meta::apply` 补齐能力、来源与参考思考档位，
+/// 再叠加用户保存的稀疏 `capabilities` 覆盖并标记为 `"user"`。
+/// 返回 `(enriched_item, overridden_keys)`：
+/// - `enriched_item` 顶层平铺生效能力位、`capSources`、`reasoningLevels` 等字段；
+/// - `overridden_keys` 是用户手动覆盖过的能力键列表（与内置家 `capOverrides` 同形）。
+pub fn enrich_model(model_entry: &Value) -> (Value, Vec<String>) {
+    let target_id = model_id(model_entry);
+    let user_overrides = capability::normalize_object(model_entry.get("capabilities"));
+    let overridden = capability::overridden_keys(&user_overrides);
+    let mut item = json!({ "id": target_id });
+    model_meta::apply(&mut item);
+    if !user_overrides.is_empty() {
+        capability::apply_overrides(&mut item, &user_overrides);
+        model_meta::mark_user(&mut item, &overridden);
+    }
+    (item, overridden)
 }
 
 /// 该家对外的模型条目（`{id, …能力位}`）—— 清单出口与 `/v1/models` 共用。
 ///
-/// 条目的 id 是**对外名**（原始 ID 或某个存活的别名），能力位则取自
-/// **target 的登记条目**：别名的清单条目是这里现造的、没有自己的记录，
-/// 而下游按对外名看到的能力必须与按原始 ID 看到的完全一致 —— 否则同一个
-/// 上游模型会有两套互相打架的声明。
-///
-/// 能力位**平铺**在条目顶层（与各内置家清单同形，`list_item` 直接读它们）；
-/// 存储里那层 `capabilities` 对象由 `capability::apply_overrides` 展开 ——
-/// 归一也走它，手改数据里的坏值到不了出口。
-///
-/// 登记里**没写**的键由 models.dev 补（`core::model_meta::apply`）——那条路径的
-/// 优先级与内置家同一条：用户登记的值（上面的 `capabilities`）> models.dev >
-/// 未声明。自定义家的条目只服务对外清单与管理页的「这家有哪些模型」，
-/// 它不出现在内置家的管理视图里（那套读的是 `providers::catalog::manage_view`）。
+/// 条目的 id 是**对外名**（原始 ID 或某个存活的别名），能力位与 `models.dev` 元数据
+/// 均按 **target 的上游真名与登记条目**解析：别名先复用 target 的识别与覆盖结果，
+/// 再把 `id` 换成对外名，避免别名绕过 `models.dev` 识别或与原始 ID 声明分叉。
 pub fn public_models(provider: &Value) -> Vec<Value> {
     let models = provider
         .get("models")
@@ -234,14 +246,24 @@ pub fn public_models(provider: &Value) -> Vec<Value> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let mut names = Vec::new();
-    names.extend(models.iter().map(model_id));
+    names.extend(
+        models
+            .iter()
+            .filter(|model| enabled(model))
+            .map(model_id),
+    );
     if let Some(mappings) = provider.get("mappings").and_then(Value::as_array) {
-        names.extend(mappings.iter().filter_map(|mapping| {
-            mapping
-                .get("alias")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        }));
+        names.extend(
+            mappings
+                .iter()
+                .filter(|mapping| enabled(mapping))
+                .filter_map(|mapping| {
+                    mapping
+                        .get("alias")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }),
+        );
     }
     let mut result = Vec::new();
     for name in names {
@@ -255,16 +277,271 @@ pub fn public_models(provider: &Value) -> Vec<Value> {
         let Some((target, _)) = resolve(provider, &name) else {
             continue;
         };
-        let mut item = json!({ "id": name });
-        let capabilities = capability::normalize_object(
-            models
-                .iter()
-                .find(|model| model_id(model).eq_ignore_ascii_case(&target))
-                .and_then(|model| model.get("capabilities")),
-        );
-        capability::apply_overrides(&mut item, &capabilities);
-        model_meta::apply(&mut item);
+        let fallback_entry = json!({ "id": target });
+        let target_entry = models
+            .iter()
+            .find(|model| model_id(model).eq_ignore_ascii_case(&target))
+            .unwrap_or(&fallback_entry);
+        let (mut item, _) = enrich_model(target_entry);
+        let effective_protocol = super::effective_protocol_of_provider(provider, Some(&target));
+        if let Some(object) = item.as_object_mut() {
+            object.insert("id".to_string(), Value::String(name));
+            if effective_protocol == super::PROTOCOL_IMAGES {
+                object.insert("kind".to_string(), Value::String("image".to_string()));
+                object.insert("output_modalities".to_string(), json!(["image"]));
+                object.insert("supports_image_generation".to_string(), Value::Bool(true));
+                object.insert("supports_image_editing".to_string(), Value::Bool(true));
+            } else if effective_protocol == super::PROTOCOL_EMBEDDINGS {
+                object.insert("kind".to_string(), Value::String("embedding".to_string()));
+            } else if effective_protocol == super::PROTOCOL_RERANK {
+                object.insert("kind".to_string(), Value::String("rerank".to_string()));
+            } else if effective_protocol == super::PROTOCOL_DECISIONS
+                || effective_protocol == super::PROTOCOL_SYSTEMONE
+            {
+                object.insert("kind".to_string(), Value::String("decision".to_string()));
+            }
+        }
         result.push(item);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_model_fills_modelsdev_and_respects_user_overrides() {
+        let entry = json!({
+            "id": "deepseek-v4.1-flash",
+            "enabled": true,
+            "reasoning": ""
+        });
+        let (enriched, overrides) = enrich_model(&entry);
+        assert!(overrides.is_empty());
+        assert_eq!(enriched["maxInputTokens"], json!(1_000_000));
+        assert_eq!(enriched["maxOutputTokens"], json!(384_000));
+        assert_eq!(enriched["supportsToolCall"], json!(true));
+        assert_eq!(enriched["supportsImages"], json!(true));
+        assert_eq!(enriched["supportsVideo"], json!(false));
+        assert_eq!(enriched["supportsReasoning"], json!(true));
+        assert_eq!(enriched["capSources"]["maxInputTokens"], json!("modelsdev"));
+        assert_eq!(enriched["capSources"]["supportsToolCall"], json!("modelsdev"));
+        assert_eq!(enriched["reasoningLevels"], json!(["low", "high", "max"]));
+        assert_eq!(enriched["reasoningSource"], json!("modelsdev"));
+
+        let overridden_entry = json!({
+            "id": "deepseek-v4.1-flash",
+            "capabilities": {
+                "maxInputTokens": 128_000,
+                "supportsReasoning": false
+            }
+        });
+        let (enriched, overrides) = enrich_model(&overridden_entry);
+        assert_eq!(overrides, vec!["maxInputTokens", "supportsReasoning"]);
+        assert_eq!(enriched["maxInputTokens"], json!(128_000));
+        assert_eq!(enriched["maxOutputTokens"], json!(384_000));
+        assert_eq!(enriched["supportsReasoning"], json!(false));
+        assert_eq!(enriched["capSources"]["maxInputTokens"], json!("user"));
+        assert_eq!(enriched["capSources"]["maxOutputTokens"], json!("modelsdev"));
+        assert_eq!(enriched["capSources"]["supportsReasoning"], json!("user"));
+        assert_eq!(enriched["reasoningLevels"], json!([]));
+    }
+
+    #[test]
+    fn public_models_alias_inherits_target_modelsdev_and_overrides() {
+        let provider = json!({
+            "id": "custom-test12345678",
+            "enabled": true,
+            "models": [
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "enabled": true,
+                    "reasoning": "",
+                    "capabilities": { "maxOutputTokens": 65_536 }
+                }
+            ],
+            "mappings": [
+                {
+                    "alias": "my-fast-alias",
+                    "target": "deepseek-v4.1-flash",
+                    "enabled": true,
+                    "reasoning": ""
+                }
+            ]
+        });
+        let items = public_models(&provider);
+        let alias_item = items
+            .iter()
+            .find(|item| model_id(item) == "my-fast-alias")
+            .expect("alias item");
+        assert_eq!(alias_item["maxInputTokens"], json!(1_000_000));
+        assert_eq!(alias_item["maxOutputTokens"], json!(65_536));
+        assert_eq!(alias_item["supportsToolCall"], json!(true));
+        assert_eq!(alias_item["capSources"]["maxInputTokens"], json!("modelsdev"));
+        assert_eq!(alias_item["capSources"]["maxOutputTokens"], json!("user"));
+        assert_eq!(alias_item["reasoningLevels"], json!(["low", "high", "max"]));
+    }
+
+    #[test]
+    fn reasoning_levels_override_beats_modelsdev_and_propagates_to_aliases() {
+        let provider = json!({
+            "id": "custom-qwenlevels",
+            "enabled": true,
+            "models": [
+                {
+                    "id": "qwen3.8-flash-next",
+                    "enabled": true,
+                    "reasoning": "",
+                    "capabilities": {
+                        "reasoningLevels": ["low", "medium", "xhigh"]
+                    }
+                },
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "enabled": true,
+                    "reasoning": "",
+                    "capabilities": {
+                        "reasoningLevels": []
+                    }
+                }
+            ],
+            "mappings": [
+                {
+                    "alias": "qwen-next-fast",
+                    "target": "qwen3.8-flash-next",
+                    "enabled": true,
+                    "reasoning": ""
+                }
+            ]
+        });
+        let items = public_models(&provider);
+        let alias = items
+            .iter()
+            .find(|item| model_id(item) == "qwen-next-fast")
+            .expect("alias item");
+        assert_eq!(alias["reasoningLevels"], json!(["low", "medium", "xhigh"]));
+        assert_eq!(alias["reasoningSource"], json!("user"));
+        assert!(alias.get("modelsDevLevelsProvider").is_none());
+        assert!(alias["modelsDevCanonical"].is_string());
+
+        let cleared = items
+            .iter()
+            .find(|item| model_id(item) == "deepseek-v4.1-flash")
+            .expect("cleared item");
+        assert_eq!(cleared["reasoningLevels"], json!([]));
+        assert_eq!(cleared["reasoningSource"], json!("user"));
+    }
+
+    #[test]
+    fn public_models_marks_images_protocol_with_image_capabilities() {
+        let provider = json!({
+            "id": "custom-imgtest001",
+            "enabled": true,
+            "protocol": "chat_completions",
+            "models": [
+                {
+                    "id": "gpt-image-1",
+                    "enabled": true,
+                    "protocol": "images"
+                },
+                {
+                    "id": "gpt-4o",
+                    "enabled": true
+                }
+            ],
+            "mappings": [
+                {
+                    "alias": "draw-hd",
+                    "target": "gpt-image-1",
+                    "enabled": true
+                }
+            ]
+        });
+        let items = public_models(&provider);
+        for name in ["gpt-image-1", "draw-hd"] {
+            let item = items
+                .iter()
+                .find(|entry| model_id(entry) == name)
+                .expect("image model item");
+            assert_eq!(item["kind"], json!("image"));
+            assert_eq!(item["output_modalities"], json!(["image"]));
+            assert_eq!(item["supports_image_generation"], json!(true));
+            assert_eq!(item["supports_image_editing"], json!(true));
+        }
+        let chat = items
+            .iter()
+            .find(|entry| model_id(entry) == "gpt-4o")
+            .expect("chat model item");
+        assert!(chat.get("kind").is_none());
+        assert!(chat.get("supports_image_generation").is_none());
+    }
+
+    #[test]
+    fn case_only_alias_supported_in_normalize_validate_public_and_resolve() {
+        let mut models = vec![
+            json!({ "id": "Kimi-K3", "enabled": false, "reasoning": "" }),
+            json!({ "id": "Other-Model", "enabled": true, "reasoning": "" }),
+        ];
+        let mut mappings = vec![
+            json!({ "alias": "Kimi-K3", "target": "Kimi-K3", "enabled": false, "reasoning": "low" }),
+            json!({ "alias": "kimi-k3", "target": "Kimi-K3", "enabled": true, "reasoning": "high" }),
+        ];
+        normalize(&mut models, &mut mappings);
+        // 精确同大小写的旧版自映射被合并并移除，仅大小写不同的别名被保留
+        assert_eq!(models[0]["reasoning"], json!("low"));
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0]["alias"], json!("kimi-k3"));
+        assert_eq!(mappings[0]["enabled"], json!(true));
+
+        // 默认开启时直接新增仅大小写不同的别名并同时关闭默认绑定应放行
+        let previous = json!({
+            "id": "custom-case001",
+            "enabled": true,
+            "models": [
+                { "id": "Kimi-K3", "enabled": true, "reasoning": "" },
+                { "id": "Other-Model", "enabled": true, "reasoning": "" }
+            ],
+            "mappings": []
+        });
+        assert!(validate_change(&previous, &models, &mappings).is_ok());
+
+        // 若同时启用默认与大小写别名仍应拦截
+        let both_enabled_models = vec![
+            json!({ "id": "Kimi-K3", "enabled": true, "reasoning": "" }),
+            json!({ "id": "Other-Model", "enabled": true, "reasoning": "" }),
+        ];
+        let err = validate_change(&previous, &both_enabled_models, &mappings)
+            .expect_err("不能同时启用同名的默认绑定与大小写别名");
+        assert_eq!(err.status_code, 409);
+
+        // 跨目标同名绑定仍应冲突
+        let previous_with_alias = json!({
+            "id": "custom-case001",
+            "enabled": true,
+            "models": models,
+            "mappings": mappings
+        });
+        let cross_mappings = vec![
+            json!({ "alias": "kimi-k3", "target": "Kimi-K3", "enabled": true, "reasoning": "high" }),
+            json!({ "alias": "KIMI-K3", "target": "Other-Model", "enabled": false, "reasoning": "" }),
+        ];
+        let err = validate_change(&previous_with_alias, &models, &cross_mappings)
+            .expect_err("跨目标同名绑定应冲突");
+        assert_eq!(err.status_code, 409);
+
+        // /v1/models 输出激活的别名大小写，路由保持大小写不敏感兼容
+        let public = public_models(&previous_with_alias);
+        let ids: Vec<String> = public.iter().map(model_id).collect();
+        assert!(ids.contains(&"kimi-k3".to_string()));
+        assert!(!ids.contains(&"Kimi-K3".to_string()));
+        assert_eq!(
+            resolve(&previous_with_alias, "kimi-k3"),
+            Some(("Kimi-K3".to_string(), Some("high".to_string())))
+        );
+        assert_eq!(
+            resolve(&previous_with_alias, "Kimi-K3"),
+            Some(("Kimi-K3".to_string(), Some("high".to_string())))
+        );
+    }
 }

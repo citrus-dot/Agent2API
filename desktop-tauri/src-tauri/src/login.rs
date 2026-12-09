@@ -59,6 +59,13 @@ use crate::gateway;
 use crate::login_profile::LoginProfile;
 use crate::state::ActiveLogin;
 
+mod result;
+mod managed_wait;
+pub(crate) mod managed_window;
+mod target;
+
+pub(crate) use target::LoginTarget;
+
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -281,16 +288,11 @@ fn kuku_sms_script(phone: &str) -> String {
 /// 发起命令一等到完成，前端就永远等不到 verify 那一步了。因此这里
 /// **spawn 后台等待循环**（复用 `run_embedded`：等 `/wait` Done / 失败 / 超时
 /// 后自行关窗），命令本身立刻返回。
-pub async fn start_kuku_sms(app: &AppHandle, phone: &str) -> Result<serde_json::Value, String> {
+pub async fn start_kuku_sms(app: &AppHandle, phone: &str, proxy: Option<Value>) -> Result<serde_json::Value, String> {
     if current_login(app).is_some() {
         return Err("已有登录流程在进行，请先完成当前登录或等待超时".to_string());
     }
-    let started = gateway::call(
-        "POST",
-        "/api/session/login/start",
-        Some(&json!({ "provider": "kuku" })),
-    )
-    .await?;
+    let started = start_provider_login("kuku", proxy).await?;
     let login_state = started
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -310,6 +312,7 @@ pub async fn start_kuku_sms(app: &AppHandle, phone: &str) -> Result<serde_json::
             edition: String::new(),
             mode: "sms".into(),
             provider: "kuku".to_string(),
+            connection: None,
         });
     }
     emit_login_state(
@@ -402,6 +405,7 @@ pub async fn start_kuku_sms(app: &AppHandle, phone: &str) -> Result<serde_json::
         };
         let run = run_embedded(
             &app_for_task,
+            &LoginTarget::Local,
             "kuku",
             &auth_url,
             "登录 KukuAI 账号",
@@ -463,10 +467,10 @@ pub async fn submit_kuku_sms_code(
         // 窗口脚本每 500ms 轮询这个变量，新页面里读到就自动填码提交。
         let _ = window.eval(&format!("window.__kukuSmsCode = '{}';", code));
         tokio::time::sleep(POLL_INTERVAL).await;
-        match poll_once(&active.state).await {
+        match poll_once(&LoginTarget::Local, &active.state).await {
             PollOutcome::Pending(_) => continue,
             PollOutcome::Done(_) => break,
-            PollOutcome::Failed(error) => return Err(error),
+            PollOutcome::Failed(error, _) => return Err(error),
             PollOutcome::Unreachable(error) => {
                 if task_gone(&error) {
                     return Err("登录已被取消或过期，请重新发起".to_string());
@@ -661,6 +665,11 @@ fn allowed_hosts(provider: &str) -> Option<&'static [&'static str]> {
         // 见 `providers::officeace::oauth` 的模块头），所以这里没有 CodeArts 那种
         // loopback 回调要放行；但「不设限」仍是必须显式写出的选择（落进默认分支
         // 会拿到 WorkBuddy 的白名单 → 窗口白屏）。
+        // 插件登录走的是 `run_dynamic_login`，不查这张表而是用插件申报的
+        // `allowed_hosts`，插件那边同样必须申报为空：最后 302 到的云端回调
+        // （`agentarts…myhuaweicloud.com/v1/claw/auth/callback`）就是云端记下授权码的
+        // 地方，只列 `auth.huaweicloud.com` 会把这一跳静默拦下，表现为
+        // 「验证码输完不跳转、轮询一直未就绪」，系统浏览器里却一切正常。
 //
         // OrcaTerm（腾讯云遨驰终端）同样不设限：登录窗口开在官方 OAuth 授权页
         // （`orcaterm.com/oauth/authorize`），它会 302 到 `open.weixin.qq.com`
@@ -687,7 +696,7 @@ fn allowed_hosts(provider: &str) -> Option<&'static [&'static str]> {
         // `providers/qoder/authorize.rs`）—— 那条导航被拦下的症状同样是
         // 「授权成功但永远收不到码」。与 Qoder 同组，必须是 None。
         "catpaw" | "qoder" | "qoder-intl" | "qwenwork" | "qwenwork-intl" | "cline-free"
-        | "cline-pass" | "autoclaw"
+        | "autoclaw"
         | "autoclaw-intl" | "accio" | "accio-cn" | "zcode" | "zcode-intl" | "codearts" | "trae"
         | "kuku" | "antigravity" | "officeace" | "orcaterm" | "atomcode" | "lobsterai" => None,
         // WorkBuddy 的两个地区共用这一张表（表里 `workbuddy.ai` 那一行就是国际站
@@ -813,7 +822,6 @@ fn normalize_provider(provider: &str) -> Result<&'static str, String> {
         "qwenwork-intl" => Ok("qwenwork-intl"),
         "catpaw" => Ok("catpaw"),
         "cline-free" => Ok("cline-free"),
-        "cline-pass" => Ok("cline-pass"),
         "autoclaw" | "autoclaw-intl" => Ok("autoclaw-intl"),
         // Accio 两个地区：授权地址由后端适配器拼（PKCE），壳侧只负责开窗口与
         // 轮询 —— 与 workbuddy / Qoder 同一条路。地区由 **provider 本身**决定
@@ -915,10 +923,12 @@ pub async fn start_autoclaw_oauth(
     state: String,
     auth_url: String,
     mode: &str,
+    connection: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if state.trim().is_empty() || auth_url.trim().is_empty() {
         return Err("缺少登录状态或授权地址，请重新发起".to_string());
     }
+    let target = LoginTarget::current(connection.as_deref())?;
     let use_external = mode == "external";
     let mode_id = if use_external { "external" } else { "embedded" };
     {
@@ -929,6 +939,7 @@ pub async fn start_autoclaw_oauth(
             edition: "intl".into(),
             mode: mode_id.into(),
             provider: "autoclaw-intl".to_string(),
+            connection: target.connection().map(str::to_string),
         });
     }
     emit_login_state(
@@ -942,13 +953,14 @@ pub async fn start_autoclaw_oauth(
     );
 
     let result = if use_external {
-        open_external(app, &auth_url, "AutoClaw 国际版登录页", &state).await
+        open_external(app, &target, &auth_url, "AutoClaw 国际版登录页", &state).await
     } else {
         // social_restore 传 false：那项能力只属于 WorkBuddy 的登录页。
         // provider 传 "autoclaw-intl"：它决定白名单（这家不设限，见 allowed_hosts
         // 的 AutoClaw 段 —— 回调落在 loopback，设限会把回调一起拦掉）。
         run_embedded(
             app,
+            &target,
             "autoclaw-intl",
             &auth_url,
             "登录 AutoClaw 国际版账号",
@@ -964,12 +976,13 @@ pub async fn start_autoclaw_oauth(
         .map(|value| value.get("ok").and_then(serde_json::Value::as_bool))
         != Ok(Some(true))
     {
-        let _ = gateway::call(
-            "POST",
-            "/api/session/login/cancel",
-            Some(&json!({ "state": state })),
-        )
-        .await;
+        let _ = target
+            .call(
+                "POST",
+                "/api/session/login/cancel",
+                Some(&json!({ "state": state })),
+            )
+            .await;
     }
     clear_active_login(app, &state);
     result
@@ -1014,7 +1027,7 @@ enum PollOutcome {
     /// 时透传给前端，例如 KukuAI 的「凭证已落库但未通过上游复核」警告）。
     Done(serde_json::Value),
     /// `{done:true, error:…}` —— 终态，文案原样给用户
-    Failed(String),
+    Failed(String, Option<Value>),
     /// 读不到结果：本地网关的传输层错误（连接失败 / 非 2xx 信封）。
     ///
     /// 仍然带文案，因为其中一类**不是**「稍后会自愈」：用户取消或任务过期时
@@ -1025,15 +1038,18 @@ enum PollOutcome {
 }
 
 /// 读一次后端登录状态。
-async fn poll_once(state: &str) -> PollOutcome {
+async fn poll_once(target: &LoginTarget, state: &str) -> PollOutcome {
     let query = {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         query.append_pair("state", state);
         query.finish()
     };
     let path = format!("/api/session/login/wait?{query}");
-    let value = match gateway::call("GET", &path, None).await {
+    let value = match target.call("GET", &path, None).await {
         Ok(value) => value,
+        Err(error) if target::is_session_lost_error(&error) => {
+            return PollOutcome::Failed(error, None);
+        }
         Err(error) => return PollOutcome::Unreachable(error),
     };
     if value.get("pending").and_then(serde_json::Value::as_bool) == Some(true)
@@ -1045,7 +1061,7 @@ async fn poll_once(state: &str) -> PollOutcome {
         return PollOutcome::Pending(hint);
     }
     if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return PollOutcome::Failed(error.to_string());
+        return PollOutcome::Failed(error.to_string(), value.get("diagnostic").cloned());
     }
     PollOutcome::Done(value)
 }
@@ -1053,28 +1069,106 @@ async fn poll_once(state: &str) -> PollOutcome {
 /// 判断一条等待期错误是不是「任务已被后端清理」（取消 / 过期）。
 /// 这两种情况下后端把任务从表里删掉了，`/wait` 回 404「登录任务不存在或已过期」。
 fn task_gone(message: &str) -> bool {
-    message.contains("登录任务不存在") || message.contains("已过期")
+    !target::is_session_lost_error(message)
+        && (message.contains("登录任务不存在") || message.contains("已过期"))
+}
+
+fn close_login_windows(app: &AppHandle, login_state: &str) {
+    let base = login_window_label(login_state);
+    let prefix = format!("{base}-");
+    for (label, window) in app.webview_windows() {
+        if label == base || label.starts_with(&prefix) {
+            let _ = window.destroy();
+        }
+    }
+}
+
+/// 远端切换服务器或重新登录/登出时中止残留的本机登录窗口，不向已变化的会话补发取消请求。
+pub(crate) fn abort_active_for_session_change(app: &AppHandle) {
+    let active = current_login(app);
+    let control = app
+        .state::<crate::state::AppState>()
+        .login_cancel
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(item) = control {
+        item.cancel.cancel();
+    }
+    if let Some(active) = active {
+        close_login_windows(app, &active.state);
+        clear_active_login(app, &active.state);
+    }
 }
 
 /// 通知后端中止轮询；用于用户关窗/点取消
-pub async fn cancel(app: &AppHandle) -> Result<(), String> {
+pub async fn cancel(
+    app: &AppHandle,
+    target_state: Option<&str>,
+    connection: Option<&str>,
+) -> Result<bool, String> {
+    let target_id = target_state.map(str::trim).filter(|s| !s.is_empty());
     let active = current_login(app);
+    let control = app
+        .state::<crate::state::AppState>()
+        .login_cancel
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
     if let Some(active) = active {
-        if let Some(window) = app.get_webview_window(&login_window_label(&active.state)) {
-            let _ = window.destroy();
+        let matched_control = control.as_ref().filter(|item| item.state == active.state);
+        if let Some(expected) = target_id {
+            let matches_request = matched_control
+                .is_some_and(|item| !item.request_id.is_empty() && item.request_id == expected);
+            if active.state != expected && !matches_request {
+                if !expected.starts_with("starting-") && !expected.starts_with("req-") {
+                    let target = LoginTarget::current(connection)?;
+                    let res = target
+                        .call(
+                            "POST",
+                            "/api/session/login/cancel",
+                            Some(&json!({ "state": expected })),
+                        )
+                        .await;
+                    return Ok(res
+                        .ok()
+                        .and_then(|v| v.get("canceled").and_then(Value::as_bool))
+                        .unwrap_or(false));
+                }
+                return Ok(false);
+            }
         }
+        let target = LoginTarget::from_active(&active);
+        if let Some(item) = matched_control {
+            item.cancel.cancel();
+        }
+        close_login_windows(app, &active.state);
         clear_active_login(app, &active.state);
-        let _ = gateway::call(
-            "POST",
-            "/api/session/login/cancel",
-            Some(&json!({ "state": active.state })),
-        )
-        .await;
+        let mut body = json!({ "state": active.state });
+        if let Some(item) = matched_control.filter(|item| !item.request_id.is_empty()) {
+            body["requestId"] = json!(item.request_id);
+        }
+        let _ = target.call("POST", "/api/session/login/cancel", Some(&body)).await;
+        return Ok(true);
     }
-    Ok(())
+    if let Some(expected) = target_id {
+        let target = LoginTarget::current(connection)?;
+        let res = target
+            .call(
+                "POST",
+                "/api/session/login/cancel",
+                Some(&json!({ "state": expected, "requestId": expected })),
+            )
+            .await;
+        return Ok(res
+            .ok()
+            .and_then(|v| v.get("canceled").and_then(Value::as_bool))
+            .unwrap_or(false));
+    }
+    Ok(false)
 }
 
-/// 新 options 只在 methodIndex 存在时启用动态协议；旧 Rust 签名和各家专用支路保留。
+/// 启动插件声明的登录方式，保留本机窗口捕获与受控托管流程。
 pub async fn start_with_options(
     app: &AppHandle,
     edition: String,
@@ -1082,44 +1176,58 @@ pub async fn start_with_options(
     provider: String,
     social_restore: bool,
     options: Option<Value>,
+    connection: Option<String>,
 ) -> Result<Value, String> {
-    let dynamic = options.as_ref().is_some_and(|value| value.get("methodIndex").is_some());
-    if provider.trim() == "deepseek-web" {
+    let provider = provider.trim().to_string();
+    if provider.is_empty() { return Err("缺少提供商身份，请从添加账号页面重新选择".into()); }
+    let Some(options) = options.filter(|value| value.is_object()) else {
+        return Err("请从添加账号页面选择当前提供商声明的登录方式；旧版默认登录入口已停止支持。".into());
+    };
+    if options.get("methodIndex").and_then(Value::as_u64)
+        .filter(|index| *index <= 9_007_199_254_740_991).is_none() {
+        return Err("登录方式索引必须是非负安全整数".into());
+    }
+    let target = LoginTarget::current(connection.as_deref())?;
+    if provider == "deepseek-web" {
         if current_login(app).is_some() {
             return Err("已有登录流程在进行，请先完成当前登录或等待超时".into());
         }
         if mode == "external" {
             return Err("DeepSeek 自动网页登录需要桌面内嵌窗口；系统浏览器登录后请使用粘贴令牌。".into());
         }
-        let mut options = options.unwrap_or_else(|| json!({}));
-        if !dynamic { options["methodIndex"] = json!(1); }
-        return crate::deepseek_login::start(app, &options).await;
+        return crate::deepseek_login::start(app, &options, &target).await;
     }
-    if !dynamic {
-        // 旧入口也能带登录代理：界面上的代理选择器对内置家同样生效
-        // （antigravity 这类上游在无头服务器上只有应用内代理能出网）。
-        // 其余键（inputs / methodIndex）旧入口不认识，不传。
-        let proxy = options.as_ref().and_then(|value| value.get("proxy")).cloned();
-        return start(app, edition, mode, provider, social_restore, proxy).await;
+    target.wait_ready().await?;
+    let provider = provider.as_str();
+    // 远端模式下插件全部运行在远端服务器，本机未加载插件目录，合法性由远端 /login/start 判定。
+    if !target.is_remote() && !crate::server::core::providers::is_executable_provider(provider) {
+        return Err(format!("提供商未在运行时目录中登记：{provider}"));
     }
-    let options = options.unwrap_or(Value::Null);
-    if options.get("methodIndex").and_then(Value::as_u64)
-        .filter(|index| *index <= 9_007_199_254_740_991).is_none()
-    {
-        return Err("登录方式索引必须是非负安全整数".into());
+    let mut request = json!({
+        "provider": provider, "edition": edition, "mode": mode,
+        "socialRestore": social_restore, "options": options,
+    });
+    // HTTP 新契约带完整 options，同时兼容当前 API 的平铺读取。缺省字段不补
+    // null（inputs 缺省是 {}，proxy 的显式 null 则必须保留为直连）。
+    for key in ["methodIndex", "inputs", "proxy", "locale"] {
+        if let Some(value) = options.get(key) { request[key] = value.clone(); }
     }
-    crate::startup::wait().await?;
-    let id = if provider.trim().is_empty() { "workbuddy" } else { provider.trim() };
-    // 动态入口只认当前已登记执行体（插件或本体 runtime provider），不让旧身份
-    // 表里的 MissingPlugin 占位或任意陌生 id 绕过运行时目录。
-    if !crate::server::core::providers::is_executable_provider(id) {
-        return Err(format!("提供商未在运行时目录中登记：{id}"));
+    if provider == "raccoon" && mode == "external" {
+        request["callbackOrigin"] = json!(target.raccoon_callback_origin()?);
     }
-    // 动态 id 不经过旧地区别名归一，也不从占位 kind 反推；注册后原样透传。
-    let provider = id;
+    target.prepare_session().await?;
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| "无法生成登录流程标识")?;
     let reservation = format!("starting-{}", nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    let request_id = options
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| reservation.clone());
+    request["requestId"] = json!(request_id);
+    let cancel_signal = crate::state::LoginCancel::new();
     {
         let state = app.state::<crate::state::AppState>();
         let mut guard = state.login.lock().map_err(|_| "登录状态锁不可用")?;
@@ -1129,25 +1237,56 @@ pub async fn start_with_options(
         *guard = Some(ActiveLogin {
             state: reservation.clone(), edition: edition.clone(), mode: mode.clone(),
             provider: provider.into(),
+            connection: target.connection().map(str::to_string),
         });
+        if let Ok(mut cancel_guard) = state.login_cancel.lock() {
+            *cancel_guard = Some(crate::state::PendingLoginControl {
+                state: reservation.clone(),
+                request_id: request_id.clone(),
+                cancel: cancel_signal.clone(),
+            });
+        };
     }
     emit_login_state(app, LoginState {
         active: true, provider: Some(provider.into()), edition: Some(edition.clone()), mode: Some(mode.clone()),
     });
-    let mut request = json!({
-        "provider": provider, "edition": edition, "mode": mode,
-        "socialRestore": social_restore, "options": options,
-    });
-    // HTTP 新契约带完整 options，同时兼容当前 API 的平铺读取。缺省字段不补
-    // null（inputs 缺省是 {}，proxy 的显式 null 则必须保留为直连）。
-    for key in ["methodIndex", "inputs", "proxy"] {
-        if let Some(value) = options.get(key) { request[key] = value.clone(); }
-    }
-    let response = gateway::call("POST", "/api/session/login/start", Some(&request)).await;
-    let started = match response {
-        Ok(value) => value,
-        Err(error) => { clear_active_login(app, &reservation); return Err(error); }
+    let request_generation = target.session_revision();
+    let request_started = tokio::time::Instant::now();
+    // 稍微宽于后端插件 RPC 的 120s 超时，确保真实插件/本地 CLI 错误先返回而不是在 60s 被网关调用超时掩盖。
+    let response = tokio::select! {
+        biased;
+        _ = cancel_signal.wait() => {
+            clear_active_login(app, &reservation);
+            return Ok(json!({ "ok": false, "canceled": true }));
+        }
+        res = target.call_without_auth_replay_with_timeout("POST", "/api/session/login/start", Some(&request), 135_000) => res,
     };
+    let mut started = match response {
+        Ok(value) => value,
+        Err(error) => {
+            clear_active_login(app, &reservation);
+            if cancel_signal.is_cancelled() {
+                return Ok(json!({ "ok": false, "canceled": true }));
+            }
+            return Err(error);
+        }
+    };
+    if cancel_signal.is_cancelled() {
+        if let Some(flow) = started.get("state").or_else(|| started.get("flow")).and_then(Value::as_str).filter(|value| !value.trim().is_empty()) {
+            let _ = target.call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow, "requestId": request_id }))).await;
+        }
+        clear_active_login(app, &reservation);
+        return Ok(json!({ "ok": false, "canceled": true }));
+    }
+    if started.get("managedLogin").and_then(Value::as_bool) == Some(true) {
+        if !target.check_session(request_generation) {
+            clear_active_login(app, &reservation);
+            return Err("管理会话已变化，本次登录资格已失效；不会继续查询或重发原流程。".into());
+        }
+        let remaining = started.get("remainingMs").and_then(Value::as_u64).unwrap_or(0)
+            .min(15 * 60 * 1000).saturating_sub(request_started.elapsed().as_millis() as u64);
+        started["remainingMs"] = json!(remaining);
+    }
     let Some(flow) = started.get("state").or_else(|| started.get("flow"))
         .and_then(Value::as_str).filter(|value| !value.trim().is_empty())
     else {
@@ -1158,11 +1297,20 @@ pub async fn start_with_options(
         None | Some(Value::Null) => "",
         Some(Value::String(value)) => value.as_str(),
         Some(_) => {
-            let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
+            let _ = target.call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
             clear_active_login(app, &reservation);
             return Err("后端返回的登录链接格式无效".into());
         }
     };
+    let managed = started.get("managedLogin").and_then(Value::as_bool) == Some(true);
+    if managed && (started["provider"] != provider || started["methodIndex"] != request["methodIndex"]
+        || started["flow"] != flow || !auth_url.is_empty() || started["browserMode"] != "none"
+        || started["manualCallback"] != false || started["callbackInput"] != "url"
+        || started["remainingMs"].as_u64().unwrap_or(0) == 0) {
+        let _ = target.call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
+        clear_active_login(app, &reservation);
+        return Err("托管登录启动信息无效，请重新发起".into());
+    }
     let only_external = started.get("externalBrowser").and_then(Value::as_bool) == Some(true);
     let mode_id = if auth_url.trim().is_empty() { "auto" }
         else if only_external || mode == "external" { "external" } else { "embedded" };
@@ -1172,7 +1320,17 @@ pub async fn start_with_options(
             Ok(mut guard) if guard.as_ref().is_some_and(|active| active.state == reservation) => {
                 *guard = Some(ActiveLogin {
                     state: flow.into(), edition: edition.clone(), mode: mode_id.into(), provider: provider.into(),
+                    connection: target.connection().map(str::to_string),
                 });
+                if let Ok(mut cancel_guard) = state.login_cancel.lock() {
+                    if cancel_guard.as_ref().is_some_and(|item| item.state == reservation) {
+                        *cancel_guard = Some(crate::state::PendingLoginControl {
+                            state: flow.into(),
+                            request_id: request_id.clone(),
+                            cancel: cancel_signal.clone(),
+                        });
+                    }
+                }
                 true
             }
             _ => false,
@@ -1180,38 +1338,69 @@ pub async fn start_with_options(
         claimed
     };
     if !claimed {
-        let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
+        let _ = target.call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
         return Ok(json!({ "ok": false, "canceled": true }));
     }
+    let auto_open_browser = options.get("autoOpenBrowser").and_then(Value::as_bool).unwrap_or(true);
     let mut instructions = started.get("instructions").and_then(Value::as_str).unwrap_or("").to_string();
     if only_external && mode == "embedded" && !auth_url.trim().is_empty() {
         if !instructions.is_empty() { instructions.push('\n'); }
         instructions.push_str("此登录方式只支持系统浏览器，已按提供商要求打开；不会伪装成内嵌窗口。");
     }
     emit_login_progress(app, flow, &started, &instructions, None);
-    let result = run_dynamic_login(app, provider, flow, auth_url, mode_id, &started, &instructions).await;
-    if result.as_ref().map(|value| value.get("ok").and_then(Value::as_bool)) != Ok(Some(true)) {
-        let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
+    let result = if managed {
+        managed_wait::wait(app, &target, provider, flow, &started, &instructions, request_generation).await
+    } else {
+        run_dynamic_login(app, &target, provider, flow, auth_url, mode_id, auto_open_browser, &started, &instructions).await
+    };
+    if !managed && result.as_ref().map(|value| value.get("ok").and_then(Value::as_bool)) != Ok(Some(true)) {
+        let _ = target.call("POST", "/api/session/login/cancel", Some(&json!({ "state": flow }))).await;
     }
     clear_active_login(app, flow);
     result
 }
 
-/// 只推送公开进度，不把授权 URL、options.inputs 或回调正文放进事件/日志。
+/// 推送当前登录进度；`login:state` 只含公开状态，已通过白名单校验的系统浏览器授权链接仅通过 `login:progress` 推给界面展示与复制。
 fn emit_login_progress(app: &AppHandle, flow: &str, started: &Value, instructions: &str, hint: Option<&str>) {
+    emit_login_progress_detail(app, flow, started, instructions, hint, None, None);
+}
+
+fn emit_login_progress_detail(
+    app: &AppHandle,
+    flow: &str,
+    started: &Value,
+    instructions: &str,
+    hint: Option<&str>,
+    auth_url: Option<&str>,
+    browser_opened: Option<bool>,
+) {
     let Some(active) = current_login(app).filter(|active| active.state == flow) else { return; };
     let manual_callback = started.get("manualCallback").and_then(Value::as_bool) == Some(true);
     let callback_input = if manual_callback && started.get("callbackInput").and_then(Value::as_str) == Some("code") {
         "code"
     } else { "url" };
-    let progress = json!({
+    let managed = started["managedLogin"] == true;
+    let mut state_payload = json!({
         "active": true, "provider": active.provider, "edition": active.edition, "mode": active.mode,
         "state": flow, "manualCallback": manual_callback, "callbackInput": callback_input,
+        "managedLogin": managed, "methodIndex": started["methodIndex"],
+        "remainingMs": started["remainingMs"], "timeoutMs": started["timeoutMs"],
         "instructions": instructions, "hint": hint,
     });
+    if managed {
+        state_payload["phase"] = started["phase"].clone();
+        state_payload["saved"] = started["saved"].clone();
+    }
+    let mut progress = state_payload.clone();
+    if let Some(url) = auth_url.filter(|value| !value.trim().is_empty()) {
+        progress["authUrl"] = json!(url);
+        if let Some(opened) = browser_opened {
+            progress["browserOpened"] = json!(opened);
+        }
+    }
     let _ = app.emit("login:progress", &progress);
-    // 兼容仅订阅 onLoginState 的共享 UI 桥，新增字段不会改变旧状态结构。
-    let _ = app.emit("login:state", &progress);
+    // 兼容仅订阅 onLoginState 的共享 UI 桥，保持原有公开字段且不附带授权链接。
+    let _ = app.emit("login:state", &state_payload);
 }
 
 #[derive(Clone)]
@@ -1249,7 +1438,7 @@ fn loopback_page(value: &str) -> Option<(String, u16)> {
 }
 
 impl DynamicNavigation {
-    fn new(auth: &url::Url, started: &Value) -> Result<Self, String> {
+    fn new(provider: &str, auth: &url::Url, started: &Value) -> Result<Self, String> {
         let raw = match started.get("allowedHosts") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items.iter().map(|value| {
@@ -1272,7 +1461,7 @@ impl DynamicNavigation {
             if host.is_empty() { return Err("登录域名白名单含有空主机".to_string()); }
             hosts.push(host);
         }
-        let mut callbacks = Vec::new();
+        let mut callbacks = crate::script_login::loopback_targets(started)?;
         let mut capture = |key: &str, value: &str| {
             if matches!(key, "redirect_uri" | "redirect" | "redirect_url" | "callback_url"
                 | "auth_callback_url" | "navigate_uri" | "return_url") {
@@ -1287,6 +1476,12 @@ impl DynamicNavigation {
         // SPA 授权页也会把 redirect_uri 放在 hash 路由的查询串里。
         if let Some((_, query)) = auth.fragment().and_then(|fragment| fragment.split_once('?')) {
             for (key, value) in url::form_urlencoded::parse(query.as_bytes()) { capture(&key, &value); }
+        }
+        if started.get("captureCallback").and_then(Value::as_bool) == Some(false) {
+            callbacks.clear();
+        } else if provider == "raccoon" {
+            callbacks.push(url::Url::parse("office-raccoon://auth/callback")
+                .map_err(|_| "小浣熊固定回调地址无效")?);
         }
         Ok(Self { hosts, callbacks, loopback_pages })
     }
@@ -1307,13 +1502,27 @@ impl DynamicNavigation {
 
     fn matches_callback(&self, url: &url::Url) -> bool {
         url.username().is_empty() && url.password().is_none() && self.callbacks.iter().any(|target| {
-            url.scheme() == target.scheme() && url.host_str() == target.host_str()
+            url.scheme() == target.scheme() && url.host_str().zip(target.host_str())
+                .is_some_and(|(host, target_host)| {
+                    host.eq_ignore_ascii_case(target_host)
+                        || (url.scheme() == "http" && target.port().is_some()
+                            && is_loopback_host(host) && is_loopback_host(target_host))
+                })
                 && url.port_or_known_default() == target.port_or_known_default() && url.path() == target.path()
+                && url.fragment().is_none()
+        })
+    }
+
+    fn has_local_callback(&self) -> bool {
+        self.callbacks.iter().any(|target| {
+            !matches!(target.scheme(), "http" | "https")
+                || (target.scheme() == "http" && target.host_str().is_some_and(is_loopback_host))
         })
     }
 
     fn allows(&self, url: &url::Url) -> bool {
         if !url.username().is_empty() || url.password().is_some() { return false; }
+        if url.as_str() == "about:blank" { return true; }
         let Some(host) = url.host_str() else { return false; };
         match url.scheme() {
             "https" => self.hosts.is_empty() || self.hosts.iter().any(|item| {
@@ -1321,97 +1530,402 @@ impl DynamicNavigation {
             }),
             // HTTP 只用于授权地址实际登记的回环 callback，或插件明确申报的
             // 本机登录页；仅白名单写 localhost 不够。
-            "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-                && (self.matches_callback(url) || self.matches_loopback_page(url))
-                && (self.hosts.is_empty() || self.hosts.iter().any(|item| {
-                    host.eq_ignore_ascii_case(item) || host.to_ascii_lowercase().ends_with(&format!(".{item}"))
-                })),
+            "http" => is_loopback_host(host)
+                && (self.matches_callback(url) || self.matches_loopback_page(url)),
             _ => false,
         }
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]")
+}
+
+fn dumate_login_url(url: &url::Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.host_str().is_some_and(|host| matches!(host,
+            "console.bce.baidu.com" | "login.bce.baidu.com" | "passport.baidu.com" | "wappass.baidu.com" | "www.dumate.cn"))
+}
+
+/// 本次 DuMate 官方窗口的最小 Cookie 投影，不查看用户系统浏览器。
+fn dumate_cookie_payload(cookies: &[tauri::webview::Cookie<'static>]) -> Option<String> {
+    if cookies.len() > 2048 { return None; }
+    let mut rows = Vec::new();
+    let mut session = false;
+    let mut csrf = false;
+    let mut bytes = 0usize;
+    for cookie in cookies {
+        let Some(domain) = cookie.domain() else { continue; };
+        let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+        let name = cookie.name();
+        let bce = matches!(domain.as_str(), "bce.baidu.com" | "console.bce.baidu.com");
+        let baidu = domain == "baidu.com" || domain.ends_with(".baidu.com");
+        let product = domain == "dumate.cn" || domain.ends_with(".dumate.cn");
+        if !(baidu || product) || !matches!(name,
+            "BDUSS" | "BDUSS_BFESS" | "STOKEN" | "STOKEN_BFESS" | "PTOKEN" | "BAIDUID" | "BAIDUID_BFESS"
+            | "bce-long-term-sessionid" | "bce-sessionid" | "bce-user-info" | "sec-token") { continue; }
+        let value = cookie.value();
+        if value.is_empty() || value.len() > 16 * 1024 || value.chars().any(char::is_control)
+            || cookie.expires_datetime().is_some_and(|at| at.unix_timestamp() <= chrono::Utc::now().timestamp()) { continue; }
+        bytes = bytes.checked_add(name.len() + value.len())?;
+        if bytes > 48 * 1024 || rows.len() >= 256 { return None; }
+        session |= bce && name == "bce-long-term-sessionid";
+        csrf |= bce && name == "bce-user-info";
+        let mut row = json!({"name":name,"value":value,"domain":domain,"path":cookie.path().unwrap_or("/")});
+        if let Some(at) = cookie.expires_datetime() { row["expirationDate"] = json!(at.unix_timestamp()); }
+        rows.push(row);
+    }
+    if !session || !csrf { return None; }
+    serde_json::to_string(&json!({"cookies":rows,"webOrigin":"https://console.bce.baidu.com"})).ok()
+}
+
+/// 提交动态登录窗口拦截到的回调 URL；支持多跳授权（如 CodeArts 返回 `nextUrl`）和可重试提示。
+async fn submit_dynamic_callback(
+    target: &LoginTarget,
+    app: &AppHandle,
+    window_label: &str,
+    policy: &DynamicNavigation,
+    seen: &Arc<AtomicBool>,
+    login_state: &str,
+    callback_url: &str,
+) {
+    let payload = json!({ "state": login_state, "callbackUrl": callback_url });
+    match target
+        .call("POST", "/api/session/login/callback", Some(&payload))
+        .await
+    {
+        Ok(reply) => {
+            if reply.get("retryable").and_then(Value::as_bool) == Some(true) {
+                seen.store(false, Ordering::SeqCst);
+                eprintln!("[login] 登录回调未被接受，等待重新授权");
+                return;
+            }
+            if let Some(next_raw) = reply
+                .get("nextUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if let Ok(next_url) = url::Url::parse(next_raw) {
+                    if next_url.scheme() == "https" && policy.allows(&next_url) {
+                        seen.store(false, Ordering::SeqCst);
+                        if let Some(window) = app.get_webview_window(window_label) {
+                            let _ = window.navigate(next_url);
+                        }
+                        eprintln!("[login] 登录回调要求继续授权，已跳转下一步页面");
+                        return;
+                    }
+                }
+            }
+            eprintln!("[login] 已捕获登录回调并提交给网关");
+        }
+        Err(_) => eprintln!("[login] 提交登录回调失败，请查看登录进度提示"),
+    }
+}
+
 /// 动态流程独立于旧 Cookie/自定义协议支路；空 URL 也有流程，只跳过开页。
 async fn run_dynamic_login(
-    app: &AppHandle, provider: &str, flow: &str, auth_url: &str, mode: &str,
+    app: &AppHandle, target: &LoginTarget, provider: &str, flow: &str, auth_url: &str, mode: &str, auto_open_browser: bool,
     started: &Value, instructions: &str,
 ) -> Result<Value, String> {
     let mut profile = None;
     let mut window = None;
+    // 库库只读取本次独立的官方主站窗口，不接受插件自报 Cookie 捕获配置。
+    let capture_kuku = provider == "kuku";
+    let capture_dumate = provider == "dumate";
+    let monkeycode_region = crate::server::core::providers::monkeycode::Region::from_provider_id(provider);
+    if let Some(region) = monkeycode_region {
+        let expected = match region {
+            crate::server::core::providers::monkeycode::Region::Cn => "https://monkeycode-ai.com/login",
+            crate::server::core::providers::monkeycode::Region::Intl => "https://monkeycode-ai.net/login",
+        };
+        if mode != "embedded" || auth_url != expected {
+            return Err("MonkeyCode 网页登录需要桌面应用内的对应地区官方窗口，请改用粘贴 Session".into());
+        }
+    }
+    if capture_dumate && (mode == "external" || auth_url != "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F") {
+        return Err("百度搭子网页登录需要桌面应用内的官方登录窗口，请改用粘贴 Cookie".into());
+    }
+    if capture_kuku && (mode == "external" || auth_url != "https://kuku.baidu.com/") {
+        return Err("库库网页登录需要桌面应用内的官方主站窗口，请改用粘贴 Cookie".into());
+    }
+    let managed = started["managedLogin"] == true;
     if !auth_url.trim().is_empty() {
         if auth_url.chars().any(|ch| ch <= '\u{20}' || ch == '\u{7f}') {
             return Err("登录链接包含无效字符".into());
         }
         let auth = url::Url::parse(auth_url).map_err(|_| "登录链接无效")?;
-        let policy = DynamicNavigation::new(&auth, started)?;
+        let policy = DynamicNavigation::new(provider, &auth, started)?;
+        if target.is_remote() && policy.matches_loopback_page(&auth) {
+            return Err("此登录方式依赖网关本机回环页面，连接远程服务器时无法直接打开；请改用凭证粘贴或其他登录方式。".into());
+        }
         if !policy.allows(&auth) { return Err("登录链接不是允许的 HTTPS 站点或合法本机回调地址".into()); }
         if mode == "external" {
-            if std::env::var("WORKBUDDY_SKIP_OPEN_BROWSER").as_deref() != Ok("1") {
+            let mut browser_opened = false;
+            if auto_open_browser && std::env::var("WORKBUDDY_SKIP_OPEN_BROWSER").as_deref() != Ok("1") {
                 open_in_browser(auth_url)?;
+                browser_opened = true;
             }
+            let mut progress_started = started.clone();
+            if target.is_remote() && !managed && policy.has_local_callback() {
+                progress_started["manualCallback"] = json!(true);
+            }
+            emit_login_progress_detail(
+                app,
+                flow,
+                &progress_started,
+                instructions,
+                None,
+                Some(auth_url),
+                Some(browser_opened),
+            );
         } else {
-            profile = Some(LoginProfile::new()?);
+            let login_profile = LoginProfile::new()?;
             let nav_policy = policy.clone();
             let nav_state = flow.to_string();
             let popup_state = nav_state.clone();
             let seen = Arc::new(AtomicBool::new(false));
             let nav_seen = seen.clone();
-            let built = WebviewWindowBuilder::new(app, login_window_label(flow), WebviewUrl::External(auth))
-                .data_directory(profile.as_ref().ok_or("登录环境不可用")?.path().to_path_buf())
+            let nav_target = target.clone();
+            let popup_target = target.clone();
+            let direct_callback = !target.is_remote() && provider == "codearts";
+            // 华为云登录页（auth.huaweicloud.com）把 IAM 用户、华为账号、企业联邦等入口
+            // 用 window.open(…, "_blank") 打开；CodeArts 与 OfficeAce 开的是同一张页面。
+            let huawei_login_page = matches!(provider, "codearts" | "officeace");
+            let capture_doubao = provider == "doubaowork";
+            let app_for_nav = app.clone();
+            let app_for_popup = app.clone();
+            let window_label = login_window_label(flow);
+            let nav_window_label = window_label.clone();
+            let popup_window_label = window_label.clone();
+            let built = login_profile
+                .apply(WebviewWindowBuilder::new(app, window_label.clone(), WebviewUrl::External(auth)))
                 .general_autofill_enabled(false)
                 .title(format!("登录 {} 账号", crate::server::core::providers::label_of(provider)))
                 .inner_size(1100.0, 820.0).min_inner_size(760.0, 560.0).center()
                 .on_navigation(move |url| {
                     if nav_policy.is_callback(url) {
+                        if direct_callback { return true; }
                         if !nav_seen.swap(true, Ordering::SeqCst) {
+                            let target = nav_target.clone();
+                            let app = app_for_nav.clone();
+                            let label = nav_window_label.clone();
+                            let policy = nav_policy.clone();
+                            let seen_flag = nav_seen.clone();
                             let state = nav_state.clone();
                             let callback = url.as_str().to_string();
-                            tauri::async_runtime::spawn(async move { submit_callback(&state, &callback).await; });
+                            tauri::async_runtime::spawn(async move {
+                                submit_dynamic_callback(&target, &app, &label, &policy, &seen_flag, &state, &callback).await;
+                            });
                         }
                         return false;
                     }
                     nav_policy.allows(url)
                 })
                 .on_new_window(move |url, _| {
+                    // 华为云等直连回环回调的登录页会把华为账号、IAM、企业联邦与第三方登录通过
+                    // window.open / target="_blank" 打开；仅转发回调 URL 会导致点击这些入口
+                    // 静默无响应。这里将策略允许范围内的目标改道在当前窗口打开，既保持单窗与策略
+                    // 校验，又不放开未受控的新窗口。
+                    if (direct_callback && policy.is_callback(&url))
+                        || (huawei_login_page && url.as_str() != "about:blank" && !policy.is_callback(&url) && policy.allows(&url))
+                    {
+                        let handle = app_for_popup.clone();
+                        let label = popup_window_label.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(window) = handle.get_webview_window(&label) { let _ = window.navigate(url); }
+                        });
+                        return tauri::webview::NewWindowResponse::Deny;
+                    }
+                    if capture_doubao && crate::doubaowork_login::allowed(&url) && policy.allows(&url) {
+                        return tauri::webview::NewWindowResponse::Allow;
+                    }
+                    if capture_kuku && kuku_login_url(&url) && policy.allows(&url) {
+                        return tauri::webview::NewWindowResponse::Allow;
+                    }
+                    if monkeycode_region.is_some_and(|region| crate::monkeycode_login::allowed(&url, region)) && policy.allows(&url) {
+                        return tauri::webview::NewWindowResponse::Allow;
+                    }
+                    if capture_dumate && dumate_login_url(&url) && policy.allows(&url) {
+                        return tauri::webview::NewWindowResponse::Allow;
+                    }
                     if policy.is_callback(&url) && !seen.swap(true, Ordering::SeqCst) {
+                        let target = popup_target.clone();
+                        let app = app_for_popup.clone();
+                        let label = popup_window_label.clone();
+                        let policy = policy.clone();
+                        let seen_flag = seen.clone();
                         let state = popup_state.clone();
                         let callback = url.as_str().to_string();
-                        tauri::async_runtime::spawn(async move { submit_callback(&state, &callback).await; });
+                        tauri::async_runtime::spawn(async move {
+                            submit_dynamic_callback(&target, &app, &label, &policy, &seen_flag, &state, &callback).await;
+                        });
                     }
                     tauri::webview::NewWindowResponse::Deny
-                }).build().map_err(|_| "打开登录窗口失败")?;
+                });
+            // 豆包工作没有协议回跳；只在本家的独立窗口记录原官方请求设备上下文。
+            let built = if provider == "doubaowork" {
+                built.initialization_script(crate::doubaowork_login::capture_script())
+            } else { built };
+            let built = built.build().map_err(|_| "打开登录窗口失败")?;
             let handle = app.clone();
             let state = flow.to_string();
+            let close_target = target.clone();
             built.on_window_event(move |event| {
                 if matches!(event, tauri::WindowEvent::CloseRequested { .. }) && login_is_current(&handle, &state) {
                     clear_active_login(&handle, &state);
                     let payload = json!({ "state": state });
+                    let target = close_target.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = gateway::call("POST", "/api/session/login/cancel", Some(&payload)).await;
+                        let _ = target.call("POST", "/api/session/login/cancel", Some(&payload)).await;
                     });
                 }
             });
             window = Some(built);
+            profile = Some(login_profile);
         }
     }
     // pollIntervalMs=0 只说明插件如何完成流程，不能关闭网关 /wait 轮询。
     let interval = Duration::from_millis(started.get("pollIntervalMs").and_then(Value::as_u64)
         .filter(|value| *value > 0).unwrap_or(2_000).clamp(1_000, 30_000));
-    let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+    let timeout = Duration::from_millis(if managed {
+        started["remainingMs"].as_u64().unwrap_or(0).min(15 * 60 * 1000)
+    } else {
+        started.get("timeoutMs").and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .map(|value| value.clamp(60_000, 15 * 60 * 1000))
+            .unwrap_or_else(|| crate::server::core::providers::subscriptions::login_timeout_ms(provider))
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut last_hint = None;
+    let capture_cookie = crate::script_login::captures_wps(provider, mode, started);
+    let mut cookie_submitted = false;
+    let mut doubao_submitted = false;
+    let mut kuku_submitted = false;
+    let mut kuku_cookie_seen: Option<(String, tokio::time::Instant)> = None;
+    let mut dumate_submitted = false;
+    let mut dumate_cookie_seen: Option<(String, tokio::time::Instant)> = None;
+    let mut monkeycode_submitted = false;
     let result = loop {
-        if !login_is_current(app, flow) { break Ok(json!({ "ok": false, "canceled": true })); }
-        if tokio::time::Instant::now() >= deadline { break Err("登录等待超时（5 分钟），请重试".into()); }
-        match poll_once(flow).await {
-            _ if !login_is_current(app, flow) => break Ok(json!({ "ok": false, "canceled": true })),
+        if !login_is_current_for(app, flow, target) { break Ok(json!({ "ok": false, "canceled": true })); }
+        if tokio::time::Instant::now() >= deadline { break Err(format!("登录等待超时（{} 分钟），请重试", timeout.as_secs() / 60)); }
+        if capture_cookie && !cookie_submitted {
+            if let Some(window) = &window {
+                match crate::script_login::wps_cookie(window).await {
+                    Ok(Some(cookie)) if login_is_current_for(app, flow, target) => {
+                        let payload = json!({ "state": flow, "callbackUrl": cookie });
+                        if target.call("POST", "/api/session/login/callback", Some(&payload)).await.is_err() {
+                            break Err("WPS 登录凭据提交失败，请重新发起登录".into());
+                        }
+                        cookie_submitted = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break Err("读取 WPS 登录窗口失败，请重试或改用粘贴 Cookie".into()),
+                }
+            }
+        }
+        if provider == "doubaowork" && !doubao_submitted {
+            if let Some(window) = &window {
+                match crate::doubaowork_login::cookie(window).await {
+                    Ok(Some(cookie)) if login_is_current_for(app, flow, target) => {
+                        // 先锁本次提交；请求未知时也不重复发送凭据，结果由原/wait回执确认。
+                        doubao_submitted = true;
+                        let _ = target.call("POST", "/api/session/login/callback",
+                            Some(&json!({"state":flow,"callbackUrl":cookie}))).await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break Err("读取豆包工作登录窗口失败，请重新发起或改用凭据导入".into()),
+                }
+            }
+        }
+        if let Some(region) = monkeycode_region.filter(|_| !monkeycode_submitted) {
+            if let Some(window) = &window {
+                match crate::monkeycode_login::credentials(window, region).await {
+                    Ok(Some(credentials)) if login_is_current_for(app, flow, target) => {
+                        // 凭据只交给原 flow 一次；网络结果未知时由原 /wait 确认，不重放。
+                        monkeycode_submitted = true;
+                        let _ = target.call("POST", "/api/session/login/callback",
+                            Some(&json!({"state":flow,"callbackUrl":credentials}))).await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break Err("读取 MonkeyCode 登录窗口失败，请重新发起或改用粘贴 Session".into()),
+                }
+            }
+        }
+        if capture_kuku && !kuku_submitted {
+            if let Some(window) = &window {
+                if window.url().is_ok_and(|url| kuku_login_url(&url)) {
+                    let cookies = match read_window_cookies(window).await {
+                        Ok(cookies) => cookies,
+                        Err(_) => break Err("读取库库登录窗口失败，请重新发起或改用粘贴 Cookie".into()),
+                    };
+                    let (cookie, has_bduss) = kuku_cookie_header(&cookies);
+                    if !login_is_current_for(app, flow, target) {
+                        break Ok(json!({ "ok": false, "canceled": true }));
+                    }
+                    if has_bduss {
+                        match &kuku_cookie_seen {
+                            Some((previous, since)) if previous == &cookie && since.elapsed() >= Duration::from_secs(4) => {
+                                // 请求结果未知时不重放 Cookie，成功/失败仅由原任务 /wait 确认。
+                                kuku_submitted = true;
+                                let _ = target.call("POST", "/api/session/login/callback",
+                                    Some(&json!({"state":flow,"callbackUrl":cookie}))).await;
+                                kuku_cookie_seen = None;
+                            }
+                            Some((previous, _)) if previous == &cookie => {}
+                            _ => kuku_cookie_seen = Some((cookie, tokio::time::Instant::now())),
+                        }
+                    } else { kuku_cookie_seen = None; }
+                }
+            }
+        }
+        if capture_dumate && !dumate_submitted {
+            if let Some(window) = &window {
+                if window.url().is_ok_and(|url| dumate_login_url(&url)) {
+                    let cookies = match read_window_cookies(window).await {
+                        Ok(cookies) => cookies,
+                        Err(_) => break Err("读取百度搭子登录窗口失败，请重新发起或改用粘贴 Cookie".into()),
+                    };
+                    if !login_is_current_for(app, flow, target) { break Ok(json!({"ok":false,"canceled":true})); }
+                    if let Some(cookie) = dumate_cookie_payload(&cookies) {
+                        match &dumate_cookie_seen {
+                            Some((previous, since)) if previous == &cookie && since.elapsed() >= Duration::from_secs(4) => {
+                                // 原 flow 的凭据只提交一次；未知提交结果继续由原 /wait 确认。
+                                dumate_submitted = true;
+                                let _ = target.call("POST", "/api/session/login/callback",
+                                    Some(&json!({"state":flow,"callbackUrl":cookie}))).await;
+                                dumate_cookie_seen = None;
+                            }
+                            Some((previous, _)) if previous == &cookie => {}
+                            _ => dumate_cookie_seen = Some((cookie, tokio::time::Instant::now())),
+                        }
+                    } else { dumate_cookie_seen = None; }
+                }
+            }
+        }
+        match poll_once(target, flow).await {
+            _ if !login_is_current_for(app, flow, target) => break Ok(json!({ "ok": false, "canceled": true })),
+            _ if managed && tokio::time::Instant::now() >= deadline => break Err("托管登录已过期，请重新发起".into()),
             PollOutcome::Pending(hint) => {
                 if hint != last_hint {
-                    emit_login_progress(app, flow, started, instructions, hint.as_deref());
+                    let mut progress = started.clone();
+                    if managed { progress["remainingMs"] = json!(deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64); }
+                    emit_login_progress(app, flow, &progress, instructions, hint.as_deref());
                     last_hint = hint;
                 }
             }
+            PollOutcome::Done(payload) if managed => {
+                match result::managed(&payload, provider, flow) {
+                    Ok(()) => break Ok(json!({ "ok": true, "payload": payload, "external": mode == "external" })),
+                    Err(error) => break Err(error),
+                }
+            }
             PollOutcome::Done(payload) => break Ok(json!({ "ok": true, "payload": payload, "external": mode == "external" })),
-            PollOutcome::Failed(error) => break Err(error),
+            PollOutcome::Failed(error, Some(diagnostic)) => break Ok(json!({
+                "ok": false, "canceled": false, "done": true, "error": error, "diagnostic": diagnostic,
+            })),
+            PollOutcome::Failed(error, None) => break Err(error),
             PollOutcome::Unreachable(error) if task_gone(&error) => break Ok(json!({ "ok": false, "canceled": true })),
             // 不记录 transport error 原文：它可能含带令牌的 URL。
             PollOutcome::Unreachable(_) => {}
@@ -1423,222 +1937,47 @@ async fn run_dynamic_login(
     result
 }
 
-/// 发起一次登录。阻塞到登录完成、失败、取消或超时。
-///
-/// `provider` 缺省（空串）按 workbuddy 处理 —— 老版本界面不会传它，
-/// 那条链的行为必须逐字保持。
-///
-/// `social_restore`：是否恢复 WorkBuddy 登录页的 Google / GitHub / X 入口
-/// （见 [`social_restore_script`]）。界面默认不勾选，故缺省 false。
+pub(crate) async fn start_provider_login(provider: &str, proxy: Option<Value>) -> Result<Value, String> {
+    let metadata = gateway::call("GET", &format!("/api/session/login/methods?provider={provider}&locale=zh-CN"), None).await?;
+    let methods: Vec<_> = metadata["methods"].as_array().into_iter().flatten()
+        .filter(|method| method["type"] == "oauth" && method["unavailableReason"].is_null())
+        .collect();
+    let [method] = methods.as_slice() else {
+        return Err("该提供商的网页登录方式无法唯一确认，请从添加账号页面选择".into());
+    };
+    let index = method["methodIndex"].as_u64().ok_or("插件登录方式索引无效")?;
+    let mut inputs = serde_json::Map::new();
+    for prompt in method["prompts"].as_array().into_iter().flatten() {
+        if prompt["optional"] == true || !prompt["when"].is_null() { continue; }
+        let Some(key) = prompt["key"].as_str() else { return Err("插件登录输入字段无效".into()); };
+        let Some(default) = prompt["default"].as_str().filter(|value| !value.is_empty()) else {
+            return Err("该登录方式需要填写信息，请从添加账号页面发起".into());
+        };
+        inputs.insert(key.to_string(), json!(default));
+    }
+    let mut request = json!({ "provider": provider, "methodIndex": index, "inputs": inputs, "mode": "embedded", "locale": "zh-CN" });
+    if let Some(proxy) = proxy { request["proxy"] = proxy; }
+    gateway::call("POST", "/api/session/login/start", Some(&request)).await
+}
+
+/// 无方式索引的旧入口不再启动登录。
 pub async fn start(
-    app: &AppHandle,
-    edition: String,
-    mode: String,
-    provider: String,
-    social_restore: bool,
-    proxy: Option<Value>,
+    _app: &AppHandle,
+    _edition: String,
+    _mode: String,
+    _provider: String,
+    _social_restore: bool,
+    _proxy: Option<Value>,
 ) -> Result<serde_json::Value, String> {
-    if current_login(app).is_some() {
-        return Err("已有登录流程在进行，请先完成当前登录或等待超时".to_string());
-    }
-    let provider = normalize_provider(&provider)?;
-    if provider == "doubaowork" {
-        return crate::doubaowork_login::start(app, &mode).await;
-    }
-    if let Some(region) = crate::server::core::providers::monkeycode::Region::from_provider_id(provider) {
-        return crate::monkeycode_login::start(app, region, &mode).await;
-    }
-
-    // 小浣熊：授权地址由**后端适配器**生成（静态地址 + 本地生成的 state），
-    // 所以请求体里只带 provider，不带 edition（那是 workbuddy 的端点维度）。
-    if provider == "raccoon" {
-        return start_raccoon(app).await;
-    }
-    // KukuAI：百度通行证官方登录页（适配器生成授权地址），登录成功后由壳侧
-    // 读 Cookie 存储交回网关（见 `submit_kuku_login`）。
-    if provider == "kuku" {
-        return start_kuku(app, &mode).await;
-    }
-    // OrcaTerm：官方 OAuth 授权页（适配器给的地址，自动跳微信二维码），回调
-    // `orcaterm://oauth_callback?session_id=…` 由窗口拦下交回网关换令牌
-    // （见 `start_orcaterm`）。
-    if provider == "orcaterm" {
-        return start_orcaterm(app, &mode).await;
-    }
-    // CatPaw：授权地址要问一次上游 `login-config`，且 token 由上游**推**到本网关
-    // 的 loopback 回调上（见 core::login::catpaw）。同样没有 edition 维度。
-    if provider == "catpaw" {
-        return start_catpaw(app, &mode).await;
-    }
-
-    // Qoder 的设备授权两站同构（见 core::login::qoder），`cn` 原样透传给后端 ——
-    // 由它决定授权页与轮询地址打哪一站。这里不再拦截国内版。
-    //
-    // ── Cline 不再走这个形参传池（拆分后删掉的一段）────────────
-    // 早先 `cline` 借用 `edition` 这个位置传额度池（`pass` / `free`），因为那时
-    // 池是**账号的属性**、得由界面选一次。现在两个池是**两个 provider**
-    // （`cline-free` / `cline-pass`），池已经在 provider id 里，没有第二个旋钮 ——
-    // 这里再算一遍 edition 就是多余的一处状态（还会与 provider 冲突时说不清谁算数）。
-    let edition_id = match provider {
-        // Qoder 两家 provider 各自固定地区（界面上是两张卡片，没有地区下拉），
-        // 归属已经在 provider id 里 —— 与 ZCode 同款，不再读 edition 形参。
-        "qoder" => "cn",
-        "qoder-intl" => "intl",
-        // 千问办公两版同理（两张卡片、没有地区下拉）
-        "qwenwork" => "cn",
-        "qwenwork-intl" => "intl",
-        // ZCode 的两个地区由 **provider 本身**决定（界面上是两张卡片，
-        // 没有地区下拉，因此面板不会传 `edition`）。不看 `edition` 形参的
-        // 后果只是标题里的「国内版/国际版」四个字，但既然信息已经在
-        // provider id 里，就不该再去读一个恒为空的形参。
-        "zcode" => "cn",
-        "zcode-intl" => "intl",
-        // WorkBuddy 国际版同理（拆家后它是独立 provider）：归属已经在 provider id
-        // 里，这里只把它翻成标题/日志用的地区名。面板仍会同时传 `edition`
-        // （同一块里的分段控件），两者一致时无所谓，不一致时**以 provider 为准**
-        // —— 与后端 `login_start` 的口径相同（见 api::session 的说明）。
-        "workbuddy-intl" => "intl",
-        _ => {
-            if edition == "intl" { "intl" } else { "cn" }
-        }
-    };
-    let edition_label = if edition_id == "intl" { "国际版" } else { "国内版" };
-    // 系统浏览器模式对 workbuddy / qoder / cline 都开放：三家的判定都在后端
-    // （轮询上游 auth/token、轮询设备令牌、轮询设备授权），浏览器在哪登录都行。
-    // 小浣熊**只有内嵌窗口**能收回调（自定义协议深链要靠系统注册，见模块头），
-    // 给它这个选项只会制造一个永远等不到回调的卡死。
-    let use_external = mode == "external" && provider != "raccoon";
-
-    let mut request = json!({ "edition": edition_id, "provider": provider });
-    // 登录代理：显式 `null`（用户选直连）也要带过去，与动态入口同一口径
-    // （见上面那段 `for key in ["methodIndex", "inputs", "proxy"]` 的注释）。
-    if let Some(proxy) = proxy {
-        request["proxy"] = proxy;
-    }
-    let started = gateway::call(
-        "POST",
-        "/api/session/login/start",
-        Some(&request),
-    )
-    .await?;
-    let login_state = started
-        .get("state")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("后端未返回登录状态")?
-        .to_string();
-    let auth_url = started
-        .get("authUrl")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("后端未返回登录链接，请检查网络")?
-        .to_string();
-
-    {
-        let state = app.state::<crate::state::AppState>();
-        let mut guard = state.login.lock().map_err(|_| "登录状态锁不可用")?;
-        *guard = Some(ActiveLogin {
-            state: login_state.clone(),
-            edition: edition_id.to_string(),
-            mode: if use_external { "external".into() } else { "embedded".into() },
-            provider: provider.to_string(),
-        });
-    }
-    emit_login_state(
-        app,
-        LoginState {
-            active: true,
-            mode: Some(if use_external { "external".into() } else { "embedded".into() }),
-            edition: Some(edition_id.to_string()),
-            provider: Some(provider.to_string()),
-        },
-    );
-
-    // 窗口标题里的品牌名。缺省 WorkBuddy 是历史契约（老客户端只走那一家），
-    // 其余家各自点名 —— 少写一家只会让标题显示成「登录 WorkBuddy 国内版账号」
-    // 而实际打开的是别家的页面，用户第一眼就会以为是点错了按钮。
-    let provider_label = match provider {
-        // Qoder 两家品牌名自带地区（两张卡片、无地区下拉），标题不拼后缀
-        "qoder" => "Qoder 中国版",
-        "qoder-intl" => "Qoder 国际版",
-        "qwenwork" => "千问办公 国内版",
-        "qwenwork-intl" => "千问办公 国际版",
-        "cline-free" => "Cline Free",
-        "cline-pass" => "Cline Pass",
-        "catpaw" => "CatPaw",
-        "raccoon" => "小浣熊",
-        // ZCode 两家各自点名，且品牌名里**已经带了地区** —— 因此下面拼标题时
-        // 要跳过 edition 后缀，否则会得到「登录 ZCode 国内版 国内版账号」
-        "zcode" => "ZCode 国内版",
-        "zcode-intl" => "ZCode 国际版",
-        // CodeArts 只有一家（region 固定在 cn-north-4 且必须与 token 签发地
-        // 一致，不是用户可选项，见 `providers::codearts` 的模块头），
-        // 品牌名里不需要地区
-        "codearts" => "CodeArts",
-        // Trae 只有一家（国内 SOLO 通道；国际版是另一套协议、另立 provider id），
-        // 品牌名里不需要地区
-        "trae" => "Trae",
-        // Antigravity（Google 的 AI IDE）只有一家，没有地区之分
-        // （本仓 `providers::antigravity` 的模块头：端点全球统一）
-        "antigravity" => "Antigravity",
-        // OfficeAce 只有一家（自助 OAuth 一条链，没有地区/版本概念），品牌名里
-        // 不需要地区
-        "officeace" => "OfficeAce 果办",
-        "lobsterai" => "LobsterAI",
-        // AtomCode 只有一家（AtomGit / GitCode 的编码 Agent，没有地区/版本概念），
-        // 品牌名里不需要地区
-        "atomcode" => "AtomCode",
-        _ => "WorkBuddy",
-    };
-    // 窗口标题：Cline 两家的池、ZCode 两家的地区、CodeArts / Trae / OfficeAce
-    // 的单一家都已经在品牌名里，不再拼 edition 后缀（否则会出现「登录 Cline Free
-    // 国内版账号」这种说不通的标题）
-    let title = if matches!(
-        provider,
-        "cline-free" | "cline-pass" | "zcode" | "zcode-intl" | "codearts" | "trae" | "qoder"
-        | "qoder-intl" | "qwenwork" | "qwenwork-intl" | "antigravity" | "officeace" | "lobsterai"
-        | "atomcode"
-    ) {
-        format!("登录 {provider_label} 账号")
-    } else {
-        format!("登录 {provider_label} {edition_label}账号")
-    };
-    // 第三方入口恢复只对**国际版 WorkBuddy** 有意义，在这里就把条件算完整，
-    // 传给 run_embedded 的就是「这次登录要不要恢复入口」的最终答案：
-    //   ① 只有 workbuddy 的登录链有这个概念（小浣熊 / CatPaw / Qoder 另有分流）；
-    //   ② 只有国际版登录页被上游隐藏了入口 —— 国内版登录页是微信 / 手机号 /
-    //      邮箱 / SSO，既没有 Google / GitHub 按钮，也没有那段隐藏样式（实测），
-    //      对它放行 google.com 之类的域名属于没有必要的放宽。
-    // 判据取**地区**而不是某个 id：拆家后国际版是 `workbuddy-intl`，
-    // 写单 id 会让它的登录页不再恢复第三方入口（症状是 Google / GitHub 按钮
-    // 点了白屏 —— 与国内版没有那两个按钮是两回事）。
-    let intl_workbuddy = {
-        use agent2api_server::server::core::providers::workbuddy::Region;
-        Region::from_provider_id(provider).is_some_and(|region| region != Region::Cn)
-    };
-    let social_restore = social_restore && intl_workbuddy;
-    let result = if use_external {
-        open_external(app, &auth_url, edition_label, &login_state).await
-    } else {
-        run_embedded(app, provider, &auth_url, &title, &login_state, social_restore, None, false).await
-    };
-
-    if result.as_ref().map(|value| value.get("ok").and_then(serde_json::Value::as_bool)) != Ok(Some(true)) {
-        let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": login_state }))).await;
-    }
-    clear_active_login(app, &login_state);
-    result
+    Err("请从添加账号页面选择当前提供商声明的登录方式；旧版默认登录入口已停止支持。".into())
 }
 
 /// 小浣熊网页登录：内嵌窗口 + 回调由窗口自己捕获提交（见模块头）。
 ///
 /// 只给内嵌窗口一种方式，理由见模块头（系统浏览器模式下自定义协议深链
 /// 需要系统注册 `office-raccoon://`，那是官方客户端装的，装了才有）。
-async fn start_raccoon(app: &AppHandle) -> Result<serde_json::Value, String> {
-    let started = gateway::call(
-        "POST",
-        "/api/session/login/start",
-        Some(&json!({ "provider": "raccoon" })),
-    )
-    .await?;
+async fn start_raccoon(app: &AppHandle, proxy: Option<Value>) -> Result<serde_json::Value, String> {
+    let started = start_provider_login("raccoon", proxy).await?;
     let login_state = started
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -1658,6 +1997,7 @@ async fn start_raccoon(app: &AppHandle) -> Result<serde_json::Value, String> {
             edition: String::new(),
             mode: "embedded".into(),
             provider: "raccoon".to_string(),
+            connection: None,
         });
     }
     emit_login_state(
@@ -1673,7 +2013,7 @@ async fn start_raccoon(app: &AppHandle) -> Result<serde_json::Value, String> {
     // social_restore 传 false：第三方入口恢复只针对 WorkBuddy 的登录页
     // （`run_embedded` 里也只对 provider == "workbuddy" 注入脚本），小浣熊
     // 没有这个开关概念，直传 false 表明「不参与这项能力」。
-    let result = run_embedded(app, "raccoon", &auth_url, "登录小浣熊账号", &login_state, false, None, false).await;
+    let result = run_embedded(app, &LoginTarget::Local, "raccoon", &auth_url, "登录小浣熊账号", &login_state, false, None, false).await;
     if result.as_ref().map(|value| value.get("ok").and_then(serde_json::Value::as_bool)) != Ok(Some(true)) {
         let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": login_state }))).await;
     }
@@ -1692,7 +2032,7 @@ async fn start_raccoon(app: &AppHandle) -> Result<serde_json::Value, String> {
 ///
 /// 前端已不提供网页登录入口（短信流程的隐藏窗口覆盖了同一页面），此函数
 /// 作为防御性保留（`start` 命令仍可能被老版本调用）。
-async fn start_kuku(app: &AppHandle, mode: &str) -> Result<serde_json::Value, String> {
+async fn start_kuku(app: &AppHandle, mode: &str, proxy: Option<Value>) -> Result<serde_json::Value, String> {
     // 登录态由壳侧读登录窗口的 Cookie 存储交回（见 `submit_kuku_login`）——
     // 系统浏览器里壳读不到，登录完成网关等不到 Cookie。因此 external 模式
     // 直接拒绝，不静默退回内嵌（用户点了 external 却弹出内嵌窗口，是
@@ -1704,12 +2044,7 @@ async fn start_kuku(app: &AppHandle, mode: &str) -> Result<serde_json::Value, St
                 .to_string(),
         );
     }
-    let started = gateway::call(
-        "POST",
-        "/api/session/login/start",
-        Some(&json!({ "provider": "kuku" })),
-    )
-    .await?;
+    let started = start_provider_login("kuku", proxy).await?;
     let login_state = started
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -1729,6 +2064,7 @@ async fn start_kuku(app: &AppHandle, mode: &str) -> Result<serde_json::Value, St
             edition: String::new(),
             mode: mode.into(),
             provider: "kuku".to_string(),
+            connection: None,
         });
     }
     emit_login_state(
@@ -1741,7 +2077,7 @@ async fn start_kuku(app: &AppHandle, mode: &str) -> Result<serde_json::Value, St
         },
     );
 
-    let result = run_embedded(app, "kuku", &auth_url, "登录 KukuAI 账号", &login_state, false, None, false).await;
+    let result = run_embedded(app, &LoginTarget::Local, "kuku", &auth_url, "登录 KukuAI 账号", &login_state, false, None, false).await;
     if result.as_ref().map(|value| value.get("ok").and_then(serde_json::Value::as_bool)) != Ok(Some(true)) {
         let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": login_state }))).await;
     }
@@ -1762,7 +2098,7 @@ async fn start_kuku(app: &AppHandle, mode: &str) -> Result<serde_json::Value, St
 /// `orcaterm://oauth_callback`，必须由**我们自己的窗口**拦下，因此只支持
 /// 内嵌窗口：系统浏览器里那一跳会被交给系统处理（装了官方 OrcaTerm 客户端
 /// 时被它接走，没装则是一个错误页），网关永远等不到 `session_id`。
-async fn start_orcaterm(app: &AppHandle, mode: &str) -> Result<serde_json::Value, String> {
+async fn start_orcaterm(app: &AppHandle, mode: &str, proxy: Option<Value>) -> Result<serde_json::Value, String> {
     if mode == "external" {
         return Err(
             "OrcaTerm 的回调是自定义协议（orcaterm://oauth_callback），只能由内嵌窗口接住；\
@@ -1770,12 +2106,7 @@ async fn start_orcaterm(app: &AppHandle, mode: &str) -> Result<serde_json::Value
                 .to_string(),
         );
     }
-    let started = gateway::call(
-        "POST",
-        "/api/session/login/start",
-        Some(&json!({ "provider": "orcaterm" })),
-    )
-    .await?;
+    let started = start_provider_login("orcaterm", proxy).await?;
     let login_state = started
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -1795,6 +2126,7 @@ async fn start_orcaterm(app: &AppHandle, mode: &str) -> Result<serde_json::Value
             edition: String::new(),
             mode: mode.into(),
             provider: "orcaterm".to_string(),
+            connection: None,
         });
     }
     emit_login_state(
@@ -1809,6 +2141,7 @@ async fn start_orcaterm(app: &AppHandle, mode: &str) -> Result<serde_json::Value
 
     let result = run_embedded(
         app,
+        &LoginTarget::Local,
         "orcaterm",
         &auth_url,
         "登录 OrcaTerm 账号",
@@ -1838,13 +2171,9 @@ async fn start_orcaterm(app: &AppHandle, mode: &str) -> Result<serde_json::Value
 async fn start_catpaw(
     app: &AppHandle,
     mode: &str,
+    proxy: Option<Value>,
 ) -> Result<serde_json::Value, String> {
-    let started = gateway::call(
-        "POST",
-        "/api/session/login/start",
-        Some(&json!({ "provider": "catpaw" })),
-    )
-    .await?;
+    let started = start_provider_login("catpaw", proxy).await?;
     let login_state = started
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -1866,6 +2195,7 @@ async fn start_catpaw(
             edition: String::new(),
             mode: mode_id.into(),
             provider: "catpaw".to_string(),
+            connection: None,
         });
     }
     emit_login_state(
@@ -1881,10 +2211,10 @@ async fn start_catpaw(
     let result = if use_external {
         // "CatPaw 官方登录页" 是给超时文案用的：这家没有「国际版 / 国内版」这一级，
         // 传空串会得到「已完成登录，但等待超时」这种缺主语的句子。
-        open_external(app, &auth_url, "CatPaw 官方登录页", &login_state).await
+        open_external(app, &LoginTarget::Local, &auth_url, "CatPaw 官方登录页", &login_state).await
     } else {
         // social_restore 传 false：与小浣熊同理，这项能力只属于 WorkBuddy 的登录页。
-        run_embedded(app, "catpaw", &auth_url, "登录 CatPaw 账号", &login_state, false, None, false).await
+        run_embedded(app, &LoginTarget::Local, "catpaw", &auth_url, "登录 CatPaw 账号", &login_state, false, None, false).await
     };
     if result.as_ref().map(|value| value.get("ok").and_then(serde_json::Value::as_bool)) != Ok(Some(true)) {
         let _ = gateway::call("POST", "/api/session/login/cancel", Some(&json!({ "state": login_state }))).await;
@@ -1899,6 +2229,11 @@ fn clear_active_login(app: &AppHandle, expected_state: &str) {
     if let Ok(mut guard) = state.login.lock() {
         if guard.as_ref().is_some_and(|active| active.state == expected_state) {
             *guard = None;
+            if let Ok(mut cancel_guard) = state.login_cancel.lock() {
+                if cancel_guard.as_ref().is_some_and(|item| item.state == expected_state) {
+                    *cancel_guard = None;
+                }
+            }
             emit_login_state(app, LoginState { active: false, mode: None, edition: None, provider: None });
         }
     };
@@ -1906,6 +2241,10 @@ fn clear_active_login(app: &AppHandle, expected_state: &str) {
 
 fn login_is_current(app: &AppHandle, expected_state: &str) -> bool {
     current_login(app).is_some_and(|active| active.state == expected_state)
+}
+
+pub(super) fn login_is_current_for(app: &AppHandle, expected_state: &str, target: &LoginTarget) -> bool {
+    current_login(app).is_some_and(|active| active.state == expected_state && target.matches_active(&active))
 }
 
 fn login_window_label(login_state: &str) -> String {
@@ -1917,6 +2256,7 @@ fn login_window_label(login_state: &str) -> String {
 /// 用户关掉浏览器不影响等待（登录可能已完成）。
 async fn open_external(
     app: &AppHandle,
+    target: &LoginTarget,
     auth_url: &str,
     edition_label: &str,
     login_state: &str,
@@ -1928,15 +2268,15 @@ async fn open_external(
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(POLL_INTERVAL).await;
         // 已被取消（关弹窗/点取消）：停止轮询，不当作错误
-        if !login_is_current(app, login_state) {
+        if !login_is_current_for(app, login_state, target) {
             return Ok(json!({ "ok": false, "canceled": true }));
         }
-        match poll_once(login_state).await {
+        match poll_once(target, login_state).await {
             PollOutcome::Pending(_) => continue,
             PollOutcome::Done(payload) => {
                 return Ok(json!({ "ok": true, "external": true, "payload": payload }))
             }
-            PollOutcome::Failed(error) => {
+            PollOutcome::Failed(error, _) => {
                 // 任务已落定失败（后端写进任务的终态错误）：立刻透出真实原因，
                 // 不再把它盖成「等待超时」——小浣熊那条链上的「授权码已失效 /
                 // state 校验失败」都是这一类。
@@ -1963,11 +2303,12 @@ pub(crate) async fn run_cookie_login(
     title: &str,
     flow: &str,
 ) -> Result<serde_json::Value, String> {
-    run_cookie_login_with_proxy(app, provider, auth_url, title, flow, None).await
+    run_cookie_login_with_proxy(app, &LoginTarget::Local, provider, auth_url, title, flow, None).await
 }
 
 pub(crate) async fn run_cookie_login_with_proxy(
     app: &AppHandle,
+    target: &LoginTarget,
     provider: &'static str,
     auth_url: &str,
     title: &str,
@@ -1980,10 +2321,16 @@ pub(crate) async fn run_cookie_login_with_proxy(
         if guard.is_some() {
             return Err("已有登录流程在进行，请先完成当前登录或等待超时".into());
         }
-        *guard = Some(ActiveLogin { state: flow.into(), edition: String::new(), mode: "embedded".into(), provider: provider.into() });
+        *guard = Some(ActiveLogin {
+            state: flow.into(),
+            edition: String::new(),
+            mode: "embedded".into(),
+            provider: provider.into(),
+            connection: target.connection().map(str::to_string),
+        });
     }
     emit_login_state(app, LoginState { active: true, mode: Some("embedded".into()), edition: None, provider: Some(provider.into()) });
-    let result = run_embedded_with_proxy(app, provider, auth_url, title, flow, false, None, false, proxy).await;
+    let result = run_embedded_with_proxy(app, target, provider, auth_url, title, flow, false, None, false, proxy).await;
     clear_active_login(app, flow);
     result
 }
@@ -2008,6 +2355,7 @@ pub(crate) async fn run_cookie_login_with_proxy(
 /// 的情况才由调用方把窗口亮出来，见 `start_kuku_sms` 的监视任务）。
 async fn run_embedded(
     app: &AppHandle,
+    target: &LoginTarget,
     provider: &'static str,
     auth_url: &str,
     title: &str,
@@ -2016,11 +2364,12 @@ async fn run_embedded(
     kuku_phone: Option<&str>,
     start_hidden: bool,
 ) -> Result<serde_json::Value, String> {
-    run_embedded_with_proxy(app, provider, auth_url, title, login_state, social_restore, kuku_phone, start_hidden, None).await
+    run_embedded_with_proxy(app, target, provider, auth_url, title, login_state, social_restore, kuku_phone, start_hidden, None).await
 }
 
 async fn run_embedded_with_proxy(
     app: &AppHandle,
+    target: &LoginTarget,
     provider: &'static str,
     auth_url: &str,
     title: &str,
@@ -2032,15 +2381,13 @@ async fn run_embedded_with_proxy(
 ) -> Result<serde_json::Value, String> {
     let window_label = login_window_label(login_state);
     // ── 每次登录一个独立环境（修复：第二次添加账号会看到上一个账号的登录态）──
-    // 每次登录用**全新**的临时数据目录：WebView2 的 Cookie / localStorage / 缓存
-    // 都按数据目录存放，共用默认目录就等于共用登录态 —— 添加第二个账号时官方
-    // 登录页会把上一个账号直接放行过去，用户根本没有机会换成另一个账号。
-    // 目录在窗口关闭后删除（见 login_profile.rs）。
+    // Windows / Linux 用全新临时数据目录，macOS 用 `WKWebsiteDataStore::nonPersistentDataStore`
+    // （`LoginProfile::apply` 按平台收口，详见 login_profile.rs）。
     //
-    // **刻意不开隐私模式**（`incognito(true)`）：那个开关会让 Google / GitHub 之类
-    // 的身份提供方判为「不支持登录的浏览器」而拒绝登录（多次看到点登录没反应），
-    // 而独立数据目录已经提供了本功能真正需要的隔离 —— 每个账号一份干净的
-    // Cookie 存储，与前一个账号互不影响。
+    // Windows 刻意不开 `incognito(true)`：WebView2 的 InPrivate 模式会让 Google / GitHub
+    // 之类身份提供方判为「不支持登录的浏览器」而拒绝登录，而独立数据目录已提供完整隔离；
+    // macOS 的 WKWebView 会忽略 `data_directory`，必须通过 `incognito(true)` 避免落入
+    // 全局共享的持久化 `defaultDataStore()`。
     let profile = LoginProfile::new()?;
     let url = url::Url::parse(auth_url).map_err(|error| format!("登录链接无效: {error}"))?;
 
@@ -2083,11 +2430,14 @@ async fn run_embedded_with_proxy(
     // 就会提交两次，第二次拿到的必然是「授权码已失效」。
     let seen_for_nav = callback_seen.clone();
     let state_for_nav = login_state_owned.clone();
+    let target_for_nav = target.clone();
     let seen_for_window = callback_seen.clone();
     let state_for_window = login_state_owned.clone();
+    let target_for_window = target.clone();
+    let is_remote = target.is_remote();
 
-    let window = WebviewWindowBuilder::new(app, &window_label, WebviewUrl::External(url))
-        .data_directory(profile.path().to_path_buf())
+    let window = profile
+        .apply(WebviewWindowBuilder::new(app, &window_label, WebviewUrl::External(url)))
         // 免去密码/地址的自动填充建议：这个窗口只用来过一次登录，填充弹层会
         // 盖住授权码。老运行时上没有 Settings4 接口，wry 会跳过它。
         .general_autofill_enabled(false)
@@ -2119,6 +2469,8 @@ async fn run_embedded_with_proxy(
             Some(phone) => window.initialization_script(kuku_sms_script(phone)),
             None => window,
         }
+    } else if provider == "doubaowork" {
+        window.initialization_script(crate::doubaowork_login::capture_script())
     } else if social_restore {
         window.initialization_script_for_all_frames(social_restore_script())
     } else {
@@ -2140,15 +2492,20 @@ async fn run_embedded_with_proxy(
         // 永远收不到授权码（那条链的回调不经过网关）。因此这里只做普通导航
         // 白名单判定 —— 四个登记端口对 autoclaw 不设限（见 `allowed_hosts`）。
         .on_navigation(move |url| {
-            if is_login_callback(url, provider) {
+            let remote_autoclaw_callback = is_remote
+                && provider == "autoclaw-intl"
+                && url.scheme() == "http"
+                && url.host_str().is_some_and(is_loopback_host);
+            if is_login_callback(url, provider) || remote_autoclaw_callback {
                 // 返回 false 即阻止这次导航（否则 WebView2 会把它交给系统：
                 // 本机没注册 office-raccoon:// 时是一个错误页）。
                 // 回调处理是网络动作，而本回调是同步的，因此 spawn 出去做。
                 if !seen_for_nav.swap(true, Ordering::SeqCst) {
                     let login_state = state_for_nav.clone();
                     let callback_url = url.as_str().to_string();
+                    let target = target_for_nav.clone();
                     tauri::async_runtime::spawn(async move {
-                        submit_callback(&login_state, &callback_url).await;
+                        submit_callback(&target, &login_state, &callback_url).await;
                     });
                 }
                 return false;
@@ -2193,11 +2550,16 @@ async fn run_embedded_with_proxy(
             if provider == "kuku" {
                 return tauri::webview::NewWindowResponse::Allow;
             }
-            if is_login_callback(&url, provider) && !seen_for_window.swap(true, Ordering::SeqCst) {
+            let remote_autoclaw_callback = is_remote
+                && provider == "autoclaw-intl"
+                && url.scheme() == "http"
+                && url.host_str().is_some_and(is_loopback_host);
+            if (is_login_callback(&url, provider) || remote_autoclaw_callback) && !seen_for_window.swap(true, Ordering::SeqCst) {
                 let login_state = state_for_window.clone();
                 let callback_url = url.as_str().to_string();
+                let target = target_for_window.clone();
                 tauri::async_runtime::spawn(async move {
-                    submit_callback(&login_state, &callback_url).await;
+                    submit_callback(&target, &login_state, &callback_url).await;
                 });
             }
             tauri::webview::NewWindowResponse::Deny
@@ -2208,13 +2570,15 @@ async fn run_embedded_with_proxy(
     // 关窗即视为放弃登录：通知后端中止轮询，并让等待循环退出
     let handle = app.clone();
     let state_for_close = login_state.to_string();
+    let target_for_close = target.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { .. } = event {
-            if login_is_current(&handle, &state_for_close) {
+            if login_is_current_for(&handle, &state_for_close, &target_for_close) {
                 clear_active_login(&handle, &state_for_close);
                 let payload = json!({ "state": state_for_close });
+                let target = target_for_close.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = gateway::call("POST", "/api/session/login/cancel", Some(&payload)).await;
+                    let _ = target.call("POST", "/api/session/login/cancel", Some(&payload)).await;
                 });
             }
         }
@@ -2228,7 +2592,7 @@ async fn run_embedded_with_proxy(
         tokio::time::sleep(POLL_INTERVAL).await;
 
         // 窗口被关掉（或已取消）：结束等待
-        if app.get_webview_window(&window_label).is_none() || !login_is_current(app, login_state) {
+        if app.get_webview_window(&window_label).is_none() || !login_is_current_for(app, login_state, target) {
             break Ok(json!({ "ok": false, "canceled": true }));
         }
         // KukuAI（主站登录方案，见 `providers/kuku/login.rs` 的模块头）：
@@ -2319,9 +2683,9 @@ async fn run_embedded_with_proxy(
         // SPA 内扫码登录时根本不会被写出（见模块头的实测对照）。
         if provider == "deepseek-web" && !deepseek_submitted {
             match crate::deepseek_login::credentials(&window, &mut deepseek_capture).await {
-                Ok(Some(credentials)) if login_is_current(app, login_state) => {
+                Ok(Some(credentials)) if login_is_current_for(app, login_state, target) => {
                     deepseek_submitted = true;
-                    submit_callback(login_state, &credentials).await;
+                    submit_callback(target, login_state, &credentials).await;
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -2331,9 +2695,9 @@ async fn run_embedded_with_proxy(
         }
         if let Some(region) = monkeycode_region.filter(|_| !monkeycode_submitted) {
             match crate::monkeycode_login::credentials(&window, region).await {
-                Ok(Some(credentials)) if login_is_current(app, login_state) => {
+                Ok(Some(credentials)) if login_is_current_for(app, login_state, target) => {
                     monkeycode_submitted = true;
-                    submit_callback(login_state, &credentials).await;
+                    submit_callback(target, login_state, &credentials).await;
                 }
                 Ok(_) => {}
                 Err(error) => eprintln!("[login] {error}"),
@@ -2341,15 +2705,15 @@ async fn run_embedded_with_proxy(
         }
         if provider == "doubaowork" && !doubaowork_submitted {
             match crate::doubaowork_login::cookie(&window).await {
-                Ok(Some(cookie)) => {
+                Ok(Some(cookie)) if login_is_current_for(app, login_state, target) => {
                     doubaowork_submitted = true;
-                    submit_callback(login_state, &cookie).await;
+                    submit_callback(target, login_state, &cookie).await;
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(error) => eprintln!("[login] 豆包工作 Cookie 读取失败：{error}"),
             }
         }
-        match poll_once(login_state).await {
+        match poll_once(target, login_state).await {
             PollOutcome::Pending(_) => continue,
             // 任务载荷（`{account, warning…}`）随成功结果透传：前端据此
             // 在「账号已添加」之后补一条警告（例如 KukuAI 的凭证未通过
@@ -2358,7 +2722,7 @@ async fn run_embedded_with_proxy(
             // 任务已落定失败（state 校验失败 / 授权码已失效 / 换取凭证失败）：
             // 立刻透出真实文案。继续轮询只会把它盖成 5 分钟后的「等待超时」，
             // 用户看不到任何可行动的原因。
-            PollOutcome::Failed(error) => break Err(error),
+            PollOutcome::Failed(error, _) => break Err(error),
             PollOutcome::Unreachable(error) => {
                 // 任务已被后端清理（用户取消 / 过期）→ 与关窗同一种结局
                 if task_gone(&error) {
@@ -2382,9 +2746,9 @@ async fn run_embedded_with_proxy(
 /// 前端与等待循环都从那里读（同一个出口，不必在这里造第二份文案）。
 /// 等待循环每 2 秒看一次 `/wait`，回调整体是一次本地 HTTP 调用（毫秒级），
 /// 因此不需要额外唤醒机制。
-async fn submit_callback(login_state: &str, callback_url: &str) {
+async fn submit_callback(target: &LoginTarget, login_state: &str, callback_url: &str) {
     let payload = json!({ "state": login_state, "callbackUrl": callback_url });
-    match gateway::call("POST", "/api/session/login/callback", Some(&payload)).await {
+    match target.call("POST", "/api/session/login/callback", Some(&payload)).await {
         Ok(_) => eprintln!("[login] 已捕获登录回调并提交给网关"),
         Err(_) => eprintln!("[login] 提交登录回调失败，请查看登录进度提示"),
     }
@@ -2397,7 +2761,7 @@ async fn submit_callback(login_state: &str, callback_url: &str) {
 /// 命令里直接调会与消息循环互相等待而**死锁**（tauri 文档的 Known issues，
 /// 现象正是「窗口停住、永不收尾」）。这里挪到 `spawn_blocking` 独立线程，
 /// 再包一层 3 秒超时兜底 —— 读不到就当失败，绝不卡死调用方。
-async fn read_window_cookies(
+pub(crate) async fn read_window_cookies(
     window: &tauri::WebviewWindow,
 ) -> Result<Vec<tauri::webview::Cookie<'static>>, String> {
     let window_owned = window.clone();
@@ -2426,52 +2790,47 @@ async fn read_window_cookies(
     }
 }
 
-/// 把窗口里的百度域 Cookie 拼成 Cookie 头，返回 `(头串, 是否含 BDUSS)`。
-///
-/// 交回**全部百度域 Cookie**（不只 BDUSS/STOKEN）：上游 userreport 校验的是
-/// 完整浏览器会话，缺 BAIDUID / BAIDUID_BFESS 会被判「未登录」
-/// （2026-10-07 浏览器对照实测）。统计类（Hm_* / HMACCOUNT）跳过 —— 对认证
-/// 无用，只会把 Cookie 头撑长。
-fn kuku_cookie_header(cookies: &[tauri::webview::Cookie<'static>]) -> (String, bool) {
-    let mut parts: Vec<String> = Vec::new();
-    let mut has_bduss = false;
-    let mut seen: Vec<String> = Vec::new();
-    for cookie in cookies {
-        let name = cookie.name().to_string();
-        let domain = cookie.domain().unwrap_or("").to_string();
-        if !domain.ends_with("baidu.com") {
-            continue;
-        }
-        if name == "gfprotpl"
-            || name.starts_with("Hm_")
-            || name == "HMACCOUNT"
-            || seen.iter().any(|existing| existing == &name)
-        {
-            continue;
-        }
-        if name == "BDUSS" {
-            has_bduss = true;
-        }
-        seen.push(name.clone());
-        parts.push(format!("{name}={}", cookie.value()));
-    }
-    (parts.join("; "), has_bduss)
+/// 库库登录窗口只访问固定官方主站和百度通行证，不由插件 JSON 扩大捕获来源。
+fn kuku_login_url(url: &url::Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && matches!(url.host_str(), Some("kuku.baidu.com" | "passport.baidu.com" | "wappass.baidu.com" | "baidu.com"))
 }
 
-/// 诊断日志：列出 cookie 里所有 BDUSS 候选（domain / path / 长度 / 值前缀）。
-///
-/// 用于确认「是否有多条 BDUSS（不同域或路径）」「交回时带的是哪一条」——
-/// userreport 判「未登录」时，第一步就要排除「带错了候选」。
+/// 仅投影本次官方窗口中协议需要的百度 Cookie，含 HttpOnly；不同值的同名项不拼号。
+fn kuku_cookie_header(cookies: &[tauri::webview::Cookie<'static>]) -> (String, bool) {
+    const ALLOWED: &[&str] = &["BDUSS", "BDUSS_BFESS", "STOKEN", "PTOKEN", "PTOKEN_BFESS",
+        "BAIDUID", "BAIDUID_BFESS", "PANPSC", "BIDUPSID", "PSTM", "PASS_STOKEN"];
+    if cookies.len() > 2048 { return (String::new(), false); }
+    let mut values: Vec<(&str, &str)> = Vec::new();
+    for cookie in cookies {
+        let domain = cookie.domain().unwrap_or("").trim_start_matches('.').to_ascii_lowercase();
+        if domain != "baidu.com" && !domain.ends_with(".baidu.com") { continue; }
+        let Some(name) = ALLOWED.iter().copied().find(|name| cookie.name().eq_ignore_ascii_case(name)) else { continue; };
+        if cookie.path().is_some_and(|path| path != "/") { continue; }
+        let value = cookie.value();
+        if value.is_empty() || cookie.expires_datetime()
+            .is_some_and(|expires| expires.unix_timestamp() <= chrono::Utc::now().timestamp()) { continue; }
+        if value.len() > 8192 || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte) && byte != b';') {
+            return (String::new(), false);
+        }
+        if let Some((_, previous)) = values.iter().find(|(existing, _)| *existing == name) {
+            if *previous != value { return (String::new(), false); }
+        } else { values.push((name, value)); }
+    }
+    values.sort_unstable_by_key(|(name, _)| *name);
+    let has_bduss = values.iter().any(|(name, value)| matches!(*name, "BDUSS" | "BDUSS_BFESS") && value.len() >= 8);
+    let header = values.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ");
+    if header.len() > 64 * 1024 { (String::new(), false) } else { (header, has_bduss) }
+}
+
+/// 诊断只记候选域、路径和长度，不输出 Cookie 或 BDUSS 的任何片段。
 fn kuku_log_bduss_candidates(cookies: &[tauri::webview::Cookie<'static>]) {
     for cookie in cookies {
-        if cookie.name() == "BDUSS" {
-            let value = cookie.value();
-            let prefix: String = value.chars().take(20).collect();
+        if cookie.name().eq_ignore_ascii_case("BDUSS") {
             eprintln!(
-                "[login] KukuAI BDUSS 候选：domain={:?} path={:?} 长度={} 前缀={prefix}…",
-                cookie.domain().unwrap_or(""),
-                cookie.path().unwrap_or(""),
-                value.len()
+                "[login] KukuAI BDUSS 候选：domain={:?} path={:?} 长度={}",
+                cookie.domain().unwrap_or(""), cookie.path().unwrap_or(""), cookie.value().len()
             );
         }
     }
@@ -2569,4 +2928,269 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("打开系统浏览器失败: {error}"))
+}
+
+#[cfg(test)]
+mod trae_repro_tests {
+    use super::*;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let to = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn trae_managed_login_repro() {
+        let home_dir = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .expect("USERPROFILE missing");
+        let src_plugins = home_dir.join(".agent2api").join("plugins");
+        let src_trae = src_plugins.join("agent2api-wasm-trae").join("0.1.4-beta.1");
+        assert!(src_trae.is_dir(), "missing installed trae plugin at {}", src_trae.display());
+
+        let tmp_home = std::env::temp_dir().join(format!("a2a-trae-repro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_home);
+        let _guard = TempDirGuard(tmp_home.clone());
+
+        copy_dir_all(
+            &src_trae,
+            &tmp_home.join("plugins").join("agent2api-wasm-trae").join("0.1.4-beta.1"),
+        );
+        let raw_plugins: Value = serde_json::from_str(
+            &std::fs::read_to_string(src_plugins.join("plugins.json")).unwrap(),
+        )
+        .unwrap();
+        let packs: Vec<Value> = raw_plugins["packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|pack| pack["id"].as_str() == Some("agent2api-wasm-trae"))
+            .cloned()
+            .collect();
+        assert_eq!(packs.len(), 1, "expected 1 trae pack in plugins.json");
+        std::fs::write(
+            tmp_home.join("plugins").join("plugins.json"),
+            serde_json::to_string_pretty(&json!({ "packs": packs })).unwrap(),
+        )
+        .unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_ne!(port, 3065);
+
+        std::env::set_var("AGENT2API_PROXY_HOME", &tmp_home);
+        std::env::set_var("AGENT2API_PROXY_PORT", port.to_string());
+        std::env::set_var("AGENT2API_HOST", "127.0.0.1");
+
+        let mut state = crate::server::ServerState::bootstrap(
+            port,
+            std::net::IpAddr::from([127, 0, 0, 1]),
+        )
+        .expect("bootstrap");
+        crate::server::access::attach_db(state.db().cloned());
+        state.local_panel = true;
+        let server_handle = crate::server::start_managed(&state).expect("start_managed");
+        let session = crate::server::access::local_session::issue().expect("issue local session");
+        let token = session.access_token;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let mut methods_ready = false;
+        for i in 0..60 {
+            let res = client
+                .get(format!("{base}/api/session/login/methods?provider=trae&locale=zh-CN"))
+                .header("x-panel-token", &token)
+                .send()
+                .await;
+            if let Ok(resp) = res {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if i == 0 || status.is_success() {
+                    println!("METHODS[{i}] status={status} body={text}");
+                }
+                if status.is_success() {
+                    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    if v["methods"].as_array().is_some_and(|a| !a.is_empty()) {
+                        methods_ready = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(methods_ready, "trae login methods did not become ready in time");
+
+        let start_resp = client
+            .post(format!("{base}/api/session/login/start"))
+            .header("x-panel-token", &token)
+            .json(&json!({
+                "provider": "trae",
+                "methodIndex": 0,
+                "inputs": { "variant": "solo" },
+                "mode": "embedded",
+                "locale": "zh-CN",
+                "proxy": null
+            }))
+            .send()
+            .await
+            .expect("start request");
+        let start_status = start_resp.status();
+        let start_text = start_resp.text().await.unwrap_or_default();
+        println!("START status={start_status} body={start_text}");
+
+        if let Ok(start_json) = serde_json::from_str::<Value>(&start_text) {
+            if let Some(flow) = start_json["state"].as_str().or_else(|| start_json["flow"].as_str()) {
+                let mut auth_url: Option<String> = None;
+                let mut last_inter = String::new();
+                let mut last_wait = String::new();
+                for i in 0..40 {
+                    let ir = client
+                        .get(format!("{base}/api/session/login/interaction?state={flow}"))
+                        .header("x-panel-token", &token)
+                        .send()
+                        .await
+                        .unwrap();
+                    let is = ir.status();
+                    let it = ir.text().await.unwrap_or_default();
+                    if it != last_inter {
+                        println!("INTER[{i}] status={is} body={it}");
+                        last_inter = it.clone();
+                    }
+                    let wr = client
+                        .get(format!("{base}/api/session/login/wait?state={flow}"))
+                        .header("x-panel-token", &token)
+                        .send()
+                        .await
+                        .unwrap();
+                    let ws = wr.status();
+                    let wt = wr.text().await.unwrap_or_default();
+                    if wt != last_wait {
+                        println!("WAIT[{i}] status={ws} body={wt}");
+                        last_wait = wt.clone();
+                    }
+                    if let Ok(iv) = serde_json::from_str::<Value>(&it) {
+                        if let Some(u) = iv["interaction"]["url"].as_str().filter(|s| !s.is_empty()) {
+                            auth_url = Some(u.to_string());
+                            break;
+                        }
+                        if iv["interaction"].is_null() && i > 5 {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+
+                if let Some(u) = auth_url {
+                    println!("AUTH_URL={u}");
+                    if let Ok(parsed) = url::Url::parse(&u) {
+                        let cb = parsed.query_pairs().find(|(k, _)| k == "auth_callback_url").map(|(_, v)| v.into_owned());
+                        println!("CALLBACK_URL={cb:?}");
+                        if let Some(cb_url) = cb {
+                            let mut cb_parsed = url::Url::parse(&cb_url).unwrap();
+                            cb_parsed.query_pairs_mut().append_pair("authCode", "smoke_test_code_123");
+                            let cb_res = client.get(cb_parsed).send().await;
+                            match cb_res {
+                                Ok(r) => println!("CB_RESP status={} body={}", r.status(), r.text().await.unwrap_or_default()),
+                                Err(e) => println!("CB_RESP err={e}"),
+                            }
+                            for j in 0..20 {
+                                let ir = client
+                                    .get(format!("{base}/api/session/login/interaction?state={flow}"))
+                                    .header("x-panel-token", &token)
+                                    .send()
+                                    .await
+                                    .unwrap();
+                                println!("POST_CB INTER[{j}] status={} body={}", ir.status(), ir.text().await.unwrap_or_default());
+                                let wr = client
+                                    .get(format!("{base}/api/session/login/wait?state={flow}"))
+                                    .header("x-panel-token", &token)
+                                    .send()
+                                    .await
+                                    .unwrap();
+                                let ws = wr.status();
+                                let wt = wr.text().await.unwrap_or_default();
+                                println!("POST_CB WAIT[{j}] status={ws} body={wt}");
+                                let wv: Value = serde_json::from_str(&wt).unwrap_or(Value::Null);
+                                if wv["done"].as_bool() == Some(true) || !ws.is_success() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(logs_resp) = client
+            .get(format!("{base}/api/logs?limit=100"))
+            .header("x-panel-token", &token)
+            .send()
+            .await
+        {
+            println!("SERVER_LOGS: {}", logs_resp.text().await.unwrap_or_default());
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        server_handle.request_shutdown_until(deadline);
+        let _ = server_handle.wait_shutdown().await;
+    }
+
+    #[test]
+    fn task_gone_ignores_remote_session_expiry() {
+        assert!(task_gone("登录任务不存在或已过期"));
+        assert!(task_gone("登录已过期，请重新发起"));
+        assert!(!task_gone("远端登录已过期，请重新登录"));
+        assert!(!task_gone("需要登录远端服务器"));
+        assert!(!task_gone("服务器已切换，请重新操作"));
+    }
+
+    #[test]
+    fn dynamic_navigation_detects_local_callbacks_and_loopback_pages() {
+        let auth = url::Url::parse(
+            "https://www.trae.cn/login?auth_callback_url=http%3A%2F%2F127.0.0.1%3A54321%2Fauthorize",
+        )
+        .unwrap();
+        let policy = DynamicNavigation::new("trae", &auth, &json!({ "allowedHosts": ["trae.cn"] })).unwrap();
+        assert!(policy.has_local_callback());
+        assert!(!policy.matches_loopback_page(&auth));
+        let callback = url::Url::parse("http://127.0.0.1:54321/authorize?code=abc").unwrap();
+        assert!(policy.is_callback(&callback));
+
+        let device_auth = url::Url::parse("https://github.com/login/device").unwrap();
+        let device_policy =
+            DynamicNavigation::new("copilot", &device_auth, &json!({ "allowedHosts": ["github.com"] })).unwrap();
+        assert!(!device_policy.has_local_callback());
+
+        let loopback_auth = url::Url::parse("http://127.0.0.1:45678/login").unwrap();
+        let loopback_policy = DynamicNavigation::new(
+            "astudio",
+            &loopback_auth,
+            &json!({ "allowedHosts": ["127.0.0.1:45678"] }),
+        )
+        .unwrap();
+        assert!(loopback_policy.matches_loopback_page(&loopback_auth));
+    }
 }

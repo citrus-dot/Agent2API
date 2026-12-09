@@ -7,13 +7,14 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::backend;
 use crate::gateway;
 use crate::login::{self, LoginState};
+use crate::native_ui::{self, TextKey};
 use crate::settings::{self, AppSettings};
 use crate::state::AppState;
 
@@ -26,20 +27,125 @@ pub struct ApiRequest {
     pub body: Option<Value>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub retry: Option<ApiRetry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiRetry {
+    Never,
 }
 
 /// 统一的管理 API 入口：返回后端 data，出错时返回可读消息。
 #[tauri::command]
-pub async fn api_request(request: ApiRequest) -> Result<Value, String> {
+pub async fn api_request(request: ApiRequest, connection: Option<String>) -> Result<Value, String> {
+    if crate::remote::remote() {
+        if request.path.starts_with("/api/plugins/remote-desktop-launch/") {
+            return crate::remote::desktop_launch_remote(
+                connection.as_deref(),
+                &request.method,
+                &request.path,
+                request.body.as_ref(),
+            )
+            .await;
+        }
+        if request.path.starts_with("/api/plugins/desktop-launch/") {
+            return crate::remote::desktop_launch::handle(
+                connection.as_deref(),
+                &request.method,
+                &request.path,
+                request.body.as_ref(),
+            )
+            .await;
+        }
+        if request.path.starts_with("/api/client-proxies") {
+            return crate::remote::client_proxies::handle(
+                connection.as_deref(),
+                &request.method,
+                &request.path,
+                request.body.as_ref(),
+            )
+            .await;
+        }
+        if request.path.starts_with("/api/client-agents") {
+            return crate::remote::client_agents::handle(
+                connection.as_deref(),
+                &request.method,
+                &request.path,
+                request.body.as_ref(),
+            )
+            .await;
+        }
+        if request.path.starts_with("/api/client-tools") {
+            return crate::remote::client_tools::handle(
+                connection.as_deref(),
+                &request.method,
+                &request.path,
+                request.body.as_ref(),
+            )
+            .await;
+        }
+        if request.path.starts_with("/api/client-collectors")
+            || request.path.starts_with("/api/agents/client-local-direct")
+        {
+            return crate::remote::client_collectors::handle(
+                connection.as_deref(),
+                &request.method,
+                &request.path,
+                request.body.as_ref(),
+            )
+            .await;
+        }
+        if request.method.eq_ignore_ascii_case("GET")
+            && (request.path == "/api/stats/requests/raw"
+                || request.path.starts_with("/api/stats/requests/raw?"))
+        {
+            return crate::remote::client_collectors_sync::preview_remote_raw(
+                connection.as_deref(),
+                &request.path,
+            )
+            .await;
+        }
+        return crate::remote::request(
+            connection.as_deref(), &request.method, &request.path,
+            request.body.as_ref(), request.api_key.as_deref(), false,
+        ).await;
+    }
     match request.api_key.as_deref() {
         Some(key) => gateway::call_with_api_key(&request.method, &request.path, request.body.as_ref(), key).await,
+        None if matches!(request.retry, Some(ApiRetry::Never)) => {
+            gateway::call_without_auth_replay(&request.method, &request.path, request.body.as_ref()).await
+        }
         None => gateway::call(&request.method, &request.path, request.body.as_ref()).await,
     }
 }
 
+#[tauri::command]
+pub async fn sync_branding_title(app: AppHandle, connection: Option<String>) -> Result<(), String> {
+    if crate::remote::remote() { return crate::remote::title(&app, connection.as_deref()); }
+    let branding = gateway::call("GET", "/api/panel/branding", None).await?;
+    let name = branding.get("displayName").and_then(Value::as_str).unwrap_or("Agent2API");
+    let title = if name == "Agent2API" {
+        crate::app_title().to_string()
+    } else if cfg!(debug_assertions) {
+        format!("[Dev] {name}")
+    } else {
+        name.to_string()
+    };
+    if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) {
+        window.set_title(&title).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// 取原始文本（导出日志用）
 #[tauri::command]
-pub async fn api_request_text(method: String, path: String) -> Result<String, String> {
+pub async fn api_request_text(method: String, path: String, connection: Option<String>) -> Result<String, String> {
+    if crate::remote::remote() {
+        return crate::remote::request(connection.as_deref(), &method, &path, None, None, true)
+            .await.map(|v| v.as_str().unwrap_or_default().to_owned());
+    }
     gateway::call_text(&method, &path).await
 }
 
@@ -52,7 +158,8 @@ pub async fn api_request_text(method: String, path: String) -> Result<String, St
 /// 之所以做成可反复查询而不是只发一次事件：事件可能在界面订阅之前就发出去了
 /// （窗口还在加载），那时用户只能看到一个灰着的状态灯，不知道发生了什么。
 #[tauri::command]
-pub async fn backend_status(app: AppHandle) -> Result<Value, String> {
+pub async fn backend_status(app: AppHandle, connection: Option<String>) -> Result<Value, String> {
+    if crate::remote::remote() { return crate::remote::status(connection.as_deref()).await; }
     let port = gateway::proxy_port();
     let phase = crate::startup::phase();
     let ready = phase == "ready" && backend::is_ready(port).await;
@@ -75,41 +182,22 @@ pub async fn backend_status(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn wait_for_backend() -> Result<Value, String> {
+pub async fn wait_for_backend(connection: Option<String>) -> Result<Value, String> {
+    if crate::remote::remote() { return crate::remote::ready_target(connection.as_deref()); }
     crate::startup::wait().await?;
     Ok(json!({ "ready": true, "port": gateway::proxy_port() }))
 }
 
-/// 重启整个应用。
-///
-/// ── 为什么是整进程重启，而不是「进程内重建后端」 ──────────────
-/// 服务端有一批**进程级单例**（模型目录、定时签到调度、更新管理器），它们用
-/// `OnceLock` 装载：第二次 `ServerState::bootstrap` 装不进全局，于是新的
-/// ServerState 会拿着一份与全局不同的句柄 —— 停机时 `stop_global()` 停的是
-/// 旧那份，新起的调度循环没人管。整进程重启让所有单例从头初始化，不存在这种
-/// 分叉；代价是窗口会重新打开（约一秒），换来的是「重启后状态一定是对的」。
-///
-/// ── 顺序上的两个要点 ────────────────────────────────────────
-///   1. **必须先 `begin_exit()`**：否则 `RunEvent::ExitRequested` 会被
-///      「关闭到托盘」那条规则拦下（`api.prevent_exit()`），重启请求落空；
-///   2. **延迟再退**：让本命令的返回值先回到前端，界面才能提示「正在重启」
-///      而不是无声消失。
-pub fn schedule_app_restart(app: &AppHandle) {
-    app.state::<AppState>().begin_exit();
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        // `restart()` 触发 ExitRequested → Exit（插件在此释放单实例互斥体）
-        // → 拉起新进程 → 本进程退出。不返回。
-        handle.restart();
-    });
+/// 请求整进程重启；共享同一次后台清理，失败通过原生提示报告，不重建后端单例。
+pub(crate) fn schedule_app_restart(app: &AppHandle) -> Result<crate::exit::Ticket, String> {
+    crate::exit::request_restart(app)
 }
 
 /// 重启应用（供界面在「结束占用进程」后重试启动，或用户手动触发）。
 #[tauri::command]
 pub async fn restart_app(app: AppHandle) -> Result<Value, String> {
     let port = gateway::proxy_port();
-    schedule_app_restart(&app);
+    schedule_app_restart(&app)?;
     Ok(json!({ "restarting": true, "port": port }))
 }
 
@@ -234,9 +322,8 @@ pub async fn change_port(app: AppHandle, port: u16) -> Result<Value, String> {
     current.proxy_port = port;
     settings::save(&current)?;
 
-    // 重启后新端口生效。不在这里等结果：重启会带走本进程，
-    // 界面靠重连（页面重载）确认新端口是否可用。
-    schedule_app_restart(&app);
+    // 已保存后才申请重启；restarting只表示请求已接收，清理失败由同一原生提示报告。
+    schedule_app_restart(&app).map_err(|error| format!("端口设置已保存，但未能申请重启：{error}"))?;
     Ok(json!({ "changed": true, "port": port, "restarting": true }))
 }
 
@@ -345,18 +432,27 @@ pub async fn panel_session_clear() -> Result<Value, String> {
 pub async fn change_lan_access(app: AppHandle, enabled: bool, panel: bool) -> Result<Value, String> {
     crate::startup::wait().await?;
     if enabled && !crate::server::access::admin_registered() {
-        return Err("尚未注册面板管理员：请先完成注册再开启局域网访问".to_string());
+        return Err("尚未注册面板管理员：请先完成注册再开启网络访问".to_string());
     }
     // 面板托管只在局域网开启时有意义；关闭时一并归位
     let panel = enabled && panel;
 
     let mut created_key = None;
     if enabled && crate::server::config::current().active_api_keys().is_empty() {
-        let entry = crate::server::core::api_keys::add("默认", None, Vec::new(), Vec::new())
+        let entry = crate::server::core::api_keys::add(
+            "默认",
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        )
             .map_err(|message| format!("自动创建网关 Key 失败: {message}"))?;
         crate::server::logging::log(
             "[Config]",
-            &format!("✅ 已自动创建网关 Key「{}」（局域网访问开启流程）", entry.name),
+            &format!("✅ 已自动创建网关 Key「{}」（网络访问开启流程）", entry.name),
         );
         created_key = Some(entry.public_json());
     }
@@ -366,7 +462,7 @@ pub async fn change_lan_access(app: AppHandle, enabled: bool, panel: bool) -> Re
     current.lan_panel = panel;
     settings::save(&current)?;
 
-    schedule_app_restart(&app);
+    schedule_app_restart(&app).map_err(|error| format!("网络设置已保存，但未能申请重启：{error}"))?;
     Ok(json!({
         "changed": true,
         "enabled": enabled,
@@ -378,7 +474,10 @@ pub async fn change_lan_access(app: AppHandle, enabled: bool, panel: bool) -> Re
 
 /// 界面直连网关时的管理凭证；模型调用必须另外选择并携带模型 Key。
 #[tauri::command]
-pub async fn direct_credentials() -> Result<Value, String> {
+pub async fn direct_credentials(connection: Option<String>, base: Option<String>, refresh: Option<bool>) -> Result<Value, String> {
+    if crate::remote::remote() {
+        return crate::remote::direct(connection.as_deref(), base.as_deref(), refresh.unwrap_or(false)).await;
+    }
     crate::startup::wait().await?;
     Ok(Value::Object(crate::panel_session::credential_headers()?))
 }
@@ -404,23 +503,8 @@ pub fn local_ip() -> Result<Option<String>, String> {
         .filter(|ip| ip != "0.0.0.0" && ip != "127.0.0.1"))
 }
 
-/// 发起登录；阻塞到完成/失败/取消/超时。
-///
-/// `provider` 是 Option：老版本界面不会传它，缺省（None）按 workbuddy 处理 ——
-/// 那条链的行为必须逐字保持。`Option<String>` 在 Tauri 命令里就是「可以不传」，
-/// 比给一个空串默认值更贴实地表达「老客户端没有这个概念」。
-///
-/// `social_restore` 同样缺省为 false（不恢复 Google / GitHub 入口），
-/// 老界面不传它时得到的是与新界面默认不勾选一致的行为：登录窗口只按官方
-/// 登录页的形态走，不放宽域名白名单。
-///
-/// ── AutoClaw 国际版为什么不走这条命令 ────────────────────────
-/// 它的授权地址要先过一次**浏览器端**风控验证码（阿里云 SDK），而那个环境是
-/// 主窗口 —— 于是「拿地址」这一步在渲染层完成，壳只负责开窗口。因此它走
-/// [`start_autoclaw_oauth_login`]（入参是已经拿到的 state + authUrl），
-/// 不走这里。
-/// `options` 是新增的可选第五参（methodIndex / inputs / proxy / manualCallback），
-/// 不改变第四参 social_restore。没有 methodIndex 时继续走旧登录支路。
+/// 使用提供商声明的登录方式；options 中必须有 methodIndex。
+/// 阻塞到完成、失败、取消或超时。
 #[tauri::command]
 pub async fn start_login(
     app: AppHandle,
@@ -429,6 +513,7 @@ pub async fn start_login(
     provider: Option<String>,
     social_restore: Option<bool>,
     options: Option<Value>,
+    connection: Option<String>,
 ) -> Result<Value, String> {
     login::start_with_options(
         &app,
@@ -437,6 +522,7 @@ pub async fn start_login(
         provider.unwrap_or_default(),
         social_restore.unwrap_or(false),
         options,
+        connection,
     )
     .await
 }
@@ -457,12 +543,14 @@ pub async fn start_autoclaw_oauth_login(
     state: String,
     auth_url: String,
     mode: Option<String>,
+    connection: Option<String>,
 ) -> Result<Value, String> {
     login::start_autoclaw_oauth(
         &app,
         state,
         auth_url,
         &mode.unwrap_or_else(|| "embedded".to_string()),
+        connection,
     )
     .await
 }
@@ -478,8 +566,9 @@ pub async fn start_autoclaw_oauth_login(
 pub async fn login_kuku_sms_send(
     app: AppHandle,
     phone: String,
+    options: Option<Value>,
 ) -> Result<Value, String> {
-    login::start_kuku_sms(&app, &phone).await
+    login::start_kuku_sms(&app, &phone, options.and_then(|value| value.get("proxy").cloned())).await
 }
 
 /// KukuAI 手机验证码登录 · 收码：把用户收到的验证码写入登录窗口，等登录完成。
@@ -496,8 +585,15 @@ pub async fn login_kuku_sms_verify(
 }
 
 #[tauri::command]
-pub fn login_state(app: AppHandle) -> LoginState {
-    match login::current_login(&app) {
+pub fn login_state(app: AppHandle, connection: Option<String>) -> LoginState {
+    let matches_connection = |active: &crate::state::ActiveLogin| {
+        if crate::remote::remote() {
+            connection.as_deref().is_some_and(|conn| active.connection.as_deref() == Some(conn))
+        } else {
+            active.connection.is_none()
+        }
+    };
+    match login::current_login(&app).filter(matches_connection) {
         Some(active) => LoginState {
             active: true,
             mode: Some(active.mode),
@@ -509,9 +605,13 @@ pub fn login_state(app: AppHandle) -> LoginState {
 }
 
 #[tauri::command]
-pub async fn cancel_login(app: AppHandle) -> Result<Value, String> {
-    login::cancel(&app).await?;
-    Ok(json!({ "canceled": true }))
+pub async fn cancel_login(
+    app: AppHandle,
+    state: Option<String>,
+    connection: Option<String>,
+) -> Result<Value, String> {
+    let canceled = login::cancel(&app, state.as_deref(), connection.as_deref()).await?;
+    Ok(json!({ "canceled": canceled }))
 }
 
 /// 导出运行日志：拉取 JSONL 原文，弹系统保存框落盘。
@@ -530,10 +630,10 @@ pub async fn export_logs(app: AppHandle, query: Option<String>) -> Result<Value,
     let default_name = format!("workbuddy-logs-{stamp}.jsonl");
     let file = tauri_plugin_dialog::DialogExt::dialog(&app)
         .file()
-        .set_title("导出运行日志")
+        .set_title(native_ui::text(TextKey::ExportLogs))
         .set_file_name(&default_name)
         .add_filter("JSON Lines", &["jsonl"])
-        .add_filter("全部文件", &["*"])
+        .add_filter(native_ui::text(TextKey::AllFiles), &["*"])
         .blocking_save_file();
 
     let Some(target) = file else {
@@ -558,7 +658,7 @@ pub async fn export_logs(app: AppHandle, query: Option<String>) -> Result<Value,
 pub async fn pick_folder(app: AppHandle, default_dir: Option<String>) -> Result<Value, String> {
     let mut builder = tauri_plugin_dialog::DialogExt::dialog(&app)
         .file()
-        .set_title("选择文件夹");
+        .set_title(native_ui::text(TextKey::SelectFolder));
     if let Some(dir) = default_dir.filter(|text| !text.trim().is_empty()) {
         let path = std::path::PathBuf::from(dir);
         if path.is_dir() {
@@ -574,6 +674,44 @@ pub async fn pick_folder(app: AppHandle, default_dir: Option<String>) -> Result<
     Ok(json!({ "canceled": false, "path": path.to_string_lossy() }))
 }
 
+#[tauri::command]
+pub async fn pick_agent_config_file(
+    app: AppHandle,
+    default_path: Option<String>,
+) -> Result<Value, String> {
+    if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() {
+        return Err("本机配置文件选择仅用于桌面主窗口".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut picker = tauri_plugin_dialog::DialogExt::dialog(&app)
+            .file()
+            .set_title(native_ui::text(TextKey::SelectClientConfigFile))
+            .add_filter(
+                native_ui::text(TextKey::ConfigFiles),
+                &["json", "jsonc", "toml", "yaml", "yml", "env"],
+            )
+            .add_filter(native_ui::text(TextKey::AllFiles), &["*"]);
+        if let Some(dir) = default_path
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(std::path::Path::new)
+            .and_then(|path| if path.is_dir() { Some(path) } else { path.parent() })
+            .filter(|dir| dir.is_dir())
+        {
+            picker = picker.set_directory(dir);
+        }
+        let Some(file) = picker.blocking_pick_file() else {
+            return Ok(json!({ "canceled": true }));
+        };
+        let path = file
+            .into_path()
+            .map_err(|error| format!("配置文件路径无效: {error}"))?;
+        Ok(json!({ "canceled": false, "path": path.to_string_lossy() }))
+    })
+    .await
+    .map_err(|_| "配置文件选择未完成".to_string())?
+}
+
 /// 读取应用设置。
 ///
 /// `autostart` 以系统注册表的实际状态为准，而不是设置文件里的值：
@@ -581,7 +719,7 @@ pub async fn pick_folder(app: AppHandle, default_dir: Option<String>) -> Result<
 /// 那种情况下配置文件仍是 true，界面会显示成「已开启」，与实际不符。
 #[tauri::command]
 pub async fn get_app_settings(app: AppHandle) -> Result<AppSettings, String> {
-    crate::startup::wait().await?;
+    if !crate::remote::remote() { crate::startup::wait().await?; }
     let mut current = settings::load();
     if let Ok(enabled) = app.autolaunch().is_enabled() {
         current.autostart = enabled;
@@ -589,6 +727,7 @@ pub async fn get_app_settings(app: AppHandle) -> Result<AppSettings, String> {
     // 顺手把缓存与磁盘对齐：拦截关窗时要用到最新值
     app.state::<AppState>().window.set_close_to_tray(current.close_to_tray);
     app.state::<AppState>().window.set_lightweight(current.lightweight_mode);
+    if crate::remote::remote() { current.panel_session = Default::default(); }
     Ok(current)
 }
 
@@ -605,10 +744,15 @@ pub async fn get_app_settings(app: AppHandle) -> Result<AppSettings, String> {
 /// 端口不归这个命令管，就原样保留磁盘上的值。
 #[tauri::command]
 pub async fn save_app_settings(app: AppHandle, patch: AppSettings) -> Result<AppSettings, String> {
-    crate::startup::wait().await?;
+    if !crate::remote::remote() { crate::startup::wait().await?; }
     let mut saved = patch;
-    // 端口由 change_port 专门负责，这里保持磁盘现值不被覆盖
-    saved.proxy_port = settings::load().proxy_port;
+    let current = settings::load();
+    // 端口与图形加速各有独立保存入口，旧界面的全量提交也不能重置它们。
+    saved.proxy_port = current.proxy_port;
+    saved.hardware_acceleration = current.hardware_acceleration;
+    saved.lan_access = current.lan_access;
+    saved.lan_panel = current.lan_panel;
+    saved.panel_session = current.panel_session;
 
     let autolaunch = app.autolaunch();
     let currently_enabled = autolaunch.is_enabled().unwrap_or(false);
@@ -629,6 +773,7 @@ pub async fn save_app_settings(app: AppHandle, patch: AppSettings) -> Result<App
     // 立即生效：配置改完不用重启，下一次关窗就走新行为
     app.state::<AppState>().window.set_close_to_tray(saved.close_to_tray);
     app.state::<AppState>().window.set_lightweight(saved.lightweight_mode);
+    if crate::remote::remote() { saved.panel_session = Default::default(); }
     Ok(saved)
 }
 
@@ -659,10 +804,10 @@ pub async fn export_accounts(app: AppHandle) -> Result<Value, String> {
     let file = app
         .dialog()
         .file()
-        .set_title("导出账号")
+        .set_title(native_ui::text(TextKey::ExportAccounts))
         .set_file_name(&default_name)
         .add_filter("JSON", &["json"])
-        .add_filter("全部文件", &["*"])
+        .add_filter(native_ui::text(TextKey::AllFiles), &["*"])
         .blocking_save_file();
 
     let Some(target) = file else {
@@ -681,33 +826,134 @@ pub async fn export_accounts(app: AppHandle) -> Result<Value, String> {
     }))
 }
 
-/// 从文件导入账号（merge 语义：按身份匹配，命中更新、未命中追加）。
+/// 从一个或多个文件导入账号（merge 语义：按身份匹配，命中更新、未命中追加）。
 ///
 /// 兼容整体导出文件 `{ version, exportedAt, customProviders, accounts }`、
-/// 单账号对象与直接的账号数组 `[...]`。`customProviders` 段（v2 起的自定义提供商定义）
-/// 原样透传给后端 —— 账号的 provider 字段指向这些定义，丢了它们自定义账号
-/// 就导不回。
+/// 单账号对象与直接的账号数组 `[...]`。支持一次多选多个 JSON 文件合并导入，
+/// 单个文件读取或格式异常不阻断其余有效文件。
 #[tauri::command]
 pub async fn import_accounts(app: AppHandle) -> Result<Value, String> {
-    let file = app
+    let files = app
         .dialog()
         .file()
-        .set_title("导入账号")
+        .set_title(native_ui::text(TextKey::ImportAccounts))
         .add_filter("JSON", &["json"])
-        .add_filter("全部文件", &["*"])
-        .blocking_pick_file();
+        .add_filter(native_ui::text(TextKey::AllFiles), &["*"])
+        .blocking_pick_files();
 
-    let Some(target) = file else {
+    let Some(targets) = files.filter(|items| !items.is_empty()) else {
         return Ok(json!({ "canceled": true }));
     };
-    let path = target
-        .into_path()
-        .map_err(|error| format!("文件路径无效: {error}"))?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("读取文件失败: {error}"))?;
 
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("文件不是有效 JSON: {error}"))?;
+    let multi = targets.len() > 1;
+    let mut all_accounts: Vec<Value> = Vec::new();
+    let mut custom_provider_order: Vec<String> = Vec::new();
+    let mut custom_provider_map: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    let mut custom_provider_extra: Vec<Value> = Vec::new();
+    let mut file_errors: Vec<Value> = Vec::new();
+
+    for target in targets {
+        let path = match target.into_path() {
+            Ok(path) => path,
+            Err(error) => {
+                let message = format!("文件路径无效: {error}");
+                if !multi {
+                    return Err(message);
+                }
+                file_errors.push(json!({ "id": "未知文件", "message": message }));
+                continue;
+            }
+        };
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("未知文件")
+            .to_string();
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|error| format!("读取文件失败: {error}"))
+            .and_then(|text| parse_import_file_text(&text));
+        match parsed {
+            Ok((accounts, custom_providers)) => {
+                all_accounts.extend(accounts);
+                if let Some(definitions) = custom_providers {
+                    for definition in definitions {
+                        if let Some(id) = definition
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            if !custom_provider_map.contains_key(id) {
+                                custom_provider_order.push(id.to_string());
+                            }
+                            custom_provider_map.insert(id.to_string(), definition);
+                        } else {
+                            custom_provider_extra.push(definition);
+                        }
+                    }
+                }
+            }
+            Err(message) => {
+                if !multi {
+                    return Err(message);
+                }
+                file_errors.push(json!({ "id": label, "message": message }));
+            }
+        }
+    }
+
+    if all_accounts.is_empty() {
+        if file_errors.is_empty() {
+            return Err("所选文件中没有可导入的账号".to_string());
+        }
+        return Ok(json!({
+            "total": 0,
+            "added": 0,
+            "updated": 0,
+            "skipped": 0,
+            "failed": file_errors.len(),
+            "errors": file_errors,
+            "customProviders": { "added": 0, "updated": 0 },
+        }));
+    }
+
+    let mut payload = json!({ "accounts": all_accounts, "mode": "merge" });
+    let mut merged_providers: Vec<Value> = custom_provider_order
+        .into_iter()
+        .filter_map(|id| custom_provider_map.remove(&id))
+        .collect();
+    merged_providers.extend(custom_provider_extra);
+    if !merged_providers.is_empty() {
+        payload["customProviders"] = Value::Array(merged_providers);
+    }
+
+    let mut result = gateway::call("POST", "/api/accounts/import", Some(&payload)).await?;
+    if !file_errors.is_empty() {
+        if let Some(object) = result.as_object_mut() {
+            let prev_failed = object.get("failed").and_then(Value::as_u64).unwrap_or(0);
+            object.insert(
+                "failed".to_string(),
+                Value::from(prev_failed + file_errors.len() as u64),
+            );
+            let existing = object
+                .get("errors")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut combined = file_errors;
+            combined.extend(existing);
+            object.insert("errors".to_string(), Value::Array(combined));
+        }
+    }
+    Ok(result)
+}
+
+fn parse_import_file_text(text: &str) -> Result<(Vec<Value>, Option<Vec<Value>>), String> {
+    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let parsed: Value =
+        serde_json::from_str(trimmed).map_err(|error| format!("文件不是有效 JSON: {error}"))?;
     let document = unwrap_envelope_file(parsed);
     let accounts = match &document {
         Value::Object(map) if map.contains_key("accounts") => map
@@ -715,20 +961,26 @@ pub async fn import_accounts(app: AppHandle) -> Result<Value, String> {
             .and_then(Value::as_array)
             .cloned()
             .ok_or("文件中缺少 accounts 数组")?,
-        Value::Object(map) if map.get("id").and_then(Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty()) => vec![document.clone()],
+        Value::Object(map)
+            if map
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            vec![document.clone()]
+        }
         Value::Array(items) => items.clone(),
         _ => return Err("文件内容既不是导出文件、单账号文件，也不是账号数组".to_string()),
     };
-
-    let mut payload = json!({ "accounts": accounts, "mode": "merge" });
-    if let Value::Object(map) = &document {
-        if let Some(definitions) = map.get("customProviders") {
-            payload["customProviders"] = definitions.clone();
-        }
-    }
-
-    gateway::call("POST", "/api/accounts/import", Some(&payload)).await
+    let custom_providers = match &document {
+        Value::Object(map) => match map.get("customProviders") {
+            Some(Value::Array(definitions)) => Some(definitions.clone()),
+            Some(_) => return Err("customProviders 必须是数组".to_string()),
+            None => None,
+        },
+        _ => None,
+    };
+    Ok((accounts, custom_providers))
 }
 
 /// 网页端旧版「导出」把管理 API 的 `{ success, data }` 响应信封整个存成了
@@ -757,7 +1009,10 @@ pub async fn export_database(
     app: AppHandle,
     #[allow(non_snake_case)] includeLogs: Option<bool>,
     password: String,
+    connection: Option<String>,
 ) -> Result<Value, String> {
+    let remote = crate::remote::remote();
+    if remote { crate::remote::ready_target(connection.as_deref())?; }
     if password.chars().count() < 12 || password.len() > 1024 {
         return Err("备份密码需要至少 12 位，且不能超过 1024 字节".into());
     }
@@ -766,9 +1021,9 @@ pub async fn export_database(
     let file = app
         .dialog()
         .file()
-        .set_title("整库备份")
+        .set_title(native_ui::text(TextKey::BackupDatabase))
         .set_file_name(&default_name)
-        .add_filter("Agent2API 加密备份", &["a2ab"])
+        .add_filter(native_ui::text(TextKey::EncryptedBackup), &["a2ab"])
         .blocking_save_file();
     let Some(target) = file else {
         return Ok(json!({ "canceled": true }));
@@ -776,6 +1031,11 @@ pub async fn export_database(
     let path = target
         .into_path()
         .map_err(|error| format!("保存路径无效: {error}"))?;
+    if remote {
+        return crate::remote::backup::download(
+            connection.as_deref().ok_or("缺少服务器标识")?, &path, includeLogs.unwrap_or(true), password,
+        ).await;
+    }
     let payload = json!({
         "filePath": path.to_string_lossy(),
         // 前端不传（旧壳直调）时按完整导出
@@ -802,20 +1062,22 @@ pub async fn export_database(
 /// 正常（实测一台机器 61 秒就被壳掐断，后端其实还在跑）。**超时的那一方必须
 /// 是后端**：它自己失败会回一条带原因的 500，而壳提前掐断只会让用户看到
 /// 「连接本地代理超时」，还误以为数据没进去。
-const BACKUP_TRANSFER_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+pub(crate) const BACKUP_TRANSFER_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 
 /// 整库恢复：选择加密包或旧 SQL，后端校验后整体替换数据库。
 ///
 /// 覆盖前的确认弹窗由前端负责（文案里说明「本机数据会先自动备份到
 /// backups/ 目录」「恢复后需重新登录面板」）；这里只做选文件与转发。
 #[tauri::command]
-pub async fn import_database(app: AppHandle, password: Option<String>) -> Result<Value, String> {
+pub async fn import_database(app: AppHandle, password: Option<String>, connection: Option<String>) -> Result<Value, String> {
+    let remote = crate::remote::remote();
+    if remote { crate::remote::ready_target(connection.as_deref())?; }
     let file = app
         .dialog()
         .file()
-        .set_title("整库恢复")
-        .add_filter("Agent2API 备份", &["a2ab", "sql"])
-        .add_filter("全部文件", &["*"])
+        .set_title(native_ui::text(TextKey::RestoreDatabase))
+        .add_filter(native_ui::text(TextKey::DatabaseBackup), &["a2ab", "sql"])
+        .add_filter(native_ui::text(TextKey::AllFiles), &["*"])
         .blocking_pick_file();
     let Some(target) = file else {
         return Ok(json!({ "canceled": true }));
@@ -823,6 +1085,11 @@ pub async fn import_database(app: AppHandle, password: Option<String>) -> Result
     let path = target
         .into_path()
         .map_err(|error| format!("文件路径无效: {error}"))?;
+    if remote {
+        return crate::remote::backup::upload(
+            connection.as_deref().ok_or("缺少服务器标识")?, &path, password.unwrap_or_default(),
+        ).await;
+    }
     let payload = json!({ "filePath": path.to_string_lossy(), "password": password.unwrap_or_default() });
     // 即便放宽到 30 分钟，请求仍可能先于后端收尾而超时（超大库 / 极慢盘）。
     // 那时**不能**报失败：后端照旧在跑，进度弹窗还在轮询。所以超时后去问一次
@@ -992,123 +1259,30 @@ pub async fn cancel_update() -> Result<Value, String> {
     gateway::call("POST", "/api/update/cancel", Some(&json!({}))).await
 }
 
-/// 运行已下载的安装包。
-///
-/// 路径必须通过 `update::verify_installer` 的校验（存在、后缀属于本平台、
-/// 位于下载目录内），否则这个命令就成了「执行任意程序」的入口。
-///
-/// `restart` 为 true 时：先把退出标志置位再退出，让出安装包要覆盖的文件占用
-/// （不置位的话关窗逻辑会把退出拦成「最小化到托盘」，安装程序会卡在文件占用上）。
-///
-/// 顺序很关键：必须在启动安装包之前显式回收后端进程。
-/// 壳自己退出并不会带走 node 子进程（`exit(0)` 不保证触发 `RunEvent::Exit`），
-/// NSIS 覆盖安装时 node.exe 仍占着可执行文件与 3065 端口，复制文件必然失败；
-/// `backend::shutdown` 内部是同步的 kill + wait，返回时占用已经释放。
-///
-/// ── macOS 上为什么不退出（与 Windows 的关键差异）────────────────
-/// Windows 的 NSIS 是**覆盖安装**：安装程序要往正在运行的那个安装目录里写文件，
-/// 所以必须先把本进程与后端都让出来，否则复制文件必然失败。
-///
-/// macOS 的 dmg 是**挂载 + 拖拽**：`open` 只是把磁盘映像挂上，安装动作发生在
-/// 用户把 .app 拖进「应用程序」的那一刻，与当前正在运行的进程没有文件冲突。
-/// 此时若照着 Windows 那样退出，副作用反而更糟 —— 用户还没开始拖，
-/// 本机网关就已经停了（而且 dmg 挂载后用户往往会先去看一眼再决定），
-/// 等于用一个没有必要的退出打断了正在服务的网关。所以这一支不关机、不退出，
-/// 只把映像挂上，并如实把 `restart: false` 回给界面（界面据此不提示「即将退出」）。
-///
-/// ── Linux 上为什么也不退出（与 macOS 同理，但两种包型不同）──────
-/// `.deb` 交给桌面环境的图形安装器（GNOME Software / Discover）：用户点「安装」
-/// 之后由包管理器往系统目录写文件 —— 与当前进程**不在同一个路径**（本程序跑在
-/// `~/.local/bin` 或 AppImage 自解目录这类用户目录里），没有文件占用冲突，
-/// 且安装动作的时机完全由用户决定。所以这一支同样不回收后端、不退出。
-///
-/// `.AppImage` 是个例外：它是自包含单文件，更新方式就是「用新的覆盖旧的」，
-/// 而本进程此刻正占着旧文件。因此要退回「先让出、再启动新的」那条老路
-/// （与 Windows 同一套顺序）。
+/// 只运行受控下载目录内已核验的安装包；等待者取消不重复执行安装动作。
+/// Windows/AppImage先确认后台清理成功；dmg/deb保持仅打开、不停止服务的行为。
+/// `force = true` 仅在用户明确点击「强制退出并安装」后调用：先保底落盘数据库再拉起安装程序。
 #[tauri::command]
-pub fn run_installer(app: AppHandle, path: String, restart: Option<bool>) -> Result<Value, String> {
-    let target = crate::update::verify_installer(&path)?;
+pub async fn run_installer(
+    app: AppHandle,
+    path: String,
+    restart: Option<bool>,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    crate::exit::run_installer_with_options(app, path, restart, force.unwrap_or(false)).await
+}
 
-    // macOS：挂载磁盘映像即可，不回收后端、不退出（理由见函数说明）
-    #[cfg(target_os = "macos")]
-    {
-        // app 只被下面那一支用到；显式消费一次，避免 macOS 构建出现未使用告警
-        let _ = &app;
-        let _ = restart;
-        crate::update::launch_installer(&target, false)?;
-        return Ok(json!({
-            "launched": true,
-            "path": target.to_string_lossy(),
-            "restart": false,
-        }));
-    }
+/// 更新安装前轻量预检：返回当前活跃请求、长连接与插件任务数，供前端决定是否提醒用户。
+#[tauri::command]
+pub fn update_install_preflight(app: AppHandle) -> Value {
+    crate::exit::install_preflight(&app)
+}
 
-    // Linux：deb 交给图形安装器（不退出），AppImage 走「让位 + 启动」（要退出）
-    #[cfg(target_os = "linux")]
-    {
-        let is_appimage = target
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| value.eq_ignore_ascii_case("appimage"))
-            .unwrap_or(false);
-
-        if is_appimage {
-            // AppImage：新文件要覆盖本进程正占着的旧可执行文件，先让位
-            // （与 Windows 同一套顺序，理由见函数说明）
-            crate::backend::shutdown(&app.state::<AppState>());
-            crate::update::launch_installer(&target, true)?;
-
-            let restart = restart.unwrap_or(true);
-            if restart {
-                app.state::<AppState>().begin_exit();
-                let handle = app.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    handle.exit(0);
-                });
-            }
-            return Ok(json!({
-                "launched": true,
-                "path": target.to_string_lossy(),
-                "restart": restart,
-            }));
-        }
-
-        // deb：交给桌面环境的图形安装器，不回收后端、不退出（理由见函数说明）。
-        // 与 macOS 那一支同样显式消费掉未用的参数，避免 unused 告警。
-        let _ = &app;
-        let _ = restart;
-        crate::update::launch_installer(&target, false)?;
-        Ok(json!({
-            "launched": true,
-            "path": target.to_string_lossy(),
-            "restart": false,
-        }))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // 先让出 node.exe 的文件占用与 3065 端口，再让安装包去覆盖文件
-        crate::backend::shutdown(&app.state::<AppState>());
-        crate::update::launch_installer(&target, true)?;
-
-        let restart = restart.unwrap_or(true);
-        if restart {
-            let state = app.state::<AppState>();
-            state.begin_exit();
-            // 稍留一点时间让命令的返回值先回到前端，再退出
-            let handle = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                handle.exit(0);
-            });
-        }
-        Ok(json!({
-            "launched": true,
-            "path": target.to_string_lossy(),
-            "restart": restart,
-        }))
-    }
+/// 在系统文件管理器中打开受控的更新下载目录（若传入已核验的安装包路径则直接高亮定位）。
+#[tauri::command]
+pub fn open_update_download_dir(path: Option<String>) -> Result<Value, String> {
+    let target = crate::update::open_download_dir(path.as_deref())?;
+    Ok(json!({ "opened": true, "path": target.to_string_lossy() }))
 }
 
 /// 用系统默认浏览器打开 Release 页面。
@@ -1141,10 +1315,16 @@ pub fn set_window_theme(app: AppHandle, theme: Option<String>) -> Result<(), Str
         Some("light") => Some(tauri::Theme::Light),
         _ => None,
     };
+    app.state::<AppState>().window.set_preferred_theme(theme);
     let window = app
         .get_webview_window(crate::MAIN_WINDOW_LABEL)
         .ok_or_else(|| "主窗口不存在".to_string())?;
-    window.set_theme(theme).map_err(|error| format!("设置窗口主题失败: {error}"))
+    window.set_theme(theme).map_err(|error| format!("设置窗口主题失败: {error}"))?;
+    let resolved = theme
+        .or_else(|| window.theme().ok())
+        .unwrap_or(tauri::Theme::Light);
+    let _ = window.set_background_color(Some(crate::background_color_for_theme(resolved)));
+    Ok(())
 }
 
 /// 设置主窗口的界面缩放（浏览器缩放同款：整体缩放整页，含布局与字号）。
@@ -1191,11 +1371,22 @@ pub fn set_zoom(app: AppHandle, scale: f64) -> Result<f64, String> {
 // 拖动与双击最大化不在这里：那是 `data-tauri-drag-region` 的内建行为
 // （Tauri 2 core 脚本监听 mousedown），前端只声明属性，无需命令参与。
 
+/// 前端首屏渲染就绪通知：若主窗口处于待展示态（普通启动或轻量模式托盘重建），此时再展示并聚焦。
+/// 开机自启静默建窗时不置待展示标记，故不会意外弹出窗口。
+#[tauri::command]
+pub fn window_ready(app: AppHandle) {
+    if app.state::<AppState>().window.take_reveal_pending() {
+        crate::reveal_existing_main_window(&app);
+    }
+}
+
 /// 最小化主窗口（标题栏「最小化」按钮）。
 #[tauri::command]
 pub fn window_minimize(app: AppHandle) -> Result<(), String> {
     let window = main_window(&app)?;
-    window.minimize().map_err(|error| format!("最小化窗口失败: {error}"))
+    window.minimize().map_err(|error| format!("最小化窗口失败: {error}"))?;
+    crate::sync_window_visibility(&app, true);
+    Ok(())
 }
 
 /// 切换主窗口最大化 / 还原（标题栏「最大化」按钮）。
@@ -1238,6 +1429,15 @@ pub fn window_close(app: AppHandle) -> Result<(), String> {
 pub fn window_is_maximized(app: AppHandle) -> Result<bool, String> {
     let window = main_window(&app)?;
     window.is_maximized().map_err(|error| format!("查询窗口状态失败: {error}"))
+}
+
+/// 查询主窗口当前是否被最小化或隐藏，便于前端在初始化或恢复时同步暂停/恢复循环动画。
+#[tauri::command]
+pub fn window_is_hidden(app: AppHandle) -> Result<bool, String> {
+    let window = main_window(&app)?;
+    let hidden = window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true);
+    crate::sync_window_visibility(&app, hidden);
+    Ok(hidden)
 }
 
 /// 取主窗口句柄：四个窗口命令共用的一步查找（不存在时报可读错误）。

@@ -10,15 +10,13 @@
 //!     （最后一种是 Cline 免费池的写法，见 `consume_line` 的说明）
 //!   - `delta.tool_calls` 按 `index` 合并（id/type 覆盖、function.name 与
 //!     function.arguments 追加）
-//!   - `usage` 取最后一次出现（上游在末尾 chunk 下发）
+//!   - `usage` 按字段保留最近一次上报，末帧缺项不清空先到的输入与缓存
 //!   - `finish_reason` 取最后一次非空
 //!   - 帧里的 `error` 字段 → 抛 502（上游把错误写在流里）
 //!   - id/created 缺失时给 `wb-agg-<毫秒>` / 当前秒兜底
 //!
 //! ── usage 旁路提取（请求统计）────────────────────────────────
-//! `consume_chunk` 里顺手把 `usage` 抄进 `usage::RequestTelemetry`。
-//! **不影响响应体**：决定下发 `usage` 字段的是 `self.usage`（本文件的
-//! 既有逻辑），旁路只写另一个结构体，两者互不干扰。
+//! 聚合后的规范 usage 同时用于客户端响应与请求统计，缓存字段识别口径共用。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,15 +24,12 @@ use std::sync::Arc;
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
 
+use crate::server::core::protocol::{LINE_TOO_LONG_MESSAGE, MAX_LINE_BYTES};
 use crate::server::errors::GatewayError;
 
 use super::cancellation;
 use super::sse::{is_newline_keepalive, FramePolicy, ModelRewrite};
 use super::usage::RequestTelemetry;
-
-/// 流式读取的上限保护：单条 SSE 行长度（解析失败的行会原样丢掉，
-/// 但不能让一条畸形行把内存吃满）
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 聚合后的完整响应 + 调试用的 chunk 计数
 pub struct AggregatedCompletion {
@@ -143,6 +138,7 @@ async fn aggregate_frame_stream_inner(
     // 「上游开始吐内容」的时刻。非流式请求的用时要等聚合完才有意义，
     // 首响补上了「上游是快是慢」这半边（与流式路径同口径：首次为准）。
     let mut first_chunk_seen = false;
+    let mut timing = super::stream_timing::StreamTimingTracker::new();
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(|error| {
             // 手动终止的旁路流给的就是原文（见上面的说明）：折成 408 的
@@ -160,9 +156,12 @@ async fn aggregate_frame_stream_inner(
             // `aggregate_sse_completion`、翻译流在 `ProtocolTranslateStream`）
             GatewayError::with_status(502, format!("上游流式传输中断: {error}"))
         })?;
-        if !first_chunk_seen {
+        if !first_chunk_seen && !chunk.is_empty() {
             first_chunk_seen = true;
-            telemetry.note_first_frame();
+            telemetry.note_transport_frame();
+        }
+        if let Some(at) = timing.feed(&chunk) {
+            telemetry.note_first_content(at);
         }
         // 原始字节由输入侧（HTTP 字节流或协议翻译流）采集，聚合器只消费 chat 帧。
         buffer.extend_from_slice(&chunk);
@@ -176,7 +175,7 @@ async fn aggregate_frame_stream_inner(
             acc.consume_line(&line, &telemetry)?;
         }
         if buffer.len() > MAX_LINE_BYTES {
-            return Err(GatewayError::with_status(502, "上游返回的单行数据过大，已中断"));
+            return Err(GatewayError::with_status(502, LINE_TOO_LONG_MESSAGE));
         }
     }
     // 尾行（上游没以换行结尾）
@@ -188,6 +187,7 @@ async fn aggregate_frame_stream_inner(
     if let Some(frame) = acc.native_tools.flush(&json!({ "id": acc.id, "model": acc.model, "created": acc.created })) {
         acc.consume_chunk(&frame, &telemetry)?;
     }
+    telemetry.commit_stream_timing(timing.finish());
     Ok(acc.into_completion())
 }
 
@@ -200,6 +200,7 @@ struct CompletionAccumulator {
     role: String,
     content: String,
     reasoning: String,
+    encrypted_content: Option<String>,
     finish: String,
     usage: Option<Value>,
     chunk_count: usize,
@@ -244,14 +245,12 @@ impl CompletionAccumulator {
         let Some(object) = chunk.as_object() else {
             return Ok(());
         };
-        // ── usage 旁路提取（请求统计）──────────────────────────────
-        // 放在错误判定**之前**：上游把错误写在流里时也可能带上已消耗的
-        // usage（提示词已计费），旁路先抄一份不影响下面照常抛 502。
-        // 为什么这里的失败同样是「无副作用」的：只读 `chunk` 的一个成员，
-        // 不碰 `self.usage`（那才是决定响应体 usage 字段的那份），
-        // 所以返回值与不接钩子时完全一致。
-        if let Some(usage) = object.get("usage") {
-            telemetry.report_usage(usage);
+        // 错误帧也可能带已消耗的用量，必须先合并记账，再传播错误。
+        if let Some(usage) = object.get("usage").filter(|usage| usage.is_object()) {
+            crate::server::core::protocol::usage::merge_chat(&mut self.usage, usage);
+            if let Some(merged) = &self.usage {
+                telemetry.report_usage(merged);
+            }
         }
         if let Some(error) = object.get("error") {
             let message = error
@@ -276,12 +275,6 @@ impl CompletionAccumulator {
                 self.created = created.as_i64().or_else(|| created.as_f64().map(|value| value as i64)).unwrap_or(0);
             }
         }
-        if let Some(usage) = object.get("usage") {
-            if usage.is_object() {
-                self.usage = Some(usage.clone());
-            }
-        }
-
         let Some(choice) = object
             .get("choices")
             .and_then(Value::as_array)
@@ -316,6 +309,10 @@ impl CompletionAccumulator {
             if let Some(reasoning) = delta.get(key).and_then(Value::as_str) {
                 self.reasoning.push_str(reasoning);
             }
+        }
+        if let Some(encrypted) = delta.get(crate::server::core::protocol::FIELD_ENCRYPTED_CONTENT)
+            .and_then(Value::as_str).filter(|text| !text.is_empty()) {
+            self.encrypted_content = Some(encrypted.to_string());
         }
         if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
             if !finish.is_empty() {
@@ -373,6 +370,9 @@ impl CompletionAccumulator {
         message.insert("content".to_string(), Value::String(self.content));
         if !self.reasoning.is_empty() {
             message.insert("reasoning_content".to_string(), Value::String(self.reasoning));
+        }
+        if let Some(encrypted) = self.encrypted_content {
+            message.insert(crate::server::core::protocol::FIELD_ENCRYPTED_CONTENT.to_string(), Value::String(encrypted));
         }
         if !self.tool_calls.is_empty() {
             message.insert(
@@ -622,5 +622,22 @@ mod tests {
         // 两条路径口径必须一致：同一个请求要不要流式，正文不该长得不一样
         assert_eq!(fold(false), "A\n B", "关掉时照旧逐字拼接");
         assert_eq!(fold(true), "A B", "开启时非流式客户端也拿不到那一记换行");
+    }
+
+    /// 非流式聚合器对「单行超过上限」的结论：502。流式路径的断流收尾（错误帧 +
+    /// `[DONE]`、同一条文案）就是与它对齐的 —— 两条路径对同一条上游流不该有不同结论。
+    #[tokio::test]
+    async fn an_oversized_line_is_rejected_with_502_at_the_line_buffer_limit() {
+        let oversized = bytes::Bytes::from(vec![b'a'; MAX_LINE_BYTES + 1]);
+        let frames = futures::stream::iter(vec![Ok::<_, std::io::Error>(oversized)]);
+        let result =
+            aggregate_frame_stream(Box::pin(frames), Arc::new(RequestTelemetry::new()), FramePolicy::default()).await;
+        match result {
+            Err(error) => {
+                assert_eq!(error.status_code, 502);
+                assert_eq!(error.message, "上游返回的单行数据过大，已中断");
+            }
+            Ok(_) => panic!("单行超过上限的流不能被聚合成成功的补全"),
+        }
     }
 }

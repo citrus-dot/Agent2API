@@ -10,7 +10,13 @@ use super::{RoutingProfile, RoutingProfiles, CONFIG, CONFIG_UPDATE_LOCK};
 use crate::server::core::{account_order, account_store::store::AccountStore, routing, routing_scope};
 
 pub fn revision(profile: &RoutingProfile, settings: super::RoutingSettings, customized: bool) -> String {
-    let value = json!({ "profile": profile, "strategy": settings.strategy.as_str(), "sticky": settings.sticky.as_str(), "customized": customized });
+    let value = json!({
+        "profile": profile,
+        "strategy": settings.strategy.as_str(),
+        "sticky": settings.sticky.as_str(),
+        "priority": settings.priority.as_str(),
+        "customized": customized,
+    });
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
@@ -18,13 +24,14 @@ pub fn save_workspace(
     store: &AccountStore, model: &str, profile: Option<RoutingProfile>, expected: &str,
 ) -> Result<(), String> {
     let _update = CONFIG_UPDATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 模型目录可能回读账号状态，必须在获取账号锁前解析。
+    let available = (!model.is_empty()).then(|| crate::server::core::providers::catalog::forwarding_providers(model));
     let guard = store.guard();
     let state = store.load(&guard);
     let visible: Vec<Value> = state.accounts.iter()
         .filter(|record| crate::server::core::account_store::store_view::account_visible(&record.provider()))
         .map(|record| store.public_account(record)).collect();
-    let available = if model.is_empty() { routing_scope::available_providers(&visible) }
-        else { crate::server::core::providers::catalog::forwarding_providers(model) };
+    let available = available.unwrap_or_else(|| routing_scope::available_providers(&visible));
     let mut next = super::current();
     if next.routing_profiles.group_for_model(model).is_some() { return Err("此模型 ID 已被自定义路由组占用".into()); }
     let effective = routing_scope::materialize_profile_with(&visible, &available, model, &next.routing_profiles);
@@ -72,7 +79,9 @@ pub fn save_workspace(
         if let Some(profile) = &mut global {
             if let Some(strategy) = profile.strategy.take() { next.routing.strategy = super::RouteStrategy::from_id(&strategy); next.raw.insert(super::KEY_ROUTING_STRATEGY.into(), strategy.into()); }
             if let Some(sticky) = profile.sticky.take() { next.routing.sticky = super::StickyMode::from_id(&sticky); next.raw.insert(super::KEY_ROUTING_STICKY.into(), sticky.into()); }
+            if let Some(priority) = profile.priority.take() { next.routing.priority = super::RoutingPriority::from_id(&priority); next.raw.insert(super::KEY_ROUTING_PRIORITY.into(), priority.into()); }
             profile.account_order.clear();
+            profile.account_order_mode.clear();
         }
         profiles.global = global;
     } else if let Some(profile) = profile { profiles.models.insert(model.to_string(), profile); }
@@ -83,7 +92,7 @@ pub fn save_workspace(
         let tx = conn.transaction()?;
         tx.execute("INSERT INTO kv(key,value) VALUES('routingProfiles',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![serialized.to_string()])?;
         if model.is_empty() {
-            for key in [super::KEY_ROUTING_STRATEGY, super::KEY_ROUTING_STICKY] {
+            for key in [super::KEY_ROUTING_STRATEGY, super::KEY_ROUTING_STICKY, super::KEY_ROUTING_PRIORITY] {
                 if let Some(value) = next.raw.get(key) { tx.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![key, value.to_string()])?; }
             }
             crate::server::core::account_store::sql::apply_priorities(&tx, &priorities)?;

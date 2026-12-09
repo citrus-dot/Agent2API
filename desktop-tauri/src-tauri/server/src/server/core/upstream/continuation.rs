@@ -371,6 +371,9 @@ pub fn sum_tokens(rounds: &[usage::UsageTokens]) -> usage::UsageTokens {
         acc.completion += round.completion;
         acc.total += round.total;
         acc.cache_read += round.cache_read;
+        acc.cache_creation += round.cache_creation;
+        acc.cache_creation_1h += round.cache_creation_1h;
+        acc.reasoning += round.reasoning;
         acc.credit = match (acc.credit, round.credit) {
             (None, None) => None,
             (left, right) => Some(left.unwrap_or(0.0) + right.unwrap_or(0.0)),
@@ -392,10 +395,24 @@ pub fn usage_json(tokens: &usage::UsageTokens) -> Value {
         "total_tokens": tokens.total,
         "prompt_tokens_details": { "cached_tokens": tokens.cache_read },
     });
-    // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
-    // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
-    if let (Some(credit), Some(object)) = (tokens.credit, value.as_object_mut()) {
-        object.insert("credit".to_string(), json!(credit));
+    if let Some(object) = value.as_object_mut() {
+        if tokens.cache_creation > 0 {
+            object.insert("cache_creation_input_tokens".to_string(), json!(tokens.cache_creation));
+        }
+        if tokens.cache_creation_1h > 0 {
+            object.insert("cache_creation_1h_tokens".to_string(), json!(tokens.cache_creation_1h));
+        }
+        if tokens.reasoning > 0 {
+            object.insert(
+                "completion_tokens_details".to_string(),
+                json!({ "reasoning_tokens": tokens.reasoning }),
+            );
+        }
+        // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
+        // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
+        if let Some(credit) = tokens.credit {
+            object.insert("credit".to_string(), json!(credit));
+        }
     }
     value
 }
@@ -552,7 +569,7 @@ impl TurnAccumulator {
         };
         // usage 抄一份（旁路读取，不参与帧的构造）；用量采集的权威点仍在 `sse.rs`
         if let Some(usage_object) = value.get("usage").filter(|usage| usage.is_object()) {
-            self.usage = Some(usage_object.clone());
+            crate::server::core::protocol::usage::merge_chat(&mut self.usage, usage_object);
         }
         if value.get("error").is_some() {
             self.saw_error = true;
@@ -721,6 +738,7 @@ impl Continuation {
         let mut texts: Vec<String> = Vec::new();
         let mut reasonings: Vec<String> = Vec::new();
         let mut tokens: Vec<usage::UsageTokens> = Vec::new();
+        let mut cache_creation: Option<i64> = None;
         // 逐轮累加的工作体（第 3 轮的 messages 里要带第 1、2 轮各自的半截答案，
         // 而不是只带最后那一轮 —— 否则模型会把它自己写过的第一段忘掉）
         let mut working = self.base_body.clone();
@@ -749,7 +767,15 @@ impl Continuation {
             texts.push(parts.text.clone());
             reasonings.push(parts.reasoning.clone());
             tokens.push(tokens_of_completion(&body));
-            if repeat || !looks_truncated(&verdict) || rounds >= self.max_rounds || self.telemetry.is_cancelled() {
+            if let Some(count) = body.get("usage")
+                .and_then(crate::server::core::protocol::usage::TokenUsage::from_chat)
+                .and_then(|tokens| tokens.cache_creation)
+            {
+                cache_creation = Some(cache_creation.unwrap_or(0).saturating_add(count));
+            }
+            if repeat || !looks_truncated(&verdict) || rounds >= self.max_rounds || self.telemetry.is_cancelled()
+                || self.telemetry.replay_guard().blocked()
+            {
                 break;
             }
             // 没有 messages 数组就改不动（入口校验过，走到这里按不续处理）
@@ -775,9 +801,13 @@ impl Continuation {
         // 跨轮用量求和：先覆盖遥测（每轮各自的 report_usage 是「最后一次为准」，
         // 这里把「最后一次」改写成合并值），再写进客户端看到的那份体
         let merged = sum_tokens(&tokens);
-        self.telemetry.report_usage(&usage_json(&merged));
+        let mut merged_usage = usage_json(&merged);
+        if let Some(count) = cache_creation {
+            merged_usage["cache_creation_input_tokens"] = json!(count);
+        }
+        self.telemetry.report_usage(&merged_usage);
         if let Some(usage_object) = body.as_object_mut() {
-            usage_object.insert("usage".to_string(), usage_json(&merged));
+            usage_object.insert("usage".to_string(), merged_usage);
         }
         let Some(choice) = body
             .get_mut("choices")
@@ -901,6 +931,7 @@ impl Continuation {
                     && !repeat
                     && looks_truncated(&verdict)
                     && !telemetry.is_cancelled()
+                    && !telemetry.replay_guard().blocked()
                     // 客户端在这一轮 EOF 到「决定续写」之间断开了。上面那处
                     // `sender.send` 失败是唯一**已经发生**的探测点，而这个窗口里
                     // 原本没有任何探测 —— 断线之后照样会白打一轮上游（带全量历史，
@@ -940,6 +971,9 @@ impl Continuation {
                             drop(held);
                             current = next;
                             continue;
+                        }
+                        Ok(ForwardOutcome::Native(_)) => {
+                            logging::verbose("Continuation", "续写轮协议与 Chat 链路不一致，停止续写");
                         }
                         Ok(ForwardOutcome::Completion { .. }) => {
                             logging::verbose("Continuation", "续写轮回的是非流式体，停止续写");
@@ -999,7 +1033,8 @@ async fn forward_round_with(
     allowed_providers: Option<KeyScope>,
     mut body: Value,
 ) -> Result<ForwardOutcome, crate::server::errors::GatewayError> {
-    if body.get("_wb_route_group_id").and_then(Value::as_str).is_some() {
+    if telemetry.replay_guard().blocked() { return Err(super::replay_guard::blocked_error()); }
+    if telemetry.vision_continuation().is_none() && body.get("_wb_route_group_id").and_then(Value::as_str).is_some() {
         let snapshot = telemetry.snapshot();
         let candidate = snapshot.route.as_ref().and_then(|route| route.get("pickedCandidate")).and_then(Value::as_str).unwrap_or("");
         if candidate.is_empty() || snapshot.account_id.is_empty() || snapshot.upstream_model.is_empty() {
@@ -1337,8 +1372,8 @@ mod truncation_criteria {
         assert_eq!(9, round.completion, "同一轮里后到的 usage 是最终值");
 
         let rounds = [
-            usage::UsageTokens { prompt: 10, completion: 9, total: 19, cache_read: 4, credit: Some(0.25) },
-            usage::UsageTokens { prompt: 20, completion: 5, total: 25, cache_read: 0, credit: Some(0.5) },
+            usage::UsageTokens { prompt: 10, completion: 9, total: 19, cache_read: 4, cache_creation: 0, cache_creation_1h: 0, reasoning: 0, credit: Some(0.25) },
+            usage::UsageTokens { prompt: 20, completion: 5, total: 25, cache_read: 0, cache_creation: 0, cache_creation_1h: 0, reasoning: 0, credit: Some(0.5) },
         ];
         let merged = sum_tokens(&rounds);
         assert_eq!(30, merged.prompt, "每轮的 prompt 都含全部历史，真实成本按轮求和");

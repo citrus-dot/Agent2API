@@ -5,6 +5,7 @@ import {
   Input, Label, Switch,
 } from '@ui'
 import { NOTES, TIPS } from './settings-model'
+import { displayName, target } from './desktop-connection'
 import {
   cancelDbExport, confirmDbExport, confirmDbRestore, exportDatabase,
   resolveDbBackupConfirm, toggleDbIncludeLogs, useSettings,
@@ -43,7 +44,7 @@ export function DatabaseBackupPanel(): React.ReactElement {
           </div>
         </div>
         <p className='hint'>
-          {t('一个 .a2ab 文件即可跨机器恢复，账号、网关 Key、GitHub 令牌与云同步凭据无需另行复制密钥。插件程序与库外文件不在整库备份范围。')}
+          {t('一个 .a2ab 文件即可跨机器恢复，账号、网关 Key 与云同步凭据无需另行复制密钥。插件程序与库外文件不在整库备份范围。')}
         </p>
         <Alert variant='destructive' className='danger-zone'>{NOTES.backupDanger}</Alert>
       </CardContent>
@@ -67,6 +68,7 @@ function BackupPasswordDialog({ mode }: { mode: 'export' | 'restore' }): React.R
   const cancelRef = React.useRef<HTMLButtonElement>(null)
   const [error, setError] = React.useState('')
   const exporting = mode === 'export'
+  const server = target()
   const clear = () => {
     if (passwordRef.current) passwordRef.current.value = ''
     if (repeatRef.current) repeatRef.current.value = ''
@@ -105,7 +107,8 @@ function BackupPasswordDialog({ mode }: { mode: 'export' | 'restore' }): React.R
             <Alert>{t('数据库与恢复密钥一起加密保存。密码不会保存在应用或备份中，忘记后无法恢复，请妥善保管。')}</Alert>
           ) : (
             <Alert variant='destructive'>
-              {t('本机全部数据会被备份整体替换，恢复前自动保留安全备份，完成后需要重新登录管理面板。本机已有密钥不会被覆盖。')}
+              {server ? t('恢复会整体替换「{name}」上的数据，不会更改这台电脑的数据。服务器会先保留安全备份，完成后需要重新登录。', { name: displayName(server) })
+                : t('本机全部数据会被备份整体替换，恢复前自动保留安全备份，完成后需要重新登录管理面板。本机已有密钥不会被覆盖。')}
             </Alert>
           )}
           <form id={`db-${mode}-password-form`} onSubmit={event => { event.preventDefault(); submit() }}>

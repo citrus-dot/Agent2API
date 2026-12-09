@@ -1,33 +1,54 @@
 import * as React from 'react'
-import { Badge, Button, Collapsible, CollapsibleContent, CollapsibleTrigger, Empty, InputGroup, InputGroupAddon, InputGroupInput, Label, Spinner, confirmDialog } from '@ui'
+import { Badge, Button, Collapsible, CollapsibleContent, CollapsibleTrigger, Empty, Label, SearchInput, Spinner, confirmDialog } from '@ui'
 import { t } from '../i18n'
 import { displayNameOf, providerOf } from './accounts-domain'
 import { RoutingDragOverlay, reorderRoute, useRoutingDrag, type RoutingDrop } from './routing-drag'
 import { RoutingModelFilter, useRoutingModelFilter } from './routing-model-filter'
 import { RoutingSelect } from './routing-select'
 import { RoutingActions } from './routing-canvas-controls'
-import { RoutingCanvasLayout, RoutingDraftFooter } from './routing-canvas-layout'
+import { RoutingCanvasLayout, RoutingDraftFooter, RoutingRefreshError } from './routing-canvas-layout'
+import { useRoutingCanvasActivity } from './routing-canvas-activity'
 import { RoutingProviderCard } from './routing-provider-card'
+import { RoutingPriorityDialog, RoutingPriorityRow } from './routing-priority-dialog'
 import { routingAccountSections, routingCollapsedSections, useRoutingExpansion } from './routing-account-sections'
 import { RouteIcon, stickyLabel, strategyLabel } from './routing-ui'
 import { draftDirty, type RoutingEditorState } from './routing-editor-state'
 import { RoutingLegacyAccountsDialog, type useRoutingAccounts } from './routing-accounts'
-import { host, type RouteProfile, type RoutingWorkspace } from './routing-types'
+import { errorMessage, host, type RouteAccountOrderMode, type RouteProfile, type RoutingWorkspace } from './routing-types'
+import { RoutingParallelTargetDialog } from '../../../ui-shared/routing-parallel-dialog'
+import {
+  effectiveParallelFor,
+  isTargetEnabled,
+  modelTargetId,
+  type ParallelOverride,
+  type ParallelSettings,
+} from '../../../ui-shared/routing-parallel-types'
 
 export type RoutingConfigProps = {
   editor: RoutingEditorState; scope: string; now: number; accountControl: ReturnType<typeof useRoutingAccounts>
-  onScope(model: string): void; onAccount(id: string): void; onSort(provider: string): void; onProtection(workspace: RoutingWorkspace): void
+  onAccount(id: string): void; onSort(provider: string): void; onProtection(workspace: RoutingWorkspace): void
+  parallelSettings?: ParallelSettings | null; onOpenParallel?(): void
+  onSaveParallel?(targetId: string, enabled: boolean, override: ParallelOverride | null): Promise<void>
+  refreshToken: number; onWorkspace(workspace: RoutingWorkspace): void
 }
 
 /** 账号启停即时保存；独立路由的参与名单、策略与顺序保留草稿。 */
-export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope, onAccount, onSort, onProtection }: RoutingConfigProps) {
+export function RoutingConfigPanel({ editor, scope, now, accountControl, refreshToken, onWorkspace, onAccount, onSort, onProtection, parallelSettings, onOpenParallel, onSaveParallel }: RoutingConfigProps) {
   const { setOpened, sectionOpen, setSectionOpen, search, setSearch, query, isOpen } = useRoutingExpansion()
   const [legacyDialog, setLegacyDialog] = React.useState<RoutingWorkspace['legacyGlobalParticipation']>(null)
+  const [priorityOpen, setPriorityOpen] = React.useState(false)
+  const [parallelDialogOpen, setParallelDialogOpen] = React.useState(false)
+  const [parallelBusy, setParallelBusy] = React.useState(false)
+  const [parallelError, setParallelError] = React.useState('')
   const draft = editor.draft
   const globalAccounts = !scope
   const legacy = draft?.workspace.legacyGlobalParticipation
   const globalBlocked = globalAccounts && (!draft?.workspace.globalAccountControl || Boolean(legacy))
   const modelFilter = useRoutingModelFilter(draft?.workspace, scope)
+  const live = useRoutingCanvasActivity(Boolean(draft), modelFilter.model, {
+    workspaceModel: scope, paused: editor.busy || editor.loading, refreshToken, onWorkspace,
+  })
+  const { activity } = live
   const disabled = editor.busy || editor.loading
   const mutate = React.useCallback((fn: (profile: RouteProfile, workspace: RoutingWorkspace) => void) => {
     editor.update(current => { const profile = structuredClone(current.profile); fn(profile, current.workspace); return { ...current, profile } })
@@ -45,9 +66,9 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
   if (!draft) return <div className='routing-config-loading'>
     <Empty>{editor.loading ? <Spinner /> : editor.error || t('选择作用范围后配置路由')}</Empty>
   </div>
-  const workspace = draft.workspace
+  const workspace = live.workspace && live.workspace.updatedAt >= draft.workspace.updatedAt ? live.workspace : draft.workspace
   const inherited = draft.mode === 'inherit'
-  const profile = inherited ? workspace.inheritedProfile || draft.profile : draft.profile
+  const profile = inherited ? draft.workspace.inheritedProfile || draft.profile : draft.profile
   const locked = disabled || inherited || globalBlocked
   const dirty = draftDirty(draft)
   const label = (id: string) => workspace.providers.find(item => item.id === id)?.label || id
@@ -98,6 +119,15 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
     const target = order[order.indexOf(id) + direction]
     if (target) reorderRoute(next.accountOrder[provider], id, target, direction > 0)
   })
+  const setOrderMode = (provider: string, mode: RouteAccountOrderMode) => mutate((next, currentWorkspace) => {
+    ensure(next, provider)
+    next.accountOrderMode = { ...(next.accountOrderMode || {}), [provider]: mode }
+    if (mode === 'manual') {
+      const liveOrder = currentWorkspace.sorting?.accountOrder?.[provider] || []
+      const providerAccounts = currentWorkspace.accounts.filter(account => providerOf(account) === provider).map(account => account.id)
+      next.accountOrder[provider] = [...new Set([...liveOrder, ...(next.accountOrder[provider] || []), ...providerAccounts])]
+    }
+  })
   const removeAll = async () => {
     if (!await confirmDialog(t('只移出本路由，账号状态和其他路由不变；保存后此入口将没有可用路由。'), {
       title: t('全部移出本路由'), confirmText: t('全部移出'),
@@ -114,11 +144,11 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
     if (!await confirmDialog(t('删除后这个模型会重新跟随全局配置，已保存的独立设置和当前未保存修改都会被移除。'), {
       title: t('删除独立配置'), confirmText: t('删除'), destructive: true,
     })) return
-    if (await editor.remove()) onScope('')
+    await editor.remove()
   }
   const renderProvider = (id: string) => <RoutingProviderCard key={id} id={id} profile={profile} workspace={workspace} scope={scope} now={now}
     index={participating.indexOf(id)} first={orderingPeers(id)[0] === id} last={orderingPeers(id).at(-1) === id}
-    included={included(id)} open={isOpen(id)} locked={locked} busy={editor.busy} query={query} drag={drag}
+    included={included(id)} open={isOpen(id)} locked={locked} busy={editor.busy} query={query} drag={drag} activity={activity}
     onOpen={open => setOpened(current => ({ ...current, [id]: open }))} onJoin={on => join(id, on)} onMove={direction => moveProvider(id, direction)}
     onMoveAccount={(key, direction) => moveAccount(id, key, direction)} onToggleAccount={key => {
       if (globalAccounts) {
@@ -127,7 +157,8 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
         return
       }
       mutate(next => { next.excludedAccounts = next.excludedAccounts.includes(key) ? next.excludedAccounts.filter(value => value !== key) : [...next.excludedAccounts, key] })
-    }} onAccount={onAccount} onSort={() => onSort(id)} onEnableGroup={globalAccounts ? on => enableGroup(id, on) : undefined} />
+    }} onOrderMode={scope && workspace.customized ? mode => setOrderMode(id, mode) : undefined}
+    onAccount={onAccount} onSort={() => onSort(id)} onEnableGroup={globalAccounts ? on => enableGroup(id, on) : undefined} />
   const groups = <section className='routing-groups-column'>
     <div className='routing-column-head'><RouteIcon name='accounts' size={14} /><b>{t('账号组')}</b><span>{globalAccounts
       ? t('{n} 个账号启用', { n: displayedAccounts.filter(account => account.enabled !== false).length })
@@ -142,9 +173,15 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
         ] : [{ label: t('全部移出'), disabled: locked || !participating.length, onClick: () => void removeAll() }]} />
       </div>
     </div>
-    <InputGroup className='routing-config-search'><InputGroupInput value={search} placeholder={t('搜索提供商或账号')} aria-label={t('搜索提供商或账号')}
-      onChange={event => setSearch(event.currentTarget.value)} /><InputGroupAddon><RouteIcon name='search' size={14} /></InputGroupAddon></InputGroup>
+    <SearchInput
+      className='routing-config-search'
+      value={search}
+      placeholder={t('搜索提供商或账号')}
+      aria-label={t('搜索提供商或账号')}
+      onValueChange={setSearch}
+    />
     <p className='routing-groups-hint'>{t('拖动把手或按 Alt + 方向键调整顺序，更多操作在右侧菜单。')}</p>
+    <RoutingRefreshError error={live.error} onRetry={live.refresh} />
     <div className='routing-config-listcol' data-route-scroll aria-busy={modelFilter.loading}>
       {modelFilter.loading ? <Empty><Spinner />{t('加载中…')}</Empty> : modelFilter.error ? <Empty>
         <p className='routing-config-error' role='alert'>{modelFilter.error}</p><Button variant='outline' size='sm' onClick={modelFilter.retry}>{t('重试')}</Button>
@@ -168,7 +205,7 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
   return <>
     <RoutingCanvasLayout title={scope ? t('模型路由') : t('全局默认')} groups={groups} globalAccounts={globalAccounts}
       note={scope ? t('仅影响此路由的后续请求') : t('账号启停与账号页同步，立即影响所有路由；策略与排序需保存。')}>
-      <div className='routing-config-card' data-route-source>
+      <div className='routing-config-card' data-route-source data-route-running={activity.running > 0 ? '' : undefined}>
         <div className='routing-config-card-scroll'>
           <header className='routing-config-head'><div><span className='routing-config-eyebrow'>{inherited ? t('继承全局') : scope ? t('独立配置') : t('默认规则')}</span><h2>{scope || t('全局默认')}</h2></div>
             <RoutingActions label={t('路由配置操作')} actions={[
@@ -187,7 +224,7 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
               onChange={value => mutate(next => { next.strategy = value === '__inherit' ? undefined : value })} /></div>
             <div className='routing-rule-field'><Label>{t('会话粘滞')}</Label><RoutingSelect label={t('会话粘滞')} value={profile.sticky || '__inherit'} disabled={locked}
               options={[...(scope ? [['__inherit', t('继承全局：{value}', { value: stickyLabel(workspace.globalSettings?.routingSticky) })] as [string, string]] : []),
-                ['auto', t('自动')], ['session', t('会话内')], ['turn', t('每轮')], ['off', t('关闭')]]}
+                ['auto', t('自动')], ['session', t('会话内')], ['turn', t('每轮')], ['off', t('已停用')]]}
               onChange={value => mutate(next => { next.sticky = value === '__inherit' ? undefined : value })} /></div>
             {!globalAccounts ? <div className='routing-rule-field routing-rule-wide'><Label>{t('参与方式')}</Label><RoutingSelect label={t('参与方式')} value={profile.providerScope || 'all'} disabled={locked}
               options={[['all', t('全部自动参与')], ['selected', t('仅加入的参与')]]} onChange={value => mutate(next => {
@@ -195,17 +232,73 @@ export function RoutingConfigPanel({ editor, scope, now, accountControl, onScope
               })} /></div> : null}
           </div>
           {!globalAccounts ? <p className='routing-config-note'>{profile.providerScope === 'all' ? t('新增提供商自动参与；移出本路由的不会自动加回。') : t('只有加入的提供商参与，新增提供商需要手动加入。')}</p> : null}
-          {!scope ? <RoutingModelFilter value={modelFilter.model} models={workspace.models} disabled={disabled} onChange={modelFilter.setModel} /> : null}
+          {!scope ? <RoutingModelFilter value={modelFilter.model} models={workspace.models} lastUsed={workspace.modelLastUsed} disabled={disabled} onChange={modelFilter.setModel} /> : null}
+          <RoutingPriorityRow
+            priority={profile.priority}
+            globalPriority={scope ? (workspace.globalSettings?.routingPriority || 'sticky') : undefined}
+            sticky={profile.sticky || workspace.globalSettings?.routingSticky || workspace.settings.routingSticky}
+            disabled={locked}
+            onOpen={() => setPriorityOpen(true)}
+          />
           <div className='routing-protection-summary'><RouteIcon name='shield' size={14} /><span>{t('全局保护设置')}</span>
-            <Badge variant='ghost' shape='tag'>{[workspace.settings.routingFailoverBackoff && t('失败退避'), workspace.settings.routingSink && t('限流垫底'), workspace.settings.routingBreakerEnabled && t('熔断保护')].filter(Boolean).join(' · ') || t('关闭')}</Badge>
+            <Badge variant='ghost' shape='tag'>{[workspace.settings.routingFailoverBackoff && t('失败退避'), workspace.settings.routingSink && t('限流垫底'), workspace.settings.routingBreakerEnabled && t('熔断保护')].filter(Boolean).join(' · ') || t('已停用')}</Badge>
             <Button variant='link' size='sm' disabled={editor.busy} onClick={() => onProtection(workspace)}>{t('设置')}</Button>
           </div>
+          {parallelSettings ? (() => {
+            const targetId = scope ? modelTargetId(scope) : ''
+            const eff = targetId ? effectiveParallelFor(parallelSettings, targetId) : null
+            const listed = targetId ? isTargetEnabled(parallelSettings, targetId) : false
+            const summaryText = globalAccounts
+              ? parallelSettings.enabled
+                ? t('已开启 · {n} 个模型启用', { n: parallelSettings.enabledTargets.length })
+                : t('未开启')
+              : eff?.enabled
+                ? t('{n} 路并发 · 补位 {m}{mode}', { n: eff.concurrency, m: eff.refillAttempts, mode: eff.isOverride ? t(' · 单独配置') : '' })
+                : listed && !parallelSettings.enabled
+                  ? t('已勾选 · 待开启总开关')
+                  : t('未开启')
+            return <div className='routing-protection-summary'><RouteIcon name='parallel' size={14} /><span>{t('并发请求')}</span>
+              <Badge variant={eff?.enabled ? 'brand' : 'ghost'} shape='tag'>{summaryText}</Badge>
+              <Button variant='link' size='sm' disabled={editor.busy} onClick={() => {
+                if (globalAccounts || !onSaveParallel) { onOpenParallel?.(); return }
+                setParallelError(''); setParallelDialogOpen(true)
+              }}>{globalAccounts ? t('管理') : t('配置')}</Button>
+            </div>
+          })() : null}
         </div>
         <RoutingDraftFooter dirty={dirty} inherited={inherited} busy={editor.busy} disabled={disabled || globalBlocked}
           error={[editor.error, globalAccounts && accountControl.error].filter(Boolean).join('；')} onDiscard={editor.discard} onSave={() => void save()} />
       </div>
     </RoutingCanvasLayout>
     <RoutingDragOverlay state={drag.state} />
+    {parallelDialogOpen && scope && parallelSettings && onSaveParallel ? <RoutingParallelTargetDialog
+      target={{ id: modelTargetId(scope), kind: 'model', label: scope, providerCount: participating.length, accountCount: participants.length }}
+      settings={parallelSettings}
+      busy={parallelBusy}
+      error={parallelError}
+      t={t}
+      onOpenOverview={onOpenParallel ? () => { setParallelDialogOpen(false); onOpenParallel() } : undefined}
+      onClose={() => { if (!parallelBusy) setParallelDialogOpen(false) }}
+      onSave={async (enabled, override) => {
+        setParallelBusy(true); setParallelError('')
+        try {
+          await onSaveParallel(modelTargetId(scope), enabled, override)
+          setParallelDialogOpen(false)
+        } catch (err) {
+          setParallelError(errorMessage(err))
+        } finally {
+          setParallelBusy(false)
+        }
+      }}
+    /> : null}
+    {priorityOpen ? <RoutingPriorityDialog
+      title={scope || t('全局默认')}
+      value={profile.priority}
+      globalValue={scope ? (workspace.globalSettings?.routingPriority || 'sticky') : undefined}
+      sticky={profile.sticky || workspace.globalSettings?.routingSticky || workspace.settings.routingSticky}
+      onChange={next => mutate(target => { target.priority = next })}
+      onClose={() => setPriorityOpen(false)}
+    /> : null}
     {legacyDialog ? <RoutingLegacyAccountsDialog legacy={legacyDialog} busy={accountControl.busy} error={accountControl.error}
       onClose={() => setLegacyDialog(null)} onConfirm={() => { void accountControl.convert(legacyDialog.revision).then(done => { if (done) setLegacyDialog(null) }) }} /> : null}
   </>

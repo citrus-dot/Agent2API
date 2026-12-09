@@ -19,7 +19,7 @@
 
 import type * as React from 'react'
 import type { AssetProbe, UpdateChannels, ForceUpdatePolicy, UpdateCapability, ServiceUpdateTask } from '../../../ui-shared/updates'
-import { assetMissingReason, githubErrorMessage, updateUnavailableReason } from '../../../ui-shared/updates'
+import { assetMissingReason, updateErrorMessage, updateUnavailableReason } from '../../../ui-shared/updates'
 export type { UpdateChannels, AssetProbe } from '../../../ui-shared/updates'
 // 代理池的共享类型与值前缀与账号页共用一份 —— 两处下拉的值域必须一致
 // （`pool:<id>`），各写一份迟早会漂移。accounts-shared 是纯类型 + 常量的
@@ -34,6 +34,7 @@ import { t } from '../i18n'
  *  后端在「仓库暂无发布版本」「版本号无法解析」等情形下会给 null */
 export type UpdateInfo = {
   updateCapability?: UpdateCapability
+  updateSource?: 'website'
   systemdTask?: ServiceUpdateTask | null
   serviceTask?: ServiceUpdateTask | null
   forceUpdate?: ForceUpdatePolicy | null
@@ -45,7 +46,7 @@ export type UpdateInfo = {
   notes?: string | null
   /** UTC 的 ISO 串 */
   publishedAt?: string | null
-  /** GitHub 发布页（外链，交给 openReleasePage 打开） */
+  /** 官网发布页（外链，交给 openReleasePage 打开） */
   pageUrl?: string | null
   prerelease?: boolean
   /** 可下载资产；没有资产时「下载并安装」不给 */
@@ -109,11 +110,18 @@ export function serviceUpdateTask(info: UpdateInfo | null | undefined): ServiceU
   return info?.serviceTask ?? info?.systemdTask ?? null
 }
 
+export function isRemoteDesktopTarget(info: UpdateInfo | null | undefined): boolean {
+  return Boolean(window.wbServerConnection) && info?.updateCapability?.mode === 'desktop'
+}
+
 export function isManualUpdate(info: UpdateInfo | null | undefined): boolean {
-  return info?.updateCapability?.installSupported === false
+  return isRemoteDesktopTarget(info) || info?.updateCapability?.installSupported === false
 }
 
 export function manualUpdateReason(info: UpdateInfo | null | undefined): string {
+  if (isRemoteDesktopTarget(info)) {
+    return t('远端运行的是桌面端，请前往该主机上的客户端完成更新。')
+  }
   if (!info?.updateCapability) return ''
   const reason = updateUnavailableReason(info.updateCapability, t)
   return info.updateCapability.deployment === 'docker'
@@ -160,8 +168,7 @@ export type DownloadTask = {
   received?: number
   total?: number
   percent?: number
-  selecting?: boolean
-  source?: string | null
+  preparing?: boolean
 }
 
 export type UpdateProxyChoice = {
@@ -171,19 +178,24 @@ export type UpdateProxyChoice = {
   config?: { source?: string; listenerUid?: string; proxyId?: string } | null
 } | null
 
-/** GitHub 令牌状态（`/api/update/token` 的返回）：**没有本体**，只有有没有、来自哪 */
-export type UpdateTokenStatus = {
-  filled?: boolean
-  /** 'stored'（界面保存）/ 'env'（环境变量）· null（没配） */
-  origin?: string | null
-  /** 已存令牌解不开时的原因（界面据此提示重新保存一次） */
-  error?: string | null
-  /** 仅 POST 有：是否落盘成功（false = 本次运行已生效，重启会丢） */
-  saved?: boolean
+export type InstallPreflight = {
+  activeRequests: number
+  activeConnections: number
+  activePlugins: number
+  totalActive: number
+  closing: boolean
+  downloadDir: string
 }
 
-import type { GithubAccessSettings, GithubAccessPatch } from '../../../ui-shared/github-access'
-export type { GithubAccessSettings } from '../../../ui-shared/github-access'
+export type InstallProgressEvent = {
+  phase: 'stopping' | 'draining' | 'flushing' | 'launching' | 'failed'
+  elapsedSec: number
+  activeRequests: number
+  activeConnections: number
+  activePlugins: number
+  blockers: string[]
+  detail?: string | null
+}
 
 /** 「软件更新」这一族用到的壳侧接口（见 bridge.rs 的「软件更新」一节） */
 export type UpdateBridge = {
@@ -198,15 +210,9 @@ export type UpdateBridge = {
     proxy?: UpdateProxyChoice
     saved?: boolean
   } | null | undefined>
-  getGithubAccess(): Promise<GithubAccessSettings | null | undefined>
-  setGithubAccess(payload: GithubAccessPatch): Promise<GithubAccessSettings | null | undefined>
-  /** GitHub 令牌状态（filled / origin，永不回显本体） */
-  getUpdateToken(): Promise<UpdateTokenStatus | null | undefined>
-  /** 保存 / 清除 GitHub 令牌（token 传 null = 清除） */
-  setUpdateToken(payload: { token: string | null }): Promise<UpdateTokenStatus | null | undefined>
   /** 「加入 beta 版」开关的读数（`/api/update/beta`）：只有 enabled 一个字段 */
   getUpdateBeta(): Promise<{ enabled?: boolean } | null | undefined>
-  /** 写「加入 beta 版」：true = 加入（此后检查把 GitHub 的预发布版一并纳入候选）。
+  /** 写「加入 beta 版」：true = 加入（此后检查把官网的预发布版一并纳入候选）。
    *  写响应里的 saved = 是否落盘成功（false = 本次运行已生效，重启回到原通道） */
   setUpdateBeta(payload: { enabled: boolean }): Promise<{
     enabled?: boolean
@@ -232,7 +238,13 @@ export type UpdateBridge = {
   runInstaller(
     path: string,
     restart: boolean,
+    force?: boolean,
   ): Promise<{ launched?: boolean; path?: string; restart?: boolean } | null | undefined>
+  getInstallPreflight?(): Promise<InstallPreflight | null | undefined>
+  openUpdateDownloadDir?(path?: string | null): Promise<{ opened?: boolean; path?: string } | null | undefined>
+  onInstallProgress?(
+    callback: (event: InstallProgressEvent) => void,
+  ): Promise<(() => void) | void> | (() => void) | void
   /* ── 容器内更新（Linux headless / Docker）：这两条只有网页桥实现 ──
    * 桌面壳没有它们（桌面的安装是 runInstaller 跑安装包），所以调用点都用
    * 可选调用 + selfUpdate 判定兜住。 */
@@ -249,6 +261,19 @@ export type UpdateBridge = {
   restartService?(): Promise<{ restarting?: boolean } | null | undefined>
   /** 打开外链的唯一出口（只放行 http(s)，见 commands.rs） */
   openReleasePage(url: string): Promise<{ url?: string } | null | undefined>
+  /* ── 桌面客户端独立更新（远端模式下由桌面壳直接执行，不经过远端服务器）── */
+  getClientUpdateStatus?(): Promise<UpdateInfo | null | undefined>
+  checkClientUpdate?(): Promise<UpdateInfo | null | undefined>
+  getClientUpdateChannels?(): Promise<UpdateChannels | null | undefined>
+  setClientUpdateChannels?(payload: Partial<Pick<UpdateChannels, 'stable' | 'beta'>>): Promise<UpdateChannels | null | undefined>
+  downloadClientUpdate?(payload: { url: string; name?: string }): Promise<DownloadTask | null | undefined>
+  clientUpdateProgress?(): Promise<DownloadTask | null | undefined>
+  cancelClientUpdate?(): Promise<{ canceled?: boolean } | null | undefined>
+  runClientInstaller?(
+    path: string,
+    restart: boolean,
+    force?: boolean,
+  ): Promise<{ launched?: boolean; path?: string; restart?: boolean } | null | undefined>
 }
 
 /**
@@ -266,6 +291,8 @@ export type SharedWindow = {
     toast?: (message: string, kind?: 'err' | 'ok') => void
     /** 把「有新版本」翻译成「设置」导航项上的「新」提示（app.js 的出口） */
     updateUpdateBadge?: (info: unknown) => void
+    /** 远端模式下桌面客户端独立检查结果的导航徽标出口 */
+    updateClientUpdateBadge?: (info: unknown) => void
     /** 切页：弹窗「去更新」要跳到设置页（与旧 app.js 的实现同一条路） */
     showPage?: (name: string, options?: { persist?: boolean }) => void
     /** 当前页标识：人已经在设置页时不弹窗（照抄旧 app.js 的判定） */
@@ -291,7 +318,7 @@ export function toast(message: string, kind?: 'err' | 'ok'): void {
 }
 
 export function errorMessage(error: unknown): string {
-  return githubErrorMessage(error, t, 'update')
+  return updateErrorMessage(error, t)
 }
 
 /** 外链白名单：只放行 http(s)（与后端 open_release_page 的口径一致，这里先挡一道） */
@@ -302,7 +329,7 @@ export function safeExternal(value: unknown): string {
 
 /**
  * 打开外链：一律交给系统默认浏览器。webview 里直接导航会白屏，而且本程序持有
- * 桥接权限，外部链接不该在应用内部打开（「更新设置」里的 GitHub 令牌页也走它）。
+ * 桥接权限，外部链接不该在应用内部打开。
  */
 export async function openExternal(url: string): Promise<void> {
   const target = safeExternal(url)
@@ -318,20 +345,15 @@ export async function openExternal(url: string): Promise<void> {
 }
 
 /**
- * 官方 QQ 群号（三个群）。加群弹窗里逐个显示并可复制；群 1、群 2 都已接近满员，
- * 加群时优先给群 3 —— 这条提示写在弹窗里，不在常量上。
+ * 官方 QQ 群号，加群弹窗逐个显示并可复制。
  *
- * 为什么不摆二维码：二维码是打进包里的静态图，换群 / 换码就得跟着发一次版。
- * 现在群号会变（群 1 满员、后续可能再开群），只留群号 + 复制按钮，改一个常量即可。
- *
- * 顺带记一笔：桌面版 QQ 能接的两条加群路子都坏在 QQ 自己那一层 —— `mqqapi://`
- * 的群名片 QQ NT 不认，`qm.qq.com/q/…` 那条分享链接只认 QQ 内置浏览器。所以
- * 这里只给群号（手打 / 复制到 QQ 搜索），不假装能一键跳转。
+ * 二维码是打进包里的静态图，换群 / 换码就得跟着发一次版，因此只保留群号。
+ * 桌面版 QQ 的群名片协议与分享链接无法可靠跳转，这里只给群号供 QQ 搜索。
  */
 export const QQ_GROUPS = [
-  { no: '1127656296', nearlyFull: true },
-  { no: '1130894674', nearlyFull: true },
-  { no: '1108276647', nearlyFull: false },
+  { no: '1127656296' },
+  { no: '1130894674' },
+  { no: '1108276647' },
 ] as const
 
 /**
@@ -342,6 +364,14 @@ export const QQ_GROUPS = [
 export const COMMUNITY_LINKS = [
   { id: 'telegram', url: 'https://t.me/+9gM8YPvgRL02NGRl' },
 ] as const
+
+/** Agent2API 官方网站与手机端各平台下载页（与官网 /downloads 路由参数一致） */
+export const OFFICIAL_WEBSITE_URL = 'https://agent2api.dev'
+
+export const MOBILE_DOWNLOAD_URLS = {
+  android: `${OFFICIAL_WEBSITE_URL}/downloads?platform=android`,
+  ios: `${OFFICIAL_WEBSITE_URL}/downloads?platform=ios`,
+} as const
 
 /** 更新日志正文：渲染交给 wbMarkdown（不重写它），只做缺失兜底 */
 export function markdownHtml(notes: string): string {
@@ -481,7 +511,7 @@ export function buildProxyPick(selection: ProxySelection): {
     items.push({
       value: `${POOL_VALUE_PREFIX}${item.id}`,
       label: poolItemLabel(item),
-      disabled: item.enabled === false,
+      disabled: item.enabled === false || Boolean(item.resolveError),
     })
   }
   if (selection.pool === null) {
@@ -498,7 +528,7 @@ export function buildProxyPick(selection: ProxySelection): {
   if (current === PROXY_OTHER_CURRENT) {
     // 现在没有对应的可选项（出口统一走池），但仍要显示出来 —— 它们照原样
     // 转发，用户想改就在这里选一条池条目或切回直连
-    const prefix = source === 'clash' ? t('Clash 出口：') : source === 'custom' ? t('自定义：') : ''
+    const prefix = source === 'clash' ? t('EasyClash 出口：') : source === 'custom' ? t('自定义：') : ''
     items.push({ value: PROXY_OTHER_CURRENT, label: `${prefix}${label}${broken ? t('（不可用）') : ''}` })
   } else if (source === 'pool' && !poolItems.some(item => `${POOL_VALUE_PREFIX}${item.id}` === current)) {
     // 后端解析失败的原因在 title 里
@@ -511,6 +541,6 @@ export function buildProxyPick(selection: ProxySelection): {
     broken,
     title: broken
       ? t('当前线路不可用：{error}；请重新选择代理或切回直连', { error: String(proxy?.error || '') })
-      : t('检查更新与下载安装包使用所选线路；未选择代理时先直连，失败后尝试 Clash Verge 混合端口；指定代理不可用时不会自动改走直连。'),
+      : t('检查更新与下载安装包使用所选线路；未选择代理时先直连，失败后尝试 EasyClash 混合端口；指定代理不可用时不会自动改走直连。'),
   }
 }
