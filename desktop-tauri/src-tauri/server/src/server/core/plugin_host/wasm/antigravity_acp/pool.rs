@@ -97,6 +97,7 @@ pub(super) struct LiveTurnHandles {
     pub event_rx: mpsc::UnboundedReceiver<AcpEvent>,
     pub mcp_call_rx: mpsc::UnboundedReceiver<(ToolCallRequest, oneshot::Sender<ToolCallResponse>)>,
     pub prompt_rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
+    pub sent_prompt: Vec<Value>,
     pub pending_tools: HashMap<String, oneshot::Sender<ToolCallResponse>>,
     pub usage_cursor: UsageCursor,
 }
@@ -486,7 +487,10 @@ pub(super) async fn spawn_acp_proc(
                 Some(STARTUP_TIMEOUT),
             )
             .await
-            .map_err(|e| acp_proto::classify_agy_error(&e.message))?;
+            .map_err(|e| {
+                let log_tail = acp_proto::read_log_tail(&log_file, 64 * 1024);
+                acp_proto::classify_agy_error_with_log(&e.message, log_tail.as_deref())
+            })?;
 
         let caps = &init["agentCapabilities"];
         let supports_images = caps
@@ -515,7 +519,10 @@ pub(super) async fn spawn_acp_proc(
                 Some(STARTUP_TIMEOUT),
             )
             .await
-            .map_err(|e| acp_proto::classify_agy_error(&e.message))?;
+            .map_err(|e| {
+                let log_tail = acp_proto::read_log_tail(&log_file, 64 * 1024);
+                acp_proto::classify_agy_error_with_log(&e.message, log_tail.as_deref())
+            })?;
         let session_id = session["sessionId"]
             .as_str()
             .filter(|s| !s.is_empty())

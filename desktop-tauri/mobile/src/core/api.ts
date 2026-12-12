@@ -61,9 +61,14 @@ export type Account = {
   proxy?: {
     source?: string
     id?: string
+    label?: string
     protocol?: string
     host?: string
     port?: number | null
+    config?: {
+      source?: string
+      proxyId?: string
+    } | null
   } | null
   maxConcurrent?: number
   maxRpm?: number
@@ -100,6 +105,7 @@ export type SessionPayload = {
   }
   providerIcons?: Record<string, string>
   claimVerificationProviders?: string[]
+  accountVerificationProviders?: string[]
   lastRequestModel?: string | null
   routedAccountId?: string | null
   defaultModel?: string | null
@@ -211,7 +217,7 @@ export function fetchAccountUsage(id: string): Promise<{ results?: UsageRow[] }>
 
 /* ─── 动态添加账号 ───────────────────────────────────────── */
 
-import type { Alicom4Config, GeetestConfig } from '../../../ui-shared/plugin-captcha-frames'
+import type { Alicom4Config, AliyunLoginConfig, GeetestConfig, LoginQr } from '../../../ui-shared/plugin-captcha-frames'
 
 export type DynamicLoginPromptOption = {
   value: string
@@ -236,6 +242,7 @@ export type DynamicLoginField = {
 export type SmsChallenge =
   | ({ type: 'geetest' } & GeetestConfig)
   | ({ type: 'alicom4' } & Alicom4Config)
+  | ({ type: 'aliyun' } & AliyunLoginConfig)
   | { type: 'external'; url: string }
 
 export type SmsConfig = {
@@ -248,7 +255,9 @@ export type SmsConfig = {
   codeMaxLength: number
   resendAfterSeconds: number
   expiresAfterSeconds: number
-  challenge?: { type: 'alicom4'; captchaId: string }
+  challenge?:
+    | { type: 'alicom4'; captchaId: string }
+    | ({ type: 'aliyun' } & AliyunLoginConfig)
 }
 
 export type DynamicLoginMethod = {
@@ -286,6 +295,7 @@ export type DynamicLoginStart = {
   flow?: string
   provider?: string
   methodIndex?: number
+  managedLogin?: boolean
   url?: string
   authUrl?: string
   instructions?: string
@@ -326,11 +336,39 @@ export type GenericInteractionStep = {
     optional: boolean
     options: Array<{ value: string; label: string }>
   }>
-  captcha?: GeetestConfig | Alicom4Config | null
-  qr?: { url: string; expiresAt: number } | null
+  captcha?: GeetestConfig | Alicom4Config | AliyunLoginConfig | null
+  qr?: LoginQr | null
 }
 
-export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep
+export type ManagedInteractionStep = {
+  id: string
+  type: 'managed'
+  provider: string
+  flow: string
+  methodIndex: number
+  status: 'preparing' | 'ready' | 'processing'
+  title: string
+  message: string
+  fields: []
+  expiresAt: number
+  remainingMs: number
+  captcha: null | {
+    engine: 'aliyun'
+    protocol: 'v2'
+    configId: string
+    prefix: string
+    sceneId: string
+    region: string
+  }
+  browser: null | {
+    url: string
+    browserMode: 'external' | 'embedded'
+    manualCallback: boolean
+    callbackInput: 'url'
+  }
+}
+
+export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep | ManagedInteractionStep
 
 export type DynamicLoginWait = {
   pending?: boolean
@@ -407,7 +445,7 @@ export function submitLoginInteraction(
 export function submitDynamicCallback(
   state: string,
   callbackUrl: string,
-): Promise<{ accountId?: string; accepted?: boolean; hint?: string }> {
+): Promise<{ accountId?: string; accepted?: boolean; retryable?: boolean; nextUrl?: string; hint?: string }> {
   return apiCall('/api/session/login/callback', {
     method: 'POST',
     body: { state, callbackUrl },

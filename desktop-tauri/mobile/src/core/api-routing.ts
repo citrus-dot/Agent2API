@@ -9,21 +9,31 @@ export type {
   ErrorKind,
   ErrorPolicyView,
   ErrorRule,
+  ErrorRuleScene,
   ErrorSettings,
   PluginErrorRule,
   ProviderRuleEntry,
+  RateLimitMatchMode,
 } from '../../../ui-shared/routing-errors-types'
 
 export {
   actionLabels,
+  autoRuleName,
   cooldownSummary,
+  describeRulePlain,
   errorPolicyValidation,
   kindLabels,
   matchesPluginRuleOverride,
   mergeProviderRules,
+  providerRuleSummary,
+  rateMatchModeOf,
   ruleLabel,
+  rulePresets,
+  ruleSceneOf,
+  sceneOptions,
   scopeLabels,
   toErrorRule,
+  upsertErrorOverride,
 } from '../../../ui-shared/routing-errors-types'
 
 export type {

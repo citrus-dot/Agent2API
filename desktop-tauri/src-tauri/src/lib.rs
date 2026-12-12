@@ -682,6 +682,7 @@ pub fn run() {
             commands::pick_folder,
             commands::pick_agent_config_file,
             desktop_client::pick_desktop_client,
+            desktop_client::pick_bun_executable,
             commands::get_app_settings,
             graphics::get_graphics_settings,
             graphics::save_graphics_settings,
@@ -710,6 +711,10 @@ pub fn run() {
             client_update::client_update_check,
             client_update::client_update_get_channels,
             client_update::client_update_set_channels,
+            client_update::client_update_get_schedule,
+            client_update::client_update_set_schedule,
+            client_update::client_update_get_proxy,
+            client_update::client_update_set_proxy,
             client_update::client_update_download,
             client_update::client_update_progress,
             client_update::client_update_cancel,
@@ -877,6 +882,7 @@ pub fn run() {
             if remote::remote() {
                 startup::stop(); // 纯客户端不初始化本机数据库、插件、定时任务或监听端口。
                 remote::client_collectors_sync::spawn_background_loop();
+                client_update::spawn_background_loop(handle.clone());
                 return Ok(());
             }
 

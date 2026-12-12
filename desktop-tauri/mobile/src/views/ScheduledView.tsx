@@ -11,6 +11,7 @@ import {
   stopTaskJob,
   triggerTaskJobAction,
   updateTaskJob,
+  updateTaskPluginCaptchaPermission,
   updateTaskPluginNotifyPermission,
 } from '../core/api-task-plugins'
 import { locale, t } from '../core/i18n'
@@ -343,12 +344,23 @@ export function ScheduledView() {
     }
   }
 
+  const handleToggleCaptcha = async (plugin: TaskPlugin, allowed: boolean) => {
+    try {
+      await updateTaskPluginCaptchaPermission(plugin.id, allowed)
+      await loadData()
+      store.toast(allowed ? t('已开启人机验证权限') : t('已关闭人机验证权限'), 'success')
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('更新权限失败'), 'danger')
+    }
+  }
+
   const isSubPage = !navTabs.includes('scheduled')
   const draftPlugin = draft ? pluginMap.get(draft.pluginId) : undefined
   const selectedProxyLabel = formatTaskProxyLabel(draft?.proxyId || '', proxies, t)
   const proxyPickerOptions = useMemo(() => {
     const items: PickerOption[] = [
-      { value: '__direct__', label: t('直连（不使用代理）') },
+      { value: '__system__', label: t('系统代理') },
+      { value: 'direct', label: t('直连') },
       ...proxies.map(p => {
         const address = formatTaskProxyAddress(p)
         const subtitle = [
@@ -365,7 +377,7 @@ export function ScheduledView() {
         }
       }),
     ]
-    if (draft?.proxyId && !proxies.some(p => p.id === draft.proxyId)) {
+    if (draft?.proxyId && draft.proxyId !== 'direct' && draft.proxyId !== 'system' && !proxies.some(p => p.id === draft.proxyId)) {
       items.push({
         value: draft.proxyId,
         label: `${draft.proxyId}${t('（不可用）')}`,
@@ -690,6 +702,19 @@ export function ScheduledView() {
                   }
                 />
               ) : null}
+              {draftPlugin?.declaresCaptcha ? (
+                <ListItem
+                  icon='shield'
+                  title={t('允许弹出人机验证')}
+                  subtitle={t('运行时可请求当前界面弹出阿里云、极验或极验 4 代人机验证')}
+                  trailing={
+                    <CommonSwitch
+                      checked={draftPlugin.captchaAllowed !== false}
+                      onChange={next => void handleToggleCaptcha(draftPlugin, next)}
+                    />
+                  }
+                />
+              ) : null}
             </ListGroup>
 
             {draftPlugin ? (
@@ -848,10 +873,10 @@ export function ScheduledView() {
       <PickerSheet
         open={pickerKind === 'proxy'}
         title={t('选择网络代理')}
-        value={draft?.proxyId || '__direct__'}
+        value={!draft?.proxyId || draft.proxyId === 'system' ? '__system__' : draft.proxyId}
         options={proxyPickerOptions}
         onSelect={next => {
-          setDraft(prev => prev ? { ...prev, proxyId: next === '__direct__' ? '' : next } : prev)
+          setDraft(prev => prev ? { ...prev, proxyId: next === '__system__' ? '' : next } : prev)
           setPickerKind(null)
         }}
         onClose={() => setPickerKind(null)}

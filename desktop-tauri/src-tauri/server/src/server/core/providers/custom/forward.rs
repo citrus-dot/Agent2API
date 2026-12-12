@@ -59,7 +59,9 @@ pub(crate) async fn forward(
     native_protocol: Option<WireProtocol>,
     client_headers: &HeaderMap,
     route_model: Option<&str>,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
+    system_proxy_when_unset: bool,
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
@@ -69,7 +71,11 @@ pub(crate) async fn forward(
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
         GatewayError::with_status(503, format!("自定义提供商不存在: {}", provider_id.trim()))
     })?;
-    let requested_model = route_model.or_else(|| body.get("model").and_then(Value::as_str));
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .or(route_model);
     let protocol_owned = custom_providers::effective_protocol_of_provider(&provider, requested_model);
     let protocol = protocol_owned.as_str();
     // ── 协议分派（见模块头）────────────────────────────────────
@@ -164,7 +170,7 @@ pub(crate) async fn forward(
         }
         return Box::pin(native::forward(
             native_protocol, provider_id, account_id, &credential.api_key, user_agent,
-            &base_url, &quirks, body, route_model, client_headers, proxy, stream, telemetry, slot, connections,
+            &base_url, &quirks, body, route_model, inherit_default_reasoning, client_headers, proxy, system_proxy_when_unset, stream, telemetry, slot, connections,
         ))
         .await;
     }
@@ -179,7 +185,9 @@ pub(crate) async fn forward(
             &quirks,
             body,
             route_model,
+            inherit_default_reasoning,
             proxy,
+            system_proxy_when_unset,
             stream,
             telemetry,
             slot,
@@ -227,7 +235,7 @@ pub(crate) async fn forward(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (mut outbound, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model);
+    let (mut outbound, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, inherit_default_reasoning);
     // 客户端形态伪装（OpenCode 免费档）：补桩工具。未开启时不碰请求体。
     // 放在 `rewrite_body` 之后、序列化之前 —— 会话种子取自**改写后**的体，
     // 与最终发出去的字节同源（模型名换了不影响 messages，两种取法等价，
@@ -268,17 +276,17 @@ pub(crate) async fn forward(
         &format!(
             "POST {url} model={} stream={stream} account={account_id} 出口={}{}",
             if outbound_model.is_empty() { "(默认)" } else { outbound_model },
-            describe_proxy(proxy.as_ref()),
+            describe_proxy(proxy.as_ref(), system_proxy_when_unset),
             if quirks.emulate_opencode { " 伪装=opencode" } else { "" },
         ),
     );
+    let system_proxy = proxy.is_none() && system_proxy_when_unset;
     let transport = TransportRequest {
         url,
         headers,
         payload,
         proxy,
-        // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
-        system_proxy_when_unset: false,
+        system_proxy_when_unset: system_proxy,
     };
     let response = send_chat_request(&transport)
         .await
@@ -560,7 +568,9 @@ async fn forward_translated(
     quirks: &ProviderQuirks,
     body: &Value,
     route_model: Option<&str>,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
+    system_proxy_when_unset: bool,
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
@@ -576,7 +586,7 @@ async fn forward_translated(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (mut outbound_chat, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model);
+    let (mut outbound_chat, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, inherit_default_reasoning);
     // 客户端形态伪装：与 chat 分支同一时机（改写后、翻译前）—— 桩工具要由
     // 转换器一起翻成上游协议的形态（anthropic 的 tools 数组）；Go 面不改请求体
     quirks.apply_emulation_to_body(&mut outbound_chat, base_url);
@@ -716,16 +726,16 @@ async fn forward_translated(
             "POST {url} protocol={} model={} stream={stream} account={account_id} 出口={}",
             kind.label(),
             if wire_model.is_empty() { "(默认)" } else { &wire_model },
-            describe_proxy(proxy.as_ref()),
+            describe_proxy(proxy.as_ref(), system_proxy_when_unset),
         ),
     );
+    let system_proxy = proxy.is_none() && system_proxy_when_unset;
     let transport = TransportRequest {
         url,
         headers,
         payload,
         proxy,
-        // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
-        system_proxy_when_unset: false,
+        system_proxy_when_unset: system_proxy,
     };
     let response = send_chat_request(&transport)
         .await
@@ -807,20 +817,42 @@ fn strip_assistant_reasoning<'a>(body: &'a Value, provider: &Value, protocol: &s
 ///
 /// `rewrite` 是 SSE/聚合的 model 回写参数：请求带了 model 才给 ——
 /// 客户端没点名模型时（上游用自家默认）没有「回写成什么」的答案。
-fn rewrite_for_route(body: &Value, provider_id: &str, requested: &str, route_model: Option<&str>) -> (Value, Option<ModelRewrite>) {
+fn rewrite_for_route(
+    body: &Value,
+    provider_id: &str,
+    requested: &str,
+    route_model: Option<&str>,
+    inherit_default_reasoning: bool,
+) -> (Value, Option<ModelRewrite>) {
     if let Some(client_model) = route_model {
-        // 组内模型已由请求快照选定，不再经同名映射改写。
-        return (body.clone(), Some(ModelRewrite { requested: client_model.to_string() }));
+        // 组内模型已由请求快照选定，不再经同名映射改写；
+        // 但走路由分组时仍应继承该默认模型在模型管理中绑定的思考等级（视觉兼容直派则保留其显式指定档位）。
+        if !inherit_default_reasoning || requested.is_empty() {
+            return (body.clone(), Some(ModelRewrite { requested: client_model.to_string() }));
+        }
+        let (wire_model, reasoning) = custom_providers::direct_wire_model_for(provider_id, requested);
+        return apply_rewrite(body, provider_id, requested, wire_model, reasoning, client_model);
     }
     rewrite_body(body, provider_id, requested)
 }
 
 fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Option<ModelRewrite>) {
-    let mut outbound = body.clone();
     if requested.is_empty() {
-        return (outbound, None);
+        return (body.clone(), None);
     }
     let (wire_model, reasoning) = custom_providers::wire_model_for(provider_id, requested);
+    apply_rewrite(body, provider_id, requested, wire_model, reasoning, requested)
+}
+
+fn apply_rewrite(
+    body: &Value,
+    provider_id: &str,
+    requested: &str,
+    wire_model: String,
+    reasoning: Option<String>,
+    client_model: &str,
+) -> (Value, Option<ModelRewrite>) {
+    let mut outbound = body.clone();
     let current = outbound
         .get("model")
         .and_then(Value::as_str)
@@ -871,7 +903,7 @@ fn rewrite_body(body: &Value, provider_id: &str, requested: &str) -> (Value, Opt
     (
         outbound,
         Some(ModelRewrite {
-            requested: requested.to_string(),
+            requested: client_model.to_string(),
         }),
     )
 }
@@ -958,10 +990,11 @@ fn reset_text_at(reset_at: i64) -> String {
 
 /// 出口的可读描述（与 `upstream::describe_proxy` 同口径；那一个是
 /// `pub(super)`，为了一行 verbose 日志不值得放宽 —— 留一份两行实现）。
-pub(super) fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
+pub(super) fn describe_proxy(proxy: Option<&ResolvedProxy>, system_proxy: bool) -> String {
     match proxy {
         Some(proxy) if !proxy.label.is_empty() => proxy.label.clone(),
         Some(proxy) => proxy.host.clone(),
+        None if system_proxy => "系统代理".to_string(),
         None => "直连".to_string(),
     }
 }
