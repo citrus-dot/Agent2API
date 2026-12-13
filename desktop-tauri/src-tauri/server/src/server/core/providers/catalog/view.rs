@@ -9,9 +9,9 @@ use crate::server::core::capability;
 use crate::server::core::key_scope::{self, KeyScope};
 use crate::server::core::model_meta;
 use crate::server::core::model_rules;
-use crate::server::core::models::{list_item, list_response_from, model_id, suggest_from};
+use crate::server::core::models::{list_response_from, model_id, suggest_from};
 
-use super::routing::{builtin_target, entry_id_in_manifest, providers_for_model_with};
+use super::routing::{builtin_target, entry_id_in_manifest, providers_for_model_with, split_provider_prefixed_model};
 use super::{active_manifests, aggregate_source, all_provider_ids, managed_manifests, manifest_for_provider, refresh_meta_for_provider};
 
 /// 一家会对外广告哪些名字：清单里原生的上游 id + **已启用**的映射别名。
@@ -66,7 +66,15 @@ fn public_builtin_items(active: &[(String, Vec<Value>)]) -> Vec<(String, Value)>
         for name in names {
             let Some(wire) = builtin_target(&rules, provider, manifest, &name) else { continue };
             let Some(upstream) = manifest.iter().find(|item| model_id(item) == wire.model) else { continue };
-            let mut item = list_item(upstream, provider);
+            let custom_owned_by = rules
+                .binding(provider, &name, &wire.model)
+                .and_then(|mapping| mapping.owned_by.as_deref());
+            let owned_by = crate::server::core::models::resolve_owned_by(
+                &name,
+                custom_owned_by,
+                provider,
+            );
+            let mut item = crate::server::core::models::list_item_with_owner(upstream, provider, &owned_by);
             if let Some(index) = claimed.get(&name.to_lowercase()).copied() {
                 let existing = &mut result[index].1;
                 if item.get("supports_image_generation").and_then(Value::as_bool) == Some(true)
@@ -99,6 +107,65 @@ fn public_builtin_items(active: &[(String, Vec<Value>)]) -> Vec<(String, Value)>
         }
     }
     result
+}
+
+/// 开关开启时，为活跃的内置/插件及自定义提供商额外生成 `<中文显示名>/<模型名>` 条目（保留原有无前缀模型）。
+fn provider_prefixed_items(
+    store: &AccountStore,
+    scope: Option<&KeyScope>,
+    active_builtin: &[(String, Vec<Value>)],
+    allowed_account_providers: Option<&HashSet<String>>,
+    claimed: &mut HashSet<String>,
+) -> Vec<(String, Value)> {
+    if !crate::server::config::routing_settings().provider_prefixed_models {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push_prefixed = |provider: &str, mut item: Value| {
+        let raw_id = model_id(&item);
+        if raw_id.is_empty() {
+            return;
+        }
+        let label = super::super::label_of(provider);
+        let prefix = label.trim();
+        if prefix.is_empty() {
+            return;
+        }
+        let prefixed_id = format!("{prefix}/{raw_id}");
+        if !key_scope::allows_model(scope, &prefixed_id) && !key_scope::allows_model(scope, &raw_id) {
+            return;
+        }
+        if !claimed.insert(prefixed_id.to_lowercase()) {
+            return;
+        }
+        if let Some(object) = item.as_object_mut() {
+            object.insert("id".to_string(), Value::String(prefixed_id.clone()));
+            object.insert("name".to_string(), Value::String(prefixed_id));
+            object.insert("is_default".to_string(), Value::Bool(false));
+        }
+        out.push((provider.to_string(), item));
+    };
+
+    for (provider, manifest) in active_builtin {
+        let items = public_builtin_items(&[(provider.clone(), manifest.clone())]);
+        for (_, item) in items {
+            push_prefixed(provider, item);
+        }
+    }
+    for (provider, models) in super::super::custom::catalog_providers(store) {
+        if !key_scope::allows_provider(scope, &provider) {
+            continue;
+        }
+        if allowed_account_providers
+            .is_some_and(|allowed| !allowed.contains(&provider.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        for model in models {
+            push_prefixed(&provider, crate::server::core::models::list_item(&model, &provider));
+        }
+    }
+    out
 }
 
 pub fn models_response(store: &AccountStore, scope: Option<&KeyScope>) -> Value {
@@ -141,6 +208,21 @@ pub(super) fn models_response_with_active(
         .collect();
     let builtin_count = data.len();
     super::super::custom::append_models_response(store, scope, &mut data);
+    if crate::server::config::routing_settings().provider_prefixed_models {
+        let mut claimed: HashSet<String> = data
+            .iter()
+            .map(|item| model_id(item).to_lowercase())
+            .collect();
+        for (_, item) in provider_prefixed_items(
+            store,
+            scope,
+            &active,
+            allowed_account_providers.as_ref(),
+            &mut claimed,
+        ) {
+            data.push(item);
+        }
+    }
     crate::server::core::routing_groups::append_public(store, scope, &mut data);
     let source = if data.len() > builtin_count { "aggregate" } else { source };
     list_response_from(data, source, refreshed_at)
@@ -199,17 +281,76 @@ pub fn upstream_model_ids(store: &AccountStore) -> Vec<String> {
 }
 
 pub fn advertised_manifest_contains(store: &AccountStore, model: &str) -> bool {
-    super::validation_snapshot(store).models.iter().any(|id| id.eq_ignore_ascii_case(model))
+    let snapshot = super::validation_snapshot(store);
+    if snapshot.models.iter().any(|id| id.eq_ignore_ascii_case(model)) {
+        return true;
+    }
+    // 兼容英文提供商标识前缀（例如 `raccoon/xxx` 对应目录里广告的 `小浣熊/xxx`）
+    if let Some((target_provider, inner_model)) = split_provider_prefixed_model(model) {
+        let label = super::super::label_of(&target_provider);
+        let canonical = format!("{}/{inner_model}", label.trim());
+        if snapshot.models.iter().any(|id| id.eq_ignore_ascii_case(&canonical)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn suggest_advertised(store: &AccountStore, model: &str, limit: usize) -> Vec<String> {
     suggest_from(advertised_model_ids(store), model, limit)
 }
 
+pub fn models_with_provider(store: &AccountStore, scope: Option<&KeyScope>) -> Vec<(String, Value)> {
+    let active = active_manifests(store);
+    let allowed_account_providers: Option<HashSet<String>> =
+        scope.filter(|scope| scope.restricts_accounts()).map(|scope| {
+            store
+                .routing_snapshot()
+                .accounts
+                .iter()
+                .filter(|account| account.get("enabled") != Some(&Value::Bool(false)))
+                .filter(|account| {
+                    crate::server::core::routing::account_id(account)
+                        .is_some_and(|id| scope.allows_account(id))
+                })
+                .map(|account| {
+                    crate::server::core::routing::provider_of(account).to_ascii_lowercase()
+                })
+                .collect()
+        });
+    let active: Vec<_> = active.into_iter()
+        .filter(|(provider, _)| {
+            key_scope::allows_provider(scope, provider)
+                && allowed_account_providers
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&provider.to_ascii_lowercase()))
+        })
+        .collect();
+    let mut rows: Vec<(String, Value)> = public_builtin_items(&active).into_iter()
+        .filter(|(_, item)| key_scope::allows_model(scope, &model_id(item)))
+        .collect();
+    let mut claimed: HashSet<String> = rows.iter()
+        .map(|(_, item)| model_id(item).to_lowercase())
+        .collect();
+    rows.extend(super::super::custom::models_response_with_provider(store, scope, &mut claimed));
+    rows.extend(provider_prefixed_items(
+        store,
+        scope,
+        &active,
+        allowed_account_providers.as_ref(),
+        &mut claimed,
+    ));
+    let mut group_items: Vec<Value> = rows.iter().map(|(_, item)| item.clone()).collect();
+    let before = group_items.len();
+    crate::server::core::routing_groups::append_public(store, scope, &mut group_items);
+    for item in group_items.into_iter().skip(before) {
+        rows.push(("routing-group".to_string(), item));
+    }
+    rows
+}
+
 pub fn session_models(store: &AccountStore) -> Vec<Value> {
-    models_response(store, None).get("data").and_then(Value::as_array)
-        .cloned().unwrap_or_default().into_iter().map(|mut item| {
-            let provider = item.get("owned_by").and_then(Value::as_str).unwrap_or("").to_string();
+    models_with_provider(store, None).into_iter().map(|(provider, mut item)| {
             let is_default = item.get("is_default").cloned().unwrap_or(Value::Bool(false));
             if let Some(object) = item.as_object_mut() {
                 object.insert("providerLabel".to_string(), Value::String(super::super::label_of(&provider)));
@@ -233,11 +374,20 @@ pub fn models_by_provider(store: &AccountStore) -> Value {
         names.sort_by_key(|name| name.to_lowercase());
         map.insert(provider, json!(names));
     }
-    for group in crate::server::config::routing_profiles().groups.values() {
+    let profiles = crate::server::config::routing_profiles();
+    for group in profiles.groups.values() {
+        let names_for_group = std::iter::once(group.model.as_str()).chain(
+            group.exact_aliases().filter(|alias| {
+                profiles.group_for_exact_model(alias).is_some_and(|selected| selected.id == group.id)
+            }),
+        );
+        let names_for_group: Vec<_> = names_for_group.collect();
         for member in group.members.iter().filter(|member| member.included) {
             if let Some(names) = map.get_mut(&member.provider).and_then(Value::as_array_mut) {
-                if !names.iter().any(|name| name.as_str().is_some_and(|name| name.eq_ignore_ascii_case(&group.model))) {
-                    names.push(group.model.clone().into());
+                for &alias in &names_for_group {
+                    if !names.iter().any(|name| name.as_str().is_some_and(|name| name.eq_ignore_ascii_case(alias))) {
+                        names.push(alias.into());
+                    }
                 }
             }
         }
@@ -274,6 +424,7 @@ fn push_managed_model(
     mappings.push(json!({
         "alias": id, "target": id, "provider": provider, "enabled": enabled,
         "reasoning": default.and_then(|mapping| mapping.reasoning.clone()),
+        "ownedBy": default.and_then(|mapping| mapping.owned_by.clone()),
         "isDefault": true, "dangling": false, "carried": true,
     }));
     let mut aliases = Vec::new();
@@ -292,6 +443,7 @@ fn push_managed_model(
             mappings.push(json!({
                 "alias": effective.alias, "target": id, "provider": provider,
                 "enabled": rules.binding_enabled(provider, &effective.alias, &id, manifest), "reasoning": effective.reasoning,
+                "ownedBy": effective.owned_by,
                 "isDefault": false, "dangling": false, "carried": true,
             }));
         }
@@ -497,6 +649,7 @@ pub fn manage_view(store: &AccountStore) -> Value {
         mappings.push(json!({
             "alias": mapping.alias, "target": mapping.target, "provider": mapping.provider,
             "enabled": enabled, "reasoning": mapping.reasoning,
+            "ownedBy": mapping.owned_by,
             "isDefault": mapping.alias == mapping.target,
             "dangling": true, "carried": carried,
         }));

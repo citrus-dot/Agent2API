@@ -77,6 +77,14 @@ where
                     | "start_autoclaw_oauth_login"
                     | "login_state"
                     | "cancel_login"
+                    | "float_island_show"
+                    | "float_island_hide"
+                    | "float_island_toggle"
+                    | "float_island_is_visible"
+                    | "float_island_set_bounds"
+                    | "float_island_set_hitbox"
+                    | "float_island_open_main"
+                    | "float_island_open_web"
             )
         {
             invoke.resolver.reject("此操作仅适用于本机网关");
@@ -278,6 +286,8 @@ pub async fn server_action(
                     })?;
                     return Err(error);
                 }
+            } else {
+                crate::float_island::on_remote_server_changed(&app);
             }
             Ok(json!({"restart":restart,"page":page}))
         }

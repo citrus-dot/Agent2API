@@ -183,6 +183,27 @@ enum ResolveKind {
     Decision,
 }
 
+impl ResolveKind {
+    fn routing_group<'a>(
+        self,
+        profiles: &'a config::RoutingProfiles,
+        model: &str,
+    ) -> Option<&'a config::RoutingGroup> {
+        match self {
+            Self::Chat => {
+                // 开启供应商前缀路由且请求命中已知供应商前缀时，仅允许精确匹配路由组入口，
+                // 避免被其他路由组宽泛的前缀/后缀/包含规则劫持。
+                if crate::server::core::providers::catalog::split_provider_prefixed_model(model).is_some() {
+                    profiles.group_for_exact_model(model)
+                } else {
+                    profiles.group_for_model(model)
+                }
+            }
+            Self::Image | Self::Embedding | Self::Rerank | Self::Decision => profiles.group_for_exact_model(model),
+        }
+    }
+}
+
 pub fn resolve_model(
     state: &ServerState,
     payload: &mut Value,
@@ -261,7 +282,7 @@ fn resolve_model_for(
         // 白名单收窄：不限制时 `allowed` 恒真，等价于原逻辑（零行为差异）
         let allowed = |name: &str| key_scope::allows_model_or_group(scope, name);
         let models = default_model_catalog();
-        let fallback = if (config::routing_profiles().group_for_model(default_model).is_some() || default_model_usable(default_model)) && allowed(default_model) {
+        let fallback = if (kind.routing_group(&config::routing_profiles(), default_model).is_some() || default_model_usable(default_model)) && allowed(default_model) {
             Some(default_model.to_string())
         } else {
             models
@@ -313,9 +334,9 @@ fn resolve_model_for(
     }
     let mut requested_model = model_field_text(payload);
     // 空路由也是已登记入口；权限照常检查，具体不可用原因交给组内选路报告。
-    if let Some(group) = config::routing_profiles().group_for_model(&requested_model) {
-        if !key_scope::allows_routing_group(scope, &group.id, &group.model) {
-            return Err(GatewayError::with_status(404, "此路由组不在网关 Key 的绑定路由组或可用模型列表里").with_code("model_not_found"));
+    if let Some(group) = kind.routing_group(&config::routing_profiles(), &requested_model) {
+        if !key_scope::allows_routing_group(scope, &group.id, &requested_model) {
+            return Err(GatewayError::with_status(404, "此路由组不在网关 Key 的允许访问范围内").with_code("model_not_found"));
         }
         if kind == ResolveKind::Image { return Err(GatewayError::bad_request("对话路由组不能用于图片生成")); }
         if kind == ResolveKind::Embedding { return Err(GatewayError::bad_request("对话路由组不能用于嵌入向量请求")); }
@@ -374,9 +395,9 @@ fn resolve_model_for(
     }
     if !requested_model.is_empty() && !key_scope::allows_model(scope, &requested_model) {
         let message = if scope.is_some_and(KeyScope::restricts_routing_groups) {
-            format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的绑定路由组或可用模型列表里")
+            format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的允许访问范围内")
         } else {
-            format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的可用模型列表里")
+            format!("模型 '{requested_model}' 不可用：已被这把网关 Key 的模型名单限制")
         };
         return Err(GatewayError::with_status(404, message).with_code("model_not_found"));
     }
@@ -530,6 +551,7 @@ pub fn user_agent_of(headers: &axum::http::HeaderMap) -> String {
 pub fn request_source(
     headers: &axum::http::HeaderMap,
     identity: Option<axum::extract::Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    client_ip: Option<axum::extract::Extension<crate::server::request_stats::RequestClientIp>>,
 ) -> crate::server::request_stats::RequestSource {
     let behavior_client = crate::server::core::client::classify(
         headers.get(header::USER_AGENT).and_then(|value| value.to_str().ok()).unwrap_or(""),
@@ -542,6 +564,7 @@ pub fn request_source(
     );
     crate::server::request_stats::RequestSource {
         client,
+        client_ip: client_ip.map(|axum::extract::Extension(ip)| ip.0).unwrap_or_default(),
         api_key: identity.map(|axum::extract::Extension(identity)| identity).unwrap_or_default(),
         evidence: Some(evidence),
         behavior_client,

@@ -29,7 +29,7 @@ import { t } from '../i18n'
 /* ─── 类型 ───────────────────────────────────── */
 
 export type Align = 'left' | 'center' | 'right'
-type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align }
+type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align; legacyAlign?: Align }
 export type ColumnView = ColumnDecl & { align?: Align }
 type ColSettingsHandle = { apply<C extends { key: string }>(columns: C[]): (C & { align: Align })[] }
 type ColSettingsSpec = {
@@ -79,7 +79,7 @@ export type SharedWindow = {
   workbuddyDesktop?: {
     getModelManage(): Promise<ManageView | null | undefined>
     addModelMapping(
-      alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean, create?: boolean,
+      alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean, create?: boolean, ownedBy?: string,
     ): Promise<ManageView | null | undefined>
     removeModelMapping(alias: string, target: string, provider: string): Promise<ManageView | null | undefined>
     addCustomModel(provider: string, id: string): Promise<ManageView | null | undefined>
@@ -253,13 +253,13 @@ const COLUMNS_SCHEMA_VERSION = 2
 
 const COLUMNS: ColumnDecl[] = [
   { key: 'check', label: t('选择'), align: 'center' },
-  { key: 'model', label: t('上游模型'), desc: t('模型 ID、名称与非默认状态标'), locked: true },
-  { key: 'rate', label: t('倍率'), desc: t('单独展开积分倍率（默认已并入成本列）'), visible: false },
-  { key: 'pricing', label: t('成本'), desc: t('单价、计价来源与积分倍率') },
-  { key: 'visibility', label: t('可见性'), desc: t('官方是否展示（不展示默认已在名称旁标注）'), visible: false },
-  { key: 'source', label: t('来源'), desc: t('远程 / 内置 / 手动（非远程默认已在名称旁标注）'), visible: false },
-  { key: 'spec', label: t('规格与能力'), desc: t('上下文窗口、最大输出与四项能力') },
-  { key: 'alias', label: t('模型映射'), desc: t('对外名称、开关与思考等级') },
+  { key: 'model', label: t('上游模型'), locked: true },
+  { key: 'rate', label: t('倍率'), align: 'center', legacyAlign: 'left', visible: false },
+  { key: 'pricing', label: t('成本'), align: 'center', legacyAlign: 'left' },
+  { key: 'visibility', label: t('可见性'), align: 'center', legacyAlign: 'left', visible: false },
+  { key: 'source', label: t('来源'), align: 'center', legacyAlign: 'left', visible: false },
+  { key: 'spec', label: t('规格与能力'), align: 'center', legacyAlign: 'left' },
+  { key: 'alias', label: t('模型映射') },
   { key: 'act', label: t('操作'), align: 'right', locked: true },
 ]
 
@@ -807,7 +807,7 @@ export function addMappingError(provider: string, alias: string, target: string)
 
 /** 开关 / 新增 / 改一条绑定（alias == target 时即该模型的默认绑定） */
 export async function writeBinding(
-  provider: string, alias: string, target: string, change: { reasoning?: string; enabled?: boolean; create?: boolean },
+  provider: string, alias: string, target: string, change: { reasoning?: string; ownedBy?: string; enabled?: boolean; create?: boolean },
 ): Promise<unknown> {
   if (change.create) {
     const error = addMappingError(provider, alias, target)
@@ -816,7 +816,7 @@ export async function writeBinding(
   if (customSource.isCustom(provider)) return customSource.setBinding(provider, alias, target, { ...change, create: change.create ?? false })
   const api = shared().workbuddyDesktop
   if (!api) throw new Error(t('后端桥不可用'))
-  return enqueueWrite(() => api.addModelMapping(alias, target, provider, change.reasoning, change.enabled, change.create ?? false))
+  return enqueueWrite(() => api.addModelMapping(alias, target, provider, change.reasoning, change.enabled, change.create ?? false, change.ownedBy))
 }
 
 export async function writeRemoveMapping(provider: string, alias: string, target: string): Promise<unknown> {
@@ -1149,6 +1149,18 @@ declare global {
  */
 export function levelOf(alias: unknown, target: unknown, provider: unknown): string {
   return reasoningOf(alias, target, provider)
+}
+
+export function ownedByOf(alias: unknown, target: unknown, provider: unknown): string {
+  const a = String(alias ?? '')
+  const tId = String(target ?? '').toLowerCase()
+  const p = String(provider ?? '').toLowerCase()
+  const hit = mappings().find(item =>
+    String(item.alias ?? '') === a
+    && String(item.target ?? '').toLowerCase() === tId
+    && String(item.provider ?? '').toLowerCase() === p,
+  ) as { ownedBy?: unknown } | undefined
+  return typeof hit?.ownedBy === 'string' ? hit.ownedBy.trim() : ''
 }
 
 /**

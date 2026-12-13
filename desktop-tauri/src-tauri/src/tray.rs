@@ -10,9 +10,11 @@
 //! 图标直接复用 `app.default_window_icon()`（即 tauri.conf.json 里配置的 bundle 图标），
 //! 不额外引入托盘专用图片资源。
 
+use std::sync::Mutex;
+
 use tauri::{
     AppHandle, Emitter, Manager,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
@@ -21,11 +23,29 @@ use crate::state::AppState;
 
 pub const TRAY_ID: &str = "main-tray";
 const MENU_SHOW: &str = "tray-show";
+const MENU_FLOAT_ISLAND: &str = "tray-float-island";
 const MENU_RESET_UI: &str = "tray-reset-ui";
 const MENU_CHECK_UPDATE: &str = "tray-check-update";
 const MENU_QUIT: &str = "tray-quit";
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const MENU_COMPATIBILITY: &str = "tray-compatibility";
+
+/// 保存当前托盘菜单中的悬浮窗勾选菜单项，便于显示/隐藏时即时同步打勾状态。
+static FLOAT_ISLAND_MENU_ITEM: Mutex<Option<CheckMenuItem<tauri::Wry>>> = Mutex::new(None);
+
+/// 同步托盘右键菜单中「显示灵动岛悬浮窗」的打勾状态。
+pub(crate) fn sync_float_island_checked(app: &AppHandle, checked: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Ok(guard) = FLOAT_ISLAND_MENU_ITEM.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_checked(checked);
+                return;
+            }
+        }
+        let _ = refresh_menu(&handle);
+    });
+}
 
 /// 同一份结构用于首次创建和语言切换；locale 快照保证一次重建内文案一致。
 fn build_menu(app: &AppHandle, locale: Locale) -> tauri::Result<Menu<tauri::Wry>> {
@@ -36,6 +56,25 @@ fn build_menu(app: &AppHandle, locale: Locale) -> tauri::Result<Menu<tauri::Wry>
         true,
         None::<&str>,
     )?;
+    let float_island_label = match locale {
+        Locale::ZhHans => "显示灵动岛悬浮窗",
+        Locale::ZhHant => "顯示靈動島懸浮窗",
+        Locale::Ja => "フローティングアイランドを表示",
+        Locale::Ko => "플로팅 아일랜드 표시",
+        Locale::PtBr => "Mostrar Ilha Flutuante",
+        Locale::En => "Show Float Island",
+    };
+    let float_island_item = CheckMenuItem::with_id(
+        app,
+        MENU_FLOAT_ISLAND,
+        float_island_label,
+        true,
+        crate::float_island::is_visible(app),
+        None::<&str>,
+    )?;
+    if let Ok(mut guard) = FLOAT_ISLAND_MENU_ITEM.lock() {
+        *guard = Some(float_island_item.clone());
+    }
     let reset_ui_item = MenuItem::with_id(
         app,
         MENU_RESET_UI,
@@ -71,6 +110,7 @@ fn build_menu(app: &AppHandle, locale: Locale) -> tauri::Result<Menu<tauri::Wry>
         app,
         &[
             &show_item,
+            &float_island_item,
             &reset_ui_item,
             &check_update_item,
             &compatibility_item,
@@ -81,7 +121,14 @@ fn build_menu(app: &AppHandle, locale: Locale) -> tauri::Result<Menu<tauri::Wry>
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Menu::with_items(
         app,
-        &[&show_item, &reset_ui_item, &check_update_item, &separator, &quit_item],
+        &[
+            &show_item,
+            &float_island_item,
+            &reset_ui_item,
+            &check_update_item,
+            &separator,
+            &quit_item,
+        ],
     )
 }
 
@@ -105,6 +152,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_SHOW => show_main_window(app),
+            MENU_FLOAT_ISLAND => crate::float_island::spawn_toggle(app),
             MENU_RESET_UI => crate::reset_main_window(app),
             MENU_CHECK_UPDATE => request_update_check(app),
             #[cfg(any(target_os = "linux", target_os = "windows"))]

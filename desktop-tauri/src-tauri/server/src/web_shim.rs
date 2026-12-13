@@ -2074,11 +2074,12 @@ pub fn shim_js() -> &'static str {
     setModelState: function (payload) { return call('POST', '/api/models/state', payload); },
     // 第 4 / 第 5 个参数（思考等级 / 映射开关）都按「有没有传」决定是否进请求体：
     // 后端按「请求体里有没有这个键」区分三态，undefined 的键不会进 JSON
-    addModelMapping: function (alias, target, provider, reasoning, enabled, create) {
+    addModelMapping: function (alias, target, provider, reasoning, enabled, create, ownedBy) {
       var payload = { alias: alias, target: target, provider: provider };
       if (reasoning !== undefined) payload.reasoning = reasoning;
       if (enabled !== undefined) payload.enabled = enabled;
       if (create !== undefined) payload.create = create;
+      if (ownedBy !== undefined) payload.ownedBy = ownedBy;
       return call('POST', '/api/models/mappings', payload);
     },
     removeModelMapping: function (alias, target, provider) {
@@ -2117,6 +2118,8 @@ pub fn shim_js() -> &'static str {
     getAccount: function (id) { return call('GET', '/api/accounts/' + encodeURIComponent(id)); },
     getAccountSorting: function () { return call('GET', '/api/accounts/sorting'); },
     saveAccountSorting: function (payload) { return call('PUT', '/api/accounts/sorting', payload || {}); },
+    getProviderGroups: function () { return call('GET', '/api/accounts/provider-groups'); },
+    saveProviderGroups: function (payload) { return call('PUT', '/api/accounts/provider-groups', payload || {}); },
     switchAccount: function (id) { return call('POST', '/api/accounts/current', { id: id }); },
     refreshAccountToken: function (id) { return call('POST', '/api/accounts/refresh', id ? { id: id } : {}); },
     removeAccount: function (id) { return call('DELETE', '/api/accounts/' + encodeURIComponent(id)); },
@@ -2141,6 +2144,9 @@ pub fn shim_js() -> &'static str {
     clearRateLimits: function (id, model, includeProvider) {
       return call('POST', '/api/accounts/' + encodeURIComponent(id) + '/rate-limits/clear',
         model ? { model: model } : { includeProvider: includeProvider === true });
+    },
+    revealAccountCredentials: function (id, payload) {
+      return call('POST', '/api/accounts/' + encodeURIComponent(id) + '/reveal-credentials', payload || {});
     },
     batchAccounts: function (payload) {
       payload = payload || {};
@@ -2252,7 +2258,10 @@ pub fn shim_js() -> &'static str {
       return call('GET', '/api/accounts/usage/snapshot' + (resultsRev ? '?resultsRev=' + encodeURIComponent(resultsRev) : ''));
     },
     getAccountConnections: function () { return call('GET', '/api/accounts/connections'); },
-    checkinAllAccounts: function (id) { return call('POST', '/api/accounts/checkin', id ? { id: id } : {}); },
+    checkinAllAccounts: function (arg) {
+      var body = typeof arg === 'string' ? { id: arg } : (arg && typeof arg === 'object' ? arg : {});
+      return call('POST', '/api/accounts/checkin', body);
+    },
     getCampaignRewards: function (id) {
       return call('GET', '/api/accounts/' + encodeURIComponent(String(id || '')) + '/campaigns');
     },
@@ -2586,6 +2595,7 @@ pub fn shim_js() -> &'static str {
         apiKey: options && options.apiKey,
         client: options && options.client,
         origin: options && options.origin,
+        view: options && options.view,
       }));
     },
     // 积分报表（按账号 × 天的实测积分消耗）。档位与 dates 的口径同上，

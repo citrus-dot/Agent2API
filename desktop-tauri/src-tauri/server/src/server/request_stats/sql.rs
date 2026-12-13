@@ -84,7 +84,7 @@ pub(super) const REQUEST_COLUMNS: &str = "id, ts, model, account_id, account_nam
      api_key_id, api_key_name, api_key_source, credit, client_evidence, \
      cache_creation_tokens, cache_creation_1h_tokens, cost_usd, privacy_hits, origin, \
      client_protocol, upstream_protocol, is_stream, reasoning_tokens, decode_tokens, decode_ms, decode_status, \
-     downstream_request_id, upstream_request_id";
+     downstream_request_id, upstream_request_id, client_ip";
 
 /// 列表页轻量查询列：跳过四个大 JSON 文本列，仅在 SQL 里判定极轻量布尔/字符串提示，
 /// 彻底省掉整页行上的 JSON 解析与超大对象序列化开销。
@@ -119,7 +119,7 @@ pub(super) const REQUEST_LIST_SELECT: &str = "row_id, id, ts, model, account_id,
           THEN COALESCE(json_array_length(sensitive_hits), 0) ELSE 0 END AS sensitive_hit_count, \
      CASE WHEN privacy_hits <> '' AND privacy_hits <> '[]' AND json_valid(privacy_hits) \
           THEN COALESCE(json_array_length(privacy_hits), 0) ELSE 0 END AS privacy_hit_count, decode_status, \
-     downstream_request_id, upstream_request_id";
+     downstream_request_id, upstream_request_id, client_ip";
 
 // `request_daily`（按天聚合）那一支的列常量、编解码与读-改-写语句在
 // `daily.rs` —— 两张表的语句分文件后各自独立演化。
@@ -190,6 +190,7 @@ pub(super) fn decode_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
             },
             evidence: serde_json::from_str::<crate::server::core::client::ClientEvidence>(&row.get::<_, String>(30)?).ok()
                 .filter(|evidence| !evidence.method.is_empty()),
+            client_ip: row.get::<_, Option<String>>(45)?.unwrap_or_default(),
             behavior_client: String::new(),
         },
         // 末列是 schema v23 加的（积分消耗）；旧行 / 没上报的行是 NULL ——
@@ -267,6 +268,7 @@ pub(super) fn decode_request_list(row: &rusqlite::Row<'_>) -> rusqlite::Result<R
         decode_status: row.get::<_, Option<String>>(50)?.unwrap_or_default(),
         downstream_request_id: row.get::<_, Option<String>>(51)?.unwrap_or_default(),
         upstream_request_id: row.get::<_, Option<String>>(52)?.unwrap_or_default(),
+        client_ip: row.get::<_, Option<String>>(53)?.unwrap_or_default(),
     })
 }
 
@@ -360,13 +362,14 @@ pub(super) struct FilteredSummary {
 /// `offset` / `limit` 是分页参数、不是筛选条件，所以不在这里。
 #[derive(Clone, PartialEq)]
 pub(super) struct FilterPlan {
-    /// `WHERE ...` 片段；无条件时为空串（直接拼在 FROM 后面）
+    /// `WHERE ...` 片段；始终包含 `log_cleared = 0`（直接拼在 FROM 后面）
     pub(super) where_sql: String,
     /// 与 `where_sql` 里的 `?` 一一对应的绑定值
     pub(super) binds: Vec<SqlValue>,
     pub(super) start: Option<i64>,
     pub(super) end: Option<i64>,
     pub(super) only_ts_or_empty: bool,
+    has_user_filter: bool,
     running_only: bool,
     implies_non_running: bool,
     model_union: Option<(String, String, Vec<SqlValue>)>,
@@ -404,6 +407,14 @@ impl FilterPlan {
         if let Some(want) = filter.client.as_deref() {
             has_non_ts_filter = true;
             push_rest("client = ?".to_string(), vec![SqlValue::Text(want.to_string())]);
+        }
+        if let Some(want) = filter.client_ip.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+            has_non_ts_filter = true;
+            if want == "__unknown__" {
+                push_rest("client_ip = ''".to_string(), Vec::new());
+            } else {
+                push_rest("client_ip = ?".to_string(), vec![SqlValue::Text(want.to_string())]);
+            }
         }
         if let Some(identity) = filter.api_key.as_deref().and_then(super::ApiKeyIdentity::from_filter) {
             has_non_ts_filter = true;
@@ -487,11 +498,10 @@ impl FilterPlan {
             push_rest(fragment.to_string(), Vec::new());
         }
 
-        let where_sql = if fragments.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", fragments.join(" AND "))
-        };
+        let has_user_filter = !fragments.is_empty();
+        fragments.push("log_cleared = 0".to_string());
+        rest_fragments.push("log_cleared = 0".to_string());
+        let where_sql = format!(" WHERE {}", fragments.join(" AND "));
         let running_only = matches!(status_filter, Some(super::report::StatusFilter::Running));
         let implies_non_running = filter.completed_only
             || matches!(
@@ -512,6 +522,7 @@ impl FilterPlan {
             start: filter.start,
             end: filter.end,
             only_ts_or_empty: !has_non_ts_filter,
+            has_user_filter,
             running_only,
             implies_non_running,
             model_union,
@@ -519,7 +530,7 @@ impl FilterPlan {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.where_sql.is_empty()
+        !self.has_user_filter
     }
 
     pub(super) fn is_running_only(&self) -> bool {
@@ -541,7 +552,7 @@ impl FilterPlan {
 
 /// 明细总条数（列表页的 `total` 读数用它）
 pub(super) fn count_all(conn: &Connection) -> rusqlite::Result<usize> {
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM requests WHERE log_cleared = 0", [], |row| row.get(0))?;
     Ok(count.max(0) as usize)
 }
 
@@ -646,9 +657,9 @@ pub(super) fn select_filter_options(
 /// 明细上建立大体积临时 B-tree。
 fn select_model_options(conn: &Connection, max: usize) -> rusqlite::Result<Vec<String>> {
     let sql = "SELECT name FROM (
-         SELECT model AS name, COUNT(*) AS n FROM requests WHERE model <> '' GROUP BY model
+         SELECT model AS name, COUNT(*) AS n FROM requests WHERE log_cleared = 0 AND model <> '' GROUP BY model
          UNION ALL
-         SELECT upstream_model AS name, COUNT(*) AS n FROM requests WHERE upstream_model <> '' GROUP BY upstream_model
+         SELECT upstream_model AS name, COUNT(*) AS n FROM requests WHERE log_cleared = 0 AND upstream_model <> '' GROUP BY upstream_model
        ) GROUP BY name ORDER BY SUM(n) DESC, name ASC LIMIT ?1";
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params![max as i64])?;
@@ -673,7 +684,7 @@ fn select_distinct_ordered(
     max: usize,
 ) -> rusqlite::Result<Vec<String>> {
     let sql = format!(
-        "SELECT {column} FROM requests WHERE {column} <> '' \
+        "SELECT {column} FROM requests WHERE log_cleared = 0 AND {column} <> '' \
          GROUP BY {column} ORDER BY COUNT(*) DESC, {column} ASC LIMIT ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -698,6 +709,7 @@ pub(super) fn source_filter_options(
         "SELECT grouped.client, CASE WHEN json_valid(r.client_evidence) \
          THEN COALESCE(json_extract(r.client_evidence, '$.clientName'), '') ELSE '' END \
          FROM (SELECT client, MAX(row_id) AS latest, COUNT(*) AS n FROM requests \
+         WHERE log_cleared = 0 \
          GROUP BY client ORDER BY n DESC, client LIMIT ?1) grouped \
          JOIN requests r ON r.row_id = grouped.latest ORDER BY grouped.n DESC, grouped.client",
     )?;
@@ -711,11 +723,12 @@ pub(super) fn source_filter_options(
         "SELECT api_key_id, api_key_source, \
          CASE WHEN api_key_source = 'key' AND api_key_id <> '' THEN \
            (SELECT r.api_key_name FROM requests r \
-            WHERE r.api_key_source = requests.api_key_source \
+            WHERE r.log_cleared = 0 \
+              AND r.api_key_source = requests.api_key_source \
               AND r.api_key_id = requests.api_key_id \
             ORDER BY r.ts DESC, r.row_id DESC LIMIT 1) \
          ELSE '' END \
-         FROM requests GROUP BY api_key_source, api_key_id \
+         FROM requests WHERE log_cleared = 0 GROUP BY api_key_source, api_key_id \
          ORDER BY COUNT(*) DESC, api_key_source, api_key_id LIMIT ?1",
     )?;
     let keys = stmt.query_map(params![max as i64], |row| {
@@ -732,11 +745,11 @@ pub(super) fn source_filter_options(
 ///
 /// 旧实现取的是内存数组（恒按 ts 升序）的首尾元素的 ts，与 `MIN` / `MAX` 等价。
 pub(super) fn min_ts(conn: &Connection) -> rusqlite::Result<Option<i64>> {
-    conn.query_row("SELECT MIN(ts) FROM requests", [], |row| row.get(0))
+    conn.query_row("SELECT MIN(ts) FROM requests WHERE log_cleared = 0", [], |row| row.get(0))
 }
 
 pub(super) fn max_ts(conn: &Connection) -> rusqlite::Result<Option<i64>> {
-    conn.query_row("SELECT MAX(ts) FROM requests", [], |row| row.get(0))
+    conn.query_row("SELECT MAX(ts) FROM requests WHERE log_cleared = 0", [], |row| row.get(0))
 }
 
 /// 分页取明细，**新在前**（`ORDER BY ts DESC, row_id DESC`）。
@@ -770,7 +783,7 @@ pub(super) fn select_detail_by_row_id(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![row_id])?;
     let Some(row) = rows.next()? else { return Ok(None); };
-    Ok(Some((row.get(45)?, decode_request(row)?)))
+    Ok(Some((row.get(46)?, decode_request(row)?)))
 }
 
 pub(super) fn select_detail_by_id(
@@ -785,7 +798,7 @@ pub(super) fn select_detail_by_id(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![id, ts])?;
     let Some(row) = rows.next()? else { return Ok(None); };
-    Ok(Some((row.get(45)?, decode_request(row)?)))
+    Ok(Some((row.get(46)?, decode_request(row)?)))
 }
 
 /// 取区间 `[from_ms, to_ms]` 内的**完整明细**，按写入顺序（ts 升序、同 ts 按 row_id）。
@@ -835,7 +848,7 @@ pub(super) const REQUEST_REPRICE_COLUMNS: &str = "id, ts, model, account_id, acc
      client, api_key_id, api_key_name, api_key_source, credit, client_evidence, \
      cache_creation_tokens, cache_creation_1h_tokens, cost_usd, '[]' AS privacy_hits, origin, \
      client_protocol, upstream_protocol, is_stream, reasoning_tokens, decode_tokens, decode_ms, decode_status, \
-     downstream_request_id, upstream_request_id";
+     downstream_request_id, upstream_request_id, client_ip";
 
 pub(super) fn select_between_with_row_id(
     conn: &Connection,
@@ -852,7 +865,7 @@ pub(super) fn select_between_with_row_id(
     let mut rows = stmt.query(params![from_ms, to_ms])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let row_id: i64 = row.get(45)?;
+        let row_id: i64 = row.get(46)?;
         out.push((row_id, decode_request(row)?));
     }
     Ok(out)
@@ -920,11 +933,11 @@ pub(super) fn insert_started_request(
     conn.execute(
         "INSERT INTO requests (id, ts, model, client_model, client_reasoning, status, \
          phase, phase_started_at, is_test, client, api_key_id, api_key_name, api_key_source, \
-         client_evidence, client_protocol, downstream_request_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'connecting', ?2, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         client_evidence, client_protocol, downstream_request_id, client_ip) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'connecting', ?2, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![id, ts, model, client_model, client_reasoning, is_test as i64,
             source.client, source.api_key.id, source.api_key.name, source.api_key.source,
-            source.evidence_json(), client_protocol, downstream_request_id],
+            source.evidence_json(), client_protocol, downstream_request_id, source.client_ip],
     )?;
     Ok(true)
 }
@@ -1072,7 +1085,7 @@ pub(super) fn update_running_request(
          cache_creation_tokens = ?30, cache_creation_1h_tokens = ?31, cost_usd = ?32, privacy_hits = ?33, \
          origin = ?34, client_protocol = ?35, upstream_protocol = ?36, \
          is_stream = ?37, reasoning_tokens = ?38, decode_tokens = ?39, decode_ms = ?40, decode_status = ?41, \
-         downstream_request_id = ?42, upstream_request_id = ?43 \
+         downstream_request_id = ?42, upstream_request_id = ?43, client_ip = ?44 \
          WHERE id = ?1 AND status = 0",
         params![
             entry.id,
@@ -1122,6 +1135,7 @@ pub(super) fn update_running_request(
             entry.decode_status,
             entry.downstream_request_id,
             entry.upstream_request_id,
+            entry.source.client_ip,
         ],
     )
 }
@@ -1151,10 +1165,10 @@ pub(super) fn insert_request(conn: &Connection, entry: &RequestEntry) -> rusqlit
          api_key_id, api_key_name, api_key_source, credit, client_evidence, \
          cache_creation_tokens, cache_creation_1h_tokens, cost_usd, privacy_hits, origin, \
          client_protocol, upstream_protocol, is_stream, reasoning_tokens, decode_tokens, decode_ms, decode_status, \
-         downstream_request_id, upstream_request_id) \
+         downstream_request_id, upstream_request_id, client_ip) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, \
-         ?37, ?38, ?39, ?40, ?41, ?42, ?43)",
+         ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44)",
         params![
             entry.id,
             entry.ts,
@@ -1199,12 +1213,74 @@ pub(super) fn insert_request(conn: &Connection, entry: &RequestEntry) -> rusqlit
             entry.decode_status,
             entry.downstream_request_id,
             entry.upstream_request_id,
+            entry.source.client_ip,
         ],
     )?;
     Ok(())
 }
 
 // ─── 明细：删除与裁剪 ───────────────────────────────────────
+
+/// 清理命中筛选的请求日志明细，同时保留报表所需的轻量统计列（不勾选「用量统计与报表」时使用）。
+///
+/// 若命中行本身已被标记 `stats_cleared = 1`，则直接物理删除；其余行标记 `log_cleared = 1`
+/// 并清空大文本/JSON 过程字段，释放空间的同时让报表模块所有图表保持完整。
+pub(super) fn hide_requests_from_logs(
+    conn: &Connection,
+    plan: &FilterPlan,
+) -> rusqlite::Result<usize> {
+    crate::server::db::invalidate_query_caches();
+    if plan.is_empty() {
+        conn.execute("DELETE FROM local_direct_refs", [])?;
+    } else {
+        let ref_sql = format!(
+            "DELETE FROM local_direct_refs WHERE request_id IN (SELECT id FROM requests{})",
+            plan.where_sql
+        );
+        conn.execute(&ref_sql, params_from_iter(plan.binds.iter()))?;
+    }
+    let del_sql = format!(
+        "DELETE FROM requests{} AND stats_cleared = 1",
+        plan.where_sql
+    );
+    let deleted = conn.execute(&del_sql, params_from_iter(plan.binds.iter()))?;
+    let upd_sql = format!(
+        "UPDATE requests SET log_cleared = 1, route = NULL, attempt_details = '', \
+         sensitive_hits = '', privacy_hits = '', \
+         downstream_request_id = '', upstream_request_id = ''{} AND stats_cleared = 0",
+        plan.where_sql
+    );
+    let hidden = conn.execute(&upd_sql, params_from_iter(plan.binds.iter()))?;
+    Ok(deleted + hidden)
+}
+
+/// 清空整个报表模块的数据（按天聚合、积分报表、已隐藏的统计底表行；保留在日志中的行标记 `stats_cleared = 1`）。
+pub(super) fn clear_reports_data(conn: &Connection) -> rusqlite::Result<()> {
+    crate::server::db::invalidate_query_caches();
+    super::daily::delete_all_daily(conn)?;
+    let _ = conn.execute("DELETE FROM credit_daily", []);
+    let _ = conn.execute("DELETE FROM credit_snapshots", []);
+    conn.execute("DELETE FROM requests WHERE log_cleared = 1", [])?;
+    conn.execute("UPDATE requests SET stats_cleared = 1 WHERE stats_cleared = 0", [])?;
+    Ok(())
+}
+
+/// 统计报表模块当前的数据规模（用于清理预览卡片展示）。
+pub(super) fn count_report_preview(conn: &Connection) -> rusqlite::Result<(usize, i64, usize)> {
+    let (daily_days, daily_tokens): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(tokens), 0) FROM request_daily",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let credit_rows: i64 = conn
+        .query_row(
+            "SELECT COALESCE((SELECT COUNT(*) FROM credit_daily), 0) + COALESCE((SELECT COUNT(*) FROM credit_snapshots), 0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    Ok((daily_days.max(0) as usize, daily_tokens.max(0), credit_rows.max(0) as usize))
+}
 
 /// 删除命中筛选的明细，返回删除条数。
 ///

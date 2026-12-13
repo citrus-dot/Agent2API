@@ -91,6 +91,7 @@ pub fn catalog_model(provider: &str, model: &str) -> Option<Value> {
 
 pub fn choices(store: &AccountStore) -> Vec<Value> {
     let accounts = store.routing_snapshot();
+    let rules = model_rules::shared();
     let mut ids: Vec<_> = accounts.accounts.iter().map(|account| routing::provider_of(account).to_string()).collect();
     ids.extend(providers::executable_provider_ids());
     ids.extend(custom_providers::list().iter().filter_map(|provider| provider.get("id").and_then(Value::as_str).map(str::to_string)));
@@ -98,6 +99,8 @@ pub fn choices(store: &AccountStore) -> Vec<Value> {
     let mut result = Vec::new();
     for provider in ids {
         if !super::account_store::store_view::account_visible(&provider) { continue; }
+        let custom_owner = custom_providers::get(&provider);
+        let account_count = accounts.accounts.iter().filter(|account| routing::provider_of(account) == provider).count();
         let models = manifest(&provider);
         let mut seen = HashSet::new();
         for item in models {
@@ -110,9 +113,10 @@ pub fn choices(store: &AccountStore) -> Vec<Value> {
             {
                 continue;
             }
+            let enabled = model_enabled_with(&rules, custom_owner.as_ref(), &provider, &model);
             result.push(json!({ "provider": provider, "providerLabel": providers::label_of(&provider), "model": model,
                 "name": item.get("name").and_then(Value::as_str).unwrap_or(&model), "capabilities": capability::effective(&item),
-                "accountCount": accounts.accounts.iter().filter(|account| routing::provider_of(account) == provider).count() }));
+                "accountCount": account_count, "enabled": enabled }));
         }
     }
     result
@@ -235,7 +239,8 @@ fn member_block_reason(
 pub fn project_with_vision(group: &RoutingGroup, accounts: &[Value], needs: &RequestNeeds, scope: Option<&KeyScope>,
     vision: Option<&config::vision_compat::VisionSettings>) -> GroupProjection {
     let mut result = GroupProjection::default();
-    let sorting = super::account_order::sorting(accounts, crate::server::logging::now_ms());
+    let account_refs: Vec<&Value> = accounts.iter().collect();
+    let sorting = super::account_order::sorting_for_routing(&account_refs, crate::server::logging::now_ms());
     let by_id: HashMap<_, _> = accounts.iter().filter_map(|account| routing::account_id(account).map(|id| (id, account))).collect();
     let rules = model_rules::shared();
     let provider_ids: HashSet<String> = group.members.iter().map(|member| member.provider.clone()).collect();
@@ -312,9 +317,11 @@ pub fn validate_members(group: &RoutingGroup, old: Option<&RoutingGroup>, accoun
 
 pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut Vec<Value>) {
     let accounts = store.routing_snapshot();
+    let profiles = config::routing_profiles();
     let rules = model_rules::shared();
-    for group in config::routing_profiles().groups.values() {
-        if !key_scope::allows_routing_group(scope, &group.id, &group.model) || data.iter().any(|item| model_id(item).eq_ignore_ascii_case(&group.model)) { continue; }
+    let mut entries = HashMap::new();
+    for group in profiles.groups.values() {
+        if !key_scope::allows_routing_group(scope, &group.id, &group.model) { continue; }
         let members: Vec<_> = group.members.iter().filter(|member| member.included && key_scope::allows_provider(scope, &member.provider)
             && provider_active(&member.provider)
             && model_enabled_with(&rules, custom_providers::get(&member.provider).as_ref(), &member.provider, &member.model)
@@ -322,15 +329,15 @@ pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut 
                 key_scope::allows_account(scope, id)
                     && accounts.accounts.iter().any(|account| routing::account_id(account) == Some(id) && routing::provider_of(account) == member.provider && account.get("enabled") != Some(&Value::Bool(false)))))
             .filter_map(|member| catalog_model(&member.provider, &member.model))
-            .filter(|item| {
-                !providers::images::model_is_image(item)
-                    && !providers::embeddings::model_is_embedding(item)
-                    && !providers::rerank::model_is_rerank(item)
-                    && !providers::decisions::model_is_decision(item)
-            })
+            .filter(is_chat_model)
             .collect();
         if members.is_empty() { continue; }
-        let mut item = json!({ "id": group.model, "name": group.name, "object": "model", "owned_by": "routing-group", "kind": "chat", "routing_group": true });
+        let owned_by = crate::server::core::models::resolve_owned_by(
+            &group.model,
+            group.owned_by.as_deref(),
+            "routing-group",
+        );
+        let mut item = json!({ "id": group.model, "name": group.name, "object": "model", "owned_by": owned_by, "kind": "chat", "routing_group": true });
         for (key, public) in [("supportsToolCall", "supports_tool_call"), ("supportsImages", "supports_images"),
             ("supportsVideo", "supports_video"), ("supportsReasoning", "supports_reasoning")] {
             item[public] = members.iter().all(|item| item.get(key).and_then(Value::as_bool) == Some(true)).into();
@@ -354,8 +361,42 @@ pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut 
         item["input_modalities"] = json!(modalities);
         item["created"] = 0.into();
         item["is_default"] = false.into();
-        data.push(item);
+        entries.insert(group.id.clone(), item);
     }
+    // 已有目录名称被重定向后，能力声明也必须来自实际路由组。
+    data.retain_mut(|item| {
+        let model = model_id(item);
+        let group = if is_chat_model(item) {
+            profiles.group_for_model(&model)
+        } else {
+            profiles.group_for_exact_model(&model)
+        };
+        let Some(group) = group else { return true; };
+        let Some(entry) = entries.get(&group.id) else { return false; };
+        if !key_scope::allows_routing_group(scope, &group.id, &model) { return false; }
+        *item = entry.clone();
+        item["id"] = model.into();
+        true
+    });
+    for group in profiles.groups.values() {
+        let Some(entry) = entries.get(&group.id) else { continue; };
+        let names = std::iter::once(group.model.as_str()).chain(group.exact_aliases());
+        for name in names {
+            if !key_scope::allows_routing_group(scope, &group.id, name)
+                || profiles.group_for_exact_model(name).is_none_or(|selected| selected.id != group.id)
+                || data.iter().any(|item| model_id(item).eq_ignore_ascii_case(name)) { continue; }
+            let mut item = entry.clone();
+            item["id"] = name.into();
+            data.push(item);
+        }
+    }
+}
+
+fn is_chat_model(item: &Value) -> bool {
+    !providers::images::model_is_image(item)
+        && !providers::embeddings::model_is_embedding(item)
+        && !providers::rerank::model_is_rerank(item)
+        && !providers::decisions::model_is_decision(item)
 }
 
 #[cfg(test)]

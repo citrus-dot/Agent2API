@@ -121,6 +121,13 @@ pub const KEY_DEVELOPER_ROLE_COMPAT: &str = "developerRoleCompat";
 /// 报表规则与来源声明不改变此开关的作用范围。
 pub const KEY_THIRD_PARTY_REASONING_COLLAPSE: &str = "thirdPartyReasoningCollapse";
 
+/// 新导入/添加的账号默认设为禁用开关（config.json 键，默认关闭）。
+///
+/// 开启后，任何新添加或导入的账号落库时默认 `enabled = false`（不参与转发、
+/// 不自动查余额、不自动签到），方便多号场景先绑定独立代理后再手动启用；
+/// 已有账号重新登录或刷新凭证时保留原有启用状态，不受此开关影响。
+pub const KEY_NEW_ACCOUNTS_DISABLED_BY_DEFAULT: &str = "newAccountsDisabledByDefault";
+
 /// **Cline 转发头的逐键覆盖**（config.json 键）。
 ///
 /// 形状：`{"User-Agent": "Cline/3.0.62", ...}`（string → string）。语义是
@@ -1143,6 +1150,8 @@ pub const KEY_ROUTING_BREAKER_THRESHOLD: &str = "routingBreakerThreshold";
 pub const KEY_ROUTING_BREAKER_TIMEOUT: &str = "routingBreakerTimeoutSeconds";
 /// 恢复阈值：熔断放行后要连续成功几次才算恢复（`routingBreakerSuccessThreshold`）
 pub const KEY_ROUTING_BREAKER_SUCCESS: &str = "routingBreakerSuccessThreshold";
+/// 供应商前缀模型名定向路由开关（`providerPrefixedModels`，默认关）
+pub const KEY_ROUTING_PROVIDER_PREFIXED_MODELS: &str = "providerPrefixedModels";
 /// FEFO 到期优先选号开关（`routingPreferExpiring`，默认开）：见
 /// `RoutingSettings.prefer_expiring` 的说明
 pub const KEY_ROUTING_PREFER_EXPIRING: &str = "routingPreferExpiring";
@@ -1296,6 +1305,7 @@ pub struct RoutingSettings {
     pub breaker_threshold: i64,
     pub breaker_timeout_seconds: i64,
     pub breaker_success_threshold: i64,
+    pub provider_prefixed_models: bool,
     /// FEFO 到期优先选号（借鉴 wb2api expiringSlotsFor）：有「7 天内到期且
     /// 仍有余额」积分包的账号在候选队列里置顶（会话粘性命中仍最优先）。
     /// **默认开** —— 这是自建 fork 的动机之一（过期 = 积分永久损失，比手排
@@ -1316,6 +1326,7 @@ impl Default for RoutingSettings {
             breaker_threshold: 5,
             breaker_timeout_seconds: 60,
             breaker_success_threshold: 2,
+            provider_prefixed_models: false,
             prefer_expiring: true,
         }
     }
@@ -1333,6 +1344,7 @@ pub struct RoutingPatch {
     pub breaker_threshold: Option<i64>,
     pub breaker_timeout_seconds: Option<i64>,
     pub breaker_success_threshold: Option<i64>,
+    pub provider_prefixed_models: Option<bool>,
     pub prefer_expiring: Option<bool>,
 }
 

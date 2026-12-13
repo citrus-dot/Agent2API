@@ -45,6 +45,7 @@ mod accounts_list;
 mod account_import_setup;
 pub mod accounts_batch;
 mod accounts_export;
+mod accounts_provider_groups;
 mod accounts_sort;
 // `/api/accounts/usage` 的查询与结果组装（从 accounts.rs 拆出：余额能力从
 // 「只服务 workbuddy」扩到四家混查时新增，见该文件模块头）
@@ -144,6 +145,8 @@ pub mod model_test;
 mod model_test_images;
 pub mod models;
 pub mod notifications;
+// Ollama 兼容入口（Visual Studio Copilot Chat BYOM 等本地 Ollama 客户端）
+pub mod ollama;
 // Loomy 新手任务的查询 / 一键领取（签到后在界面弹窗），见该文件模块头
 pub mod onboarding;
 mod officeace_subscription;

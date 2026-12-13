@@ -446,6 +446,8 @@ pub async fn change_lan_access(app: AppHandle, enabled: bool, panel: bool) -> Re
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            crate::server::core::api_keys::KeyListModes::default(),
+            None,
             None,
             None,
         )
@@ -773,6 +775,15 @@ pub async fn save_app_settings(app: AppHandle, patch: AppSettings) -> Result<App
     // 立即生效：配置改完不用重启，下一次关窗就走新行为
     app.state::<AppState>().window.set_close_to_tray(saved.close_to_tray);
     app.state::<AppState>().window.set_lightweight(saved.lightweight_mode);
+    if saved.float_island_enabled {
+        if let Err(error) = crate::float_island::show_async(app.clone()).await {
+            saved.float_island_enabled = current.float_island_enabled;
+            let _ = settings::save(&saved);
+            return Err(error);
+        }
+    } else {
+        crate::float_island::hide(&app);
+    }
     if crate::remote::remote() { saved.panel_session = Default::default(); }
     Ok(saved)
 }
@@ -1296,8 +1307,11 @@ pub fn open_update_download_dir(path: Option<String>) -> Result<Value, String> {
 #[tauri::command]
 pub fn open_release_page(url: String) -> Result<Value, String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("只允许打开 http(s) 链接".to_string());
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ccswitch://"))
+    {
+        return Err("只允许打开 http(s) 或 ccswitch:// 链接".to_string());
     }
     crate::login::open_in_browser(trimmed)?;
     Ok(json!({ "url": trimmed }))
