@@ -240,6 +240,28 @@ pub fn clear_cooldown(key: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// 归零一条任务的**陈旧失败计数**（`failures` → 0），并顺带清掉失败冷却。
+///
+/// 背景（2026-12-14 实测）：`backgroundTaskState` 是「读改写整份」的存量表，
+/// 上游架构迁移（提供商插件化）会把旧任务的键**留在表里**——旧执行体已删、
+/// 没有任何调度方再碰它，`failures` 却原样停着。告警规则 2 只看 `failures ≥ 3`
+/// 的话，这批遗骸会被当成「正在连续失败」反复告警（实测 33.9 天没被调度过的
+/// 18 次失败计数，每过 60 分钟静默窗重报一次）。
+///
+/// 判据交调用方（告警层知道「多旧算陈旧」的运维口径）；本函数只做机械归零：
+/// `failures = 0`、`retry_at = 0`、`last_error` 置 `None`。排期不动——真有调度方
+/// 的任务不会被这个判据命中，命中的本来就没有调度方，`next_run_at` 是死数据。
+///
+/// 幂等：重复调用无害（已是 0 则写回同值）。
+pub fn reset_stale_failures(key: &str) -> Result<(), String> {
+    change(key, |state| {
+        state.failures = 0;
+        state.retry_at = 0;
+        state.last_error = None;
+    })
+    .map(|_| ())
+}
+
 /// 改间隔以最近一次尝试/完成为起点，不因重启或开关切换重新计时。
 pub fn reschedule(key: &str, interval_ms: i64) -> Result<(), String> {
     change(key, |state| {

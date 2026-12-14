@@ -13,8 +13,9 @@
 //!
 //! 1. **凭证池耗尽**（critical）：启用账号 ≥ 1 且全部账号都处于任一模型的
 //!    限流冷却中 —— 服务「活着但用不了」，`/health` 看不出来。
-//! 2. **后台任务连续失败**（warning）：`task_state.failures ≥ 3`（连续失败
-//!    计数，成功一轮清零 —— 字段是现成的，读全量状态即可）。
+//! 2. **后台任务连续失败**（warning）：`task_state.failures ≥ 3` 且最近
+//!    48 小时内仍在被调度（判据与遗骸清洗见 [`rule_task_failures`]——
+//!    上游架构迁移留下的无人调度任务键会被顺路归零，不再反复告警）。
 //! 3. **token 临期**（warning）：账号 `expiresAt` 剩余不足 1 小时。
 //! 4. **上游错误率骤升**（warning）：近 15 分钟失败率 ≥ 50% 且样本 ≥ 10
 //!    （requests 表的 status 列，HTTP 语义：≥400 记失败）。
@@ -50,6 +51,10 @@ const TICK_MS: u64 = 5 * 60 * 1000;
 const SILENCE_MS: i64 = 60 * 60 * 1000;
 /// 迟滞：连续命中几轮才告警
 const FOR_TICKS: u32 = 2;
+/// 任务失败计数的陈旧判定（毫秒）：最近一次尝试距今超过它就不再告警，
+/// 计数顺路归零。取失败退避上限（一天）的 2 倍 —— 仍在调度的任务退避到顶
+/// 也天天有新尝试，超时无尝试只可能是「没人调它了」（遗骸）。
+const STALE_TASK_MS: i64 = 48 * 60 * 60 * 1000;
 /// token 临期窗口（毫秒）：剩余不足这个值就告警
 const TOKEN_EXPIRING_WINDOW_MS: i64 = 60 * 60 * 1000;
 /// 错误率骤升的最小样本数（样本不足时不判，毛刺≠事故）
@@ -120,14 +125,46 @@ fn rule_pool_exhausted(store: &AccountStore, now: i64) -> Option<Alert> {
     })
 }
 
-/// 规则 2：后台任务连续失败（warning）—— failures ≥ 3。
+/// 规则 2：后台任务连续失败（warning）—— failures ≥ 3 且**仍在被调度**。
+///
+/// 「仍在被调度」的判据：`last_attempt_at` 距今 ≤ [`STALE_TASK_MS`]。没有
+/// 这条判据的实测教训（2026-12-14）：上游架构迁移留下的任务键没有任何
+/// 调度方（执行体已删），`failures = 18` 的计数在表里原样停了一个多月，被
+/// 本规则当成「正在连续失败」，每过 60 分钟静默窗重报一次。任务状态库没有
+/// 删键入口，遗骸不会自愈 —— 所以本规则在发现陈旧计数时**顺路归零**（窄口
+/// `task_state::reset_stale_failures`，只清 `failures` / `retry_at` /
+/// `last_error`，排期不动），这是唯一能把遗骸从表里洗掉的路径。
 fn rule_task_failures() -> Vec<Alert> {
     let Ok(states) = task_state::read_all() else {
         return Vec::new();
     };
+    task_failure_alerts(&states, logging::now_ms(), |key| task_state::reset_stale_failures(key))
+}
+
+/// [`rule_task_failures`] 的**纯判定半部**（states 与 now 可注入，归零动作用
+/// 闭包注入 —— 测试不需要真库）。返回告警列表；陈旧计数会经 `reset` 顺路
+/// 归零，`reset` 报错只打日志不阻断（洗不掉最多是继续告警，不该反过来
+/// 把整轮评估拖死）。
+fn task_failure_alerts(
+    states: &std::collections::HashMap<String, task_state::TaskState>,
+    now: i64,
+    mut reset: impl FnMut(&str) -> Result<(), String>,
+) -> Vec<Alert> {
     states
-        .into_iter()
-        .filter(|(_, state)| state.failures >= 3)
+        .iter()
+        .filter_map(|(key, state)| {
+            // 陈旧失败计数：归零（顺路洗遗骸），不进告警
+            if state.failures >= 3 && now.saturating_sub(state.last_attempt_at) > STALE_TASK_MS {
+                if let Err(error) = reset(key) {
+                    logging::console_line(
+                        "[Alert]",
+                        &format!("归零陈旧任务失败计数失败（{key}）：{error}"),
+                    );
+                }
+                return None;
+            }
+            (state.failures >= 3).then(|| (key, state))
+        })
         .map(|(key, state)| {
             let label = key
                 .split(':')
@@ -373,5 +410,71 @@ mod tests {
             severity: alert.severity,
             message: alert.message.clone(),
         }
+    }
+
+    /// 任务失败规则：活跃失败照常告警；陈旧计数（48 小时无尝试）不告警且被
+    /// 顺路归零 —— 2026-12-14 实测的遗骸形态（33.9 天前 18 次失败停摆）钉死。
+    #[test]
+    fn stale_task_failures_are_reset_and_not_alerted() {
+        let now = 1_700_000_000_000_i64;
+        let mut states = std::collections::HashMap::new();
+        // 活跃失败：2 小时前尝试过，failures=4 → 应告警，不归零
+        let mut active = task_state::TaskState::default();
+        active.failures = 4;
+        active.last_attempt_at = now - 2 * 60 * 60 * 1000;
+        active.last_error = Some("GitHub 限流".into());
+        // 遗骸：34 天前尝试过（超过 STALE_TASK_MS），failures=18 → 不告警，归零
+        let mut stale = task_state::TaskState::default();
+        stale.failures = 18;
+        stale.last_attempt_at = now - 34 * 24 * 60 * 60 * 1000;
+        stale.last_error = Some("缺少登录态，使用内置模型目录".into());
+        // 低失败数：不管多旧都不告警、也不该碰归零
+        let mut healthy = task_state::TaskState::default();
+        healthy.failures = 1;
+        states.insert("modelRefresh:accio".to_string(), active);
+        states.insert("modelRefresh:raccoon".to_string(), stale);
+        states.insert("pluginTask:workbuddy:keepalive".to_string(), healthy);
+
+        let mut reset_calls: Vec<String> = Vec::new();
+        let alerts = task_failure_alerts(&states, now, |key| {
+            reset_calls.push(key.to_string());
+            Ok(())
+        });
+        // 只有活跃失败进告警
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].scope, "modelRefresh:accio");
+        assert!(alerts[0].message.contains("4 次"));
+        // 只有遗骸被归零（低失败数不碰）
+        assert_eq!(reset_calls, vec!["modelRefresh:raccoon".to_string()]);
+
+        // 归零后的遗骸：再评一轮（states 未变，但真实库已被归零）——
+        // 这里直接验证「归零后的状态再评估即无告警」
+        let mut cleaned = task_state::TaskState::default();
+        cleaned.failures = 0;
+        cleaned.last_attempt_at = now - 34 * 24 * 60 * 60 * 1000;
+        states.insert("modelRefresh:raccoon".to_string(), cleaned);
+        let alerts_again = task_failure_alerts(&states, now, |_| Ok(()));
+        assert_eq!(alerts_again.len(), 1, "只剩活跃那条，遗骸不再告警");
+        assert_eq!(alerts_again[0].scope, "modelRefresh:accio");
+    }
+
+    /// 任务失败规则：归零动作报错时只跳过清洗、不阻断告警评估
+    /// （洗不掉最坏是继续告警，反过来把评估拖死不可接受）。
+    #[test]
+    fn reset_failure_does_not_block_evaluation() {
+        let now = 1_700_000_000_000_i64;
+        let mut states = std::collections::HashMap::new();
+        let mut stale = task_state::TaskState::default();
+        stale.failures = 18;
+        stale.last_attempt_at = now - 34 * 24 * 60 * 60 * 1000;
+        let mut active = task_state::TaskState::default();
+        active.failures = 5;
+        active.last_attempt_at = now - 60 * 1000;
+        states.insert("modelRefresh:raccoon".to_string(), stale);
+        states.insert("modelRefresh:officeace".to_string(), active);
+        let alerts = task_failure_alerts(&states, now, |_| Err("库不可用".to_string()));
+        // 遗骸归零失败但不阻断：活跃的照常报
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].scope, "modelRefresh:officeace");
     }
 }
